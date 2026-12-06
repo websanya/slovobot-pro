@@ -7,7 +7,11 @@ all-features = true
 
 [advisories]
 version = 2
-ignore = []
+ignore = [
+    # Informational unmaintained notice (not a CVE); teloxide 0.17.0 exposes
+    # chrono::DateTime<Utc> directly in its public Message/User API.
+    { id = "RUSTSEC-2026-0543", reason = "Required by teloxide 0.17.0 public API (informational unmaintained notice, not a vulnerability)" },
+]
 
 [licenses]
 version = 2
@@ -22,10 +26,7 @@ allow = [
     "Zlib",
     "MPL-2.0",
     "Unicode-3.0",
-    "Unicode-DFS-2016",
-    "CC0-1.0",
     "BSL-1.0",
-    "OpenSSL",
     "CDLA-Permissive-2.0",
 ]
 

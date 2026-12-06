@@ -103,16 +103,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: cargo-audit (RustSec)
-        uses: rustsec/audit-check@v2
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          tool: cargo-audit
+
+      - name: cargo-audit (RustSec)
+        run: cargo audit
 
       - name: cargo-deny (advisories, licenses, bans, sources)
         uses: EmbarkStudios/cargo-deny-action@v2
 
       - name: OSV-Scanner (Cargo.lock)
-        uses: google/osv-scanner-action/osv-scanner-action@v2.0.2
+        uses: google/osv-scanner-action/osv-scanner-action@v2.7.1
         with:
           scan-args: |-
             --lockfile=Cargo.lock
@@ -154,7 +157,7 @@ jobs:
           docker run --rm --entrypoint /usr/local/bin/slovobot-pro slovobot-pro:ci --version
 
       - name: Trivy vulnerability scan (filesystem)
-        uses: aquasecurity/trivy-action@0.30.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: fs
           scan-ref: .
@@ -163,7 +166,7 @@ jobs:
           exit-code: "1"
 
       - name: Trivy vulnerability scan (image -> SARIF)
-        uses: aquasecurity/trivy-action@0.30.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: slovobot-pro:ci
           format: sarif
@@ -180,7 +183,7 @@ jobs:
           sarif_file: trivy-image.sarif
 
       - name: Generate CycloneDX SBOM
-        uses: aquasecurity/trivy-action@0.30.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           image-ref: slovobot-pro:ci
           format: cyclonedx
@@ -194,15 +197,13 @@ jobs:
           retention-days: 30
 
   publish:
-    name: Publish signed image to GHCR
+    name: Publish image with OCI provenance & SBOM to GHCR
     if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     needs: [secrets, rust-ci, supply-chain, container-security]
     runs-on: ubuntu-latest
     permissions:
       contents: read
       packages: write
-      id-token: write
-      attestations: write
     steps:
       - uses: actions/checkout@v4
 
@@ -226,20 +227,15 @@ jobs:
             type=semver,pattern={{version}}
             type=sha,prefix=sha-
 
-      - name: Build and push image
+      - name: Build and push image (with OCI provenance & SBOM)
         id: push
         uses: docker/build-push-action@v6
         with:
           context: .
           push: true
+          provenance: mode=max
+          sbom: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-
-      - name: Attest build provenance
-        uses: actions/attest-build-provenance@v2
-        with:
-          subject-name: ghcr.io/${{ github.repository }}
-          subject-digest: ${{ steps.push.outputs.digest }}
-          push-to-registry: true
