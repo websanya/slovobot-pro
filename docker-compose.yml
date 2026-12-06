@@ -1,0 +1,71 @@
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    shm_size: 256mb
+    mem_limit: 512m
+    pids_limit: 128
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-slovobot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:-slovobot}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-slovobot} -d ${POSTGRES_DB:-slovobot}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - internal
+
+  bot:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: slovobot-pro:local
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    read_only: true
+    mem_limit: 512m
+    pids_limit: 128
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+    environment:
+      DATABASE_URL: postgres://${POSTGRES_USER:-slovobot}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-slovobot}
+      TELOXIDE_TOKEN: ${TELOXIDE_TOKEN:?TELOXIDE_TOKEN is required}
+      TELEGRAM_PROXY: ${TELEGRAM_PROXY:-}
+      BOT_OWNER_USER_ID: ${BOT_OWNER_USER_ID:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-https://api.openai.com/v1}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-gpt-4o-mini}
+      RULE_AUDIO_DIR: ${RULE_AUDIO_DIR:-}
+      CACHE_DIR: /var/lib/slovobot/cache
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      RUST_LOG: ${RUST_LOG:-info,slovobot_pro=info}
+      METRICS_BIND: 0.0.0.0:9095
+    ports:
+      - "127.0.0.1:9095:9095"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - bot_cache:/var/lib/slovobot/cache
+    networks:
+      - internal
+      - egress
+
+volumes:
+  pgdata:
+  bot_cache:
+
+networks:
+  internal:
+    internal: true
+  egress: {}

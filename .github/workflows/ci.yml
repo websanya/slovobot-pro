@@ -1,0 +1,245 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+
+jobs:
+  secrets:
+    name: Secrets (BetterLeaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install BetterLeaks
+        run: |
+          set -euo pipefail
+          curl -fsSL https://github.com/betterleaks/betterleaks/releases/latest/download/betterleaks_linux_amd64.tar.gz -o /tmp/betterleaks.tar.gz || true
+          if [ -s /tmp/betterleaks.tar.gz ] && tar -tzf /tmp/betterleaks.tar.gz >/dev/null 2>&1; then
+            tar -xzf /tmp/betterleaks.tar.gz -C /usr/local/bin betterleaks
+            betterleaks --version
+          else
+            echo "Falling back to gitleaks binary"
+            GL_VER="8.24.2"
+            curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GL_VER}/gitleaks_${GL_VER}_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+            tar -xzf /tmp/gitleaks.tar.gz -C /usr/local/bin gitleaks
+          fi
+
+      - name: Scan repository history for secrets
+        run: |
+          if command -v betterleaks >/dev/null 2>&1; then
+            betterleaks git --verbose --redact .
+          else
+            gitleaks git --verbose --redact .
+          fi
+
+      - name: Check placeholder hygiene
+        run: make secrets
+
+  rust-ci:
+    name: Rust fmt, clippy & Postgres 17 tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: slovobot
+          POSTGRES_PASSWORD: ci_test_password
+          POSTGRES_DB: slovobot_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U slovobot -d slovobot_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system fonts & libwebp build toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang pkg-config \
+            fonts-dejavu-core fonts-liberation2 fonts-noto-core
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy strict lints
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Run full test suite (unit + Postgres 17 + quote renderer)
+        env:
+          DATABASE_URL: postgres://slovobot:ci_test_password@127.0.0.1:5432/slovobot_test
+          TWEMOJI_OFFLINE: "1"
+        run: cargo test --all-targets --locked -- --nocapture
+
+  supply-chain:
+    name: Supply Chain (cargo-audit, cargo-deny, OSV)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: cargo-audit (RustSec)
+        uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: cargo-deny (advisories, licenses, bans, sources)
+        uses: EmbarkStudios/cargo-deny-action@v2
+
+      - name: OSV-Scanner (Cargo.lock)
+        uses: google/osv-scanner-action/osv-scanner-action@v2.0.2
+        with:
+          scan-args: |-
+            --lockfile=Cargo.lock
+
+  container-security:
+    name: Container Hardening, Trivy & SBOM
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Lint Dockerfile (Hadolint)
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: Dockerfile
+          failure-threshold: warning
+
+      - name: Validate docker-compose.yml
+        run: make compose-check
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build production image locally
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: slovobot-pro:ci
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Verify non-root UID and binary entrypoint
+        run: |
+          uid="$(docker inspect --format '{{.Config.User}}' slovobot-pro:ci)"
+          test "$uid" = "10001:10001"
+          docker run --rm --entrypoint /usr/local/bin/slovobot-pro slovobot-pro:ci --version
+
+      - name: Trivy vulnerability scan (filesystem)
+        uses: aquasecurity/trivy-action@0.30.0
+        with:
+          scan-type: fs
+          scan-ref: .
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Trivy vulnerability scan (image -> SARIF)
+        uses: aquasecurity/trivy-action@0.30.0
+        with:
+          image-ref: slovobot-pro:ci
+          format: sarif
+          output: trivy-image.sarif
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+
+      - name: Upload Trivy SARIF to GitHub Security
+        if: always() && hashFiles('trivy-image.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        continue-on-error: true
+        with:
+          sarif_file: trivy-image.sarif
+
+      - name: Generate CycloneDX SBOM
+        uses: aquasecurity/trivy-action@0.30.0
+        with:
+          image-ref: slovobot-pro:ci
+          format: cyclonedx
+          output: slovobot-pro-sbom.cdx.json
+
+      - name: Upload SBOM artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sbom-cyclonedx
+          path: slovobot-pro-sbom.cdx.json
+          retention-days: 30
+
+  publish:
+    name: Publish signed image to GHCR
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
+    needs: [secrets, rust-ci, supply-chain, container-security]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=ref,event=branch
+            type=semver,pattern={{version}}
+            type=sha,prefix=sha-
+
+      - name: Build and push image
+        id: push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ghcr.io/${{ github.repository }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true

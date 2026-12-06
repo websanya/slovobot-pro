@@ -1,0 +1,70 @@
+# Example configuration for slovobot-pro.
+# Copy to config.toml (ignored by git) or override any value with environment variables.
+
+[telegram]
+# Required: Telegram Bot API token (override via TELOXIDE_TOKEN or SLOVOBOT_TELEGRAM_TOKEN)
+token = "REPLACE_WITH_BOT_TOKEN"
+# Optional: proxy URL for nvme -> Telegram API (supports http://, https://, socks5://, socks5h://)
+# proxy_url = "socks5h://127.0.0.1:1080"
+# Optional: fallback Telegram user ID owning created sticker packs if invoking user never started bot in DM
+# owner_user_id = 0
+
+[database]
+# Required: PostgreSQL 17 connection URL (override via DATABASE_URL)
+url = "postgres://slovobot:CHANGE_ME_LOCAL_ONLY@postgres:5432/slovobot"
+max_connections = 16
+acquire_timeout_secs = 5
+
+[observability]
+# JSON stdout logging for Alloy -> Loki ("json" or "pretty")
+log_format = "json"
+# Loopback-only HTTP healthz & Prometheus metrics endpoint (empty string disables)
+metrics_bind = "127.0.0.1:9095"
+
+[storage]
+cache_dir = "/var/lib/slovobot/cache"
+# Optional directory with audio files for /rule; leave unset/empty to disable /rule
+# rule_audio_dir = "/var/lib/slovobot/rule_audio"
+# Optional Twemoji CDN base URL for on-demand 72x72 PNG caching
+twemoji_base_url = "https://cdn.jsdelivr.net/gh/jdecked/twemoji@latest/assets/72x72"
+
+[llm]
+# OpenAI-compatible API for /ia jokes (OpenAI, OpenRouter, Ollama, vLLM, etc.)
+base_url = "https://api.openai.com/v1"
+api_key = ""
+model = "gpt-4o-mini"
+timeout_secs = 25
+user_cooldown_secs = 30
+
+[reputation]
+# Allowed explicit delta range: [-max_delta .. +max_delta]
+max_delta = 10
+# Self-cost multiplier on negative reputation (1.0 => giving -K costs you -K)
+negative_self_cost_multiplier = 1.0
+# Allow giver's balance to drop below zero when paying self-cost
+allow_negative_self_balance = true
+# Progressive cooldown in seconds: base_cooldown_secs * (|delta| ^ cooldown_exponent)
+base_cooldown_secs = 120
+cooldown_exponent = 1.6
+
+[toxic]
+# Probabilities in basis points (10000 = 100%, 1500 = 15%, 1000 = 10%, 100 = 1%)
+backfire_bps = 1500
+contagion_bps = 1000
+knockoff_bps = 100
+# Per-user cooldown between manual toxic nomination attempts (seconds)
+nomination_cooldown_secs = 60
+
+[quotes]
+# Maximum messages combined in /q N or /q -N
+max_messages = 10
+# DM forwarded batch debounce window (milliseconds)
+dm_forward_debounce_ms = 650
+# Default render scale (1.0 .. 4.0)
+default_scale = 2.0
+# Render concurrency limit
+max_render_workers = 2
+
+[analytics]
+# Minimum word length (in Unicode characters) for /top and lexicon counting
+min_word_len = 4

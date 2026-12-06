@@ -1,0 +1,460 @@
+use std::collections::BTreeMap;
+
+use chrono::{Duration, Utc};
+use sqlx::postgres::PgPoolOptions;
+
+use slovobot_pro::config::{ReputationConfig, ToxicConfig};
+use slovobot_pro::db::Database;
+use slovobot_pro::db::archive::{self, NewMessage};
+use slovobot_pro::db::media_pool;
+use slovobot_pro::db::nofuck::{self, ChallengeStartOutcome};
+use slovobot_pro::db::quotes::{self, QuoteSettings};
+use slovobot_pro::db::rep::{self, RepChangeOutcome, TriggerEditOp};
+use slovobot_pro::db::stats::{self as db_stats, CounterIncrement};
+use slovobot_pro::db::toxic::{self, PassiveToxicOutcome, ToxicNominationOutcome};
+use slovobot_pro::features::stats::compute_hot_threads_24h;
+use slovobot_pro::features::text::tokenize_words;
+
+async fn maybe_test_db() -> Option<Database> {
+    let url = std::env::var("DATABASE_URL").ok()?;
+    let pool = PgPoolOptions::new()
+        .max_connections(8)
+        .connect(&url)
+        .await
+        .expect("connect to test PostgreSQL 17");
+    let db = Database::from_pool(pool);
+    db.migrate().await.expect("run migrations");
+    Some(db)
+}
+
+#[tokio::test]
+async fn full_postgres_integration_suite() {
+    let Some(db) = maybe_test_db().await else {
+        eprintln!("DATABASE_URL not set; skipping Postgres integration test");
+        return;
+    };
+    let pool = db.pool();
+
+    // Clean test chats (negative IDs in isolated range)
+    let chat_id = -1009990001i64;
+    let alice = 900001i64;
+    let bob = 900002i64;
+    let carol = 900003i64;
+
+    sqlx::query("DELETE FROM chats WHERE chat_id = $1")
+        .bind(chat_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM messages WHERE chat_id = $1")
+        .bind(chat_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM user_chat_counters WHERE chat_id = $1")
+        .bind(chat_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM word_stats WHERE chat_id = $1")
+        .bind(chat_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM chat_word_stats WHERE chat_id = $1")
+        .bind(chat_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM rep_balances WHERE chat_id = $1")
+        .bind(chat_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM rep_cooldowns WHERE chat_id = $1")
+        .bind(chat_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM rep_triggers WHERE chat_id = $1")
+        .bind(chat_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM toxic_state WHERE chat_id = $1")
+        .bind(chat_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM toxic_user_stats WHERE chat_id = $1")
+        .bind(chat_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM nofuck_challenges WHERE chat_id = $1")
+        .bind(chat_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM quote_settings WHERE scope_id = $1")
+        .bind(chat_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM sticker_packs WHERE chat_id = $1")
+        .bind(chat_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM media_pool WHERE source_chat_id = $1")
+        .bind(chat_id)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    // 1. Chats & Users
+    archive::upsert_chat(
+        pool,
+        chat_id,
+        "supergroup",
+        Some("Test Rust Group"),
+        None,
+        true,
+    )
+    .await
+    .unwrap();
+    archive::upsert_user(pool, alice, Some("alice"), "Алиса", None, false)
+        .await
+        .unwrap();
+    archive::upsert_user(pool, bob, Some("bob"), "Боб", Some("Тестов"), false)
+        .await
+        .unwrap();
+    archive::upsert_user(pool, carol, Some("carol"), "Каролина", None, false)
+        .await
+        .unwrap();
+
+    // 2. Indefinite message archive + Forum topic guard for /🔥 + /q N & /q -N
+    let now = Utc::now();
+    let topic_id = 4349;
+    let msgs = [
+        (
+            100,
+            Some(topic_id),
+            alice,
+            Some(topic_id),
+            "Корневое обсуждение Rust",
+            true,
+        ), // forum root
+        (
+            101,
+            Some(topic_id),
+            bob,
+            Some(100),
+            "Полностью согласен про Rust!",
+            true,
+        ),
+        (
+            102,
+            Some(topic_id),
+            carol,
+            Some(101),
+            "И Postgres 17 отличный выбор",
+            true,
+        ),
+        (
+            103,
+            Some(topic_id),
+            alice,
+            Some(topic_id),
+            "Отдельная тема без ответов",
+            true,
+        ), // must NOT merge with 100!
+    ];
+
+    for (mid, tid, uid, reply_to, txt, is_topic) in msgs {
+        archive::insert_message(
+            pool,
+            &NewMessage {
+                chat_id,
+                message_id: mid,
+                message_thread_id: tid,
+                user_id: Some(uid),
+                sender_chat_id: None,
+                sender_name_cache: None,
+                reply_to_message_id: reply_to,
+                forward_origin: None,
+                text: Some(txt),
+                entities: None,
+                media_type: "text",
+                file_id: None,
+                file_unique_id: None,
+                is_topic_message: is_topic,
+                created_at: now - Duration::minutes(10),
+            },
+        )
+        .await
+        .unwrap();
+    }
+
+    let fwd = archive::get_messages_forward(pool, chat_id, 100, Some(topic_id), 3)
+        .await
+        .unwrap();
+    assert_eq!(
+        fwd.iter().map(|m| m.message_id).collect::<Vec<_>>(),
+        vec![100, 101, 102]
+    );
+
+    let bwd = archive::get_messages_backward(pool, chat_id, 102, Some(topic_id), 3)
+        .await
+        .unwrap();
+    assert_eq!(
+        bwd.iter().map(|m| m.message_id).collect::<Vec<_>>(),
+        vec![100, 101, 102]
+    );
+
+    let hot = compute_hot_threads_24h(pool, chat_id, now, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        hot.len(),
+        1,
+        "Forum implicit topic pointer must not create fake thread"
+    );
+    assert_eq!(hot[0].root_message_id, 100);
+    assert_eq!(hot[0].reply_count, 2);
+
+    // 3. Concurrent word rollups (deadlock stress test with overlapping sorted keys)
+    let mut handles = Vec::new();
+    for i in 0..8 {
+        let p = pool.clone();
+        let uid = if i % 2 == 0 { alice } else { bob };
+        handles.push(tokio::spawn(async move {
+            let (tokens, wc) = tokenize_words("компилятор телеграм цитата компилятор postgres", 4);
+            let inc = CounterIncrement {
+                word_count: wc,
+                char_count: 50,
+                emoji_count: 2,
+                is_command: false,
+                media_type: "text".to_owned(),
+                is_reply: false,
+                is_forward: false,
+            };
+            db_stats::record_message_analytics(&p, chat_id, uid, &inc, &tokens, now)
+                .await
+                .expect("concurrent analytics upsert must not deadlock");
+        }));
+    }
+    for h in handles {
+        h.await.unwrap();
+    }
+
+    let stat = db_stats::get_chat_stats(pool, chat_id).await.unwrap();
+    assert_eq!(stat.total_messages, 8);
+    let alice_me = db_stats::get_user_chat_stats(pool, chat_id, alice)
+        .await
+        .unwrap()
+        .expect("alice has stats");
+    assert_eq!(alice_me.user_messages, 4);
+    assert_eq!(alice_me.top_words[0].word, "компилятор");
+    assert_eq!(alice_me.top_words[0].cnt, 8);
+
+    // 4. Reputation: +5, progressive cooldown, negative self-cost (-3 costs bob -3!), custom triggers
+    let rep_cfg = ReputationConfig::default();
+    let res1 = rep::apply_reputation_change(pool, chat_id, alice, bob, 200, 5, "5", &rep_cfg, now)
+        .await
+        .unwrap();
+    assert!(matches!(
+        res1,
+        RepChangeOutcome::Applied {
+            giver_balance: 0,
+            target_balance: 5,
+            delta: 5,
+            self_cost: 0,
+            ..
+        }
+    ));
+
+    // Immediate second vote from Alice hits progressive cooldown
+    let res_cd = rep::apply_reputation_change(
+        pool,
+        chat_id,
+        alice,
+        carol,
+        201,
+        1,
+        "+",
+        &rep_cfg,
+        now + Duration::seconds(10),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(res_cd, RepChangeOutcome::Cooldown { .. }));
+
+    // Bob gives -3 to Carol -> Bob pays -3 from his own balance (5 -> 2), Carol becomes -3
+    let res_neg =
+        rep::apply_reputation_change(pool, chat_id, bob, carol, 202, -3, "-3", &rep_cfg, now)
+            .await
+            .unwrap();
+    assert!(matches!(
+        res_neg,
+        RepChangeOutcome::Applied {
+            giver_balance: 2,
+            target_balance: -3,
+            delta: -3,
+            self_cost: 3,
+            ..
+        }
+    ));
+
+    let triggers = rep::edit_chat_triggers(
+        pool,
+        chat_id,
+        false,
+        1,
+        TriggerEditOp::Add,
+        &["легенда".to_owned()],
+    )
+    .await
+    .unwrap();
+    assert!(triggers.pos_words.iter().any(|w| w == "легенда"));
+
+    // 5. Toxic hidden mechanics: assign, guard, backfire, contagion, 1% knockoff
+    let toxic_cfg = ToxicConfig::default();
+    let t1 = toxic::apply_toxic_nomination(pool, chat_id, alice, bob, 5000, &toxic_cfg, now)
+        .await
+        .unwrap();
+    assert_eq!(t1, ToxicNominationOutcome::Assigned { target_id: bob });
+
+    // Current toxic (Bob) cannot nominate someone else
+    let t_guard = toxic::apply_toxic_nomination(pool, chat_id, bob, carol, 5000, &toxic_cfg, now)
+        .await
+        .unwrap();
+    assert_eq!(t_guard, ToxicNominationOutcome::ActorIsAlreadyToxic);
+
+    // Backfire: Carol tries to nominate Alice with roll 200 (< 1500 bps) -> Carol becomes toxic!
+    let t_bf = toxic::apply_toxic_nomination(
+        pool,
+        chat_id,
+        carol,
+        alice,
+        200,
+        &toxic_cfg,
+        now + Duration::seconds(120),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(t_bf, ToxicNominationOutcome::Backfired { .. }));
+
+    // Contagion: Alice replies to current toxic Carol with roll_knockoff=9000, roll_contagion=500 (< 1000) -> Alice catches it!
+    let p_cont = toxic::try_passive_toxic_interaction(
+        pool,
+        chat_id,
+        alice,
+        carol,
+        9000,
+        500,
+        &toxic_cfg,
+        now + Duration::seconds(180),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        p_cont,
+        PassiveToxicOutcome::Contagion {
+            prev_toxic_id,
+            new_toxic_id,
+            ..
+        } if prev_toxic_id == carol && new_toxic_id == alice
+    ));
+
+    // Crown knockoff: Bob replies to current toxic Alice with roll_knockoff=42 (< 100) -> crown cleared!
+    let p_ko = toxic::try_passive_toxic_interaction(
+        pool,
+        chat_id,
+        bob,
+        alice,
+        42,
+        9000,
+        &toxic_cfg,
+        now + Duration::seconds(240),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        p_ko,
+        PassiveToxicOutcome::KnockedOff { prev_toxic_id, .. } if prev_toxic_id == alice
+    ));
+    assert_eq!(
+        toxic::get_toxic_state(pool, chat_id)
+            .await
+            .unwrap()
+            .and_then(|s| s.current_user_id),
+        None
+    );
+
+    // 6. Anti-profanity challenge (/nofuck_challenge)
+    let nf_start = nofuck::start_or_status(pool, chat_id, alice, now)
+        .await
+        .unwrap();
+    assert!(matches!(nf_start, ChallengeStartOutcome::Started { .. }));
+    let nf_viol = nofuck::record_violation(pool, chat_id, alice, now + Duration::seconds(3600))
+        .await
+        .unwrap()
+        .expect("active challenge must record violation");
+    assert_eq!(nf_viol.streak_secs, 3600);
+    assert!(nf_viol.is_new_record);
+
+    // 7. GIF & Sticker pool + voting
+    media_pool::index_media(
+        pool,
+        "gif",
+        "uniq_gif_test_1",
+        "fid_gif_1",
+        chat_id,
+        Some(alice),
+    )
+    .await
+    .unwrap();
+    let unrev = media_pool::fetch_gifs(pool, false, 5).await.unwrap();
+    assert!(unrev.iter().any(|g| g.file_unique_id == "uniq_gif_test_1"));
+    let gif_id = unrev
+        .iter()
+        .find(|g| g.file_unique_id == "uniq_gif_test_1")
+        .unwrap()
+        .id;
+    media_pool::record_bot_sent_media(pool, chat_id, 555, gif_id)
+        .await
+        .unwrap();
+    let vote = media_pool::vote_on_sent_media(pool, chat_id, 555, bob, 1)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(vote.new_status, "approved");
+
+    // 8. Quote settings persistence
+    let mut qs = QuoteSettings::default_for(chat_id, 2.0);
+    qs.include_reply = true;
+    qs.smart_crop = true;
+    quotes::upsert_settings(pool, &qs).await.unwrap();
+    let loaded_qs = quotes::get_or_default_settings(pool, chat_id, 2.0)
+        .await
+        .unwrap();
+    assert!(loaded_qs.include_reply);
+    assert!(loaded_qs.smart_crop);
+
+    // Ensure empty BTreeMap analytics call is safe too
+    let empty_tokens: BTreeMap<String, i64> = BTreeMap::new();
+    db_stats::record_message_analytics(
+        pool,
+        chat_id,
+        carol,
+        &CounterIncrement {
+            media_type: "photo".to_owned(),
+            ..Default::default()
+        },
+        &empty_tokens,
+        now,
+    )
+    .await
+    .unwrap();
+}
