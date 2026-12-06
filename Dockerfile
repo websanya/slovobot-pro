@@ -31,9 +31,12 @@ RUN touch src/lib.rs src/main.rs \
 
 FROM debian:bookworm-slim AS runtime
 
-# hadolint ignore=DL3008
+# Apply latest Debian security patches on top of the monthly base image so
+# runtime OS libraries remain free of fixable HIGH/CRITICAL CVEs.
+# hadolint ignore=DL3005,DL3008
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y --no-install-recommends \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         ca-certificates \
         fonts-dejavu-core \
         fonts-liberation2 \
