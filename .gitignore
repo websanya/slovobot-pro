@@ -1,0 +1,11 @@
+/target
+Cargo.lock.bak
+.env
+config.toml
+data/
+output/
+*.png
+*.webp
+!tests/fixtures/*.png
+!tests/fixtures/*.webp
+.DS_Store

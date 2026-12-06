@@ -1,0 +1,10 @@
+.git
+.github
+target
+data
+output
+.env
+config.toml
+*.png
+*.webp
+.DS_Store

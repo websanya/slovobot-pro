@@ -1,0 +1,377 @@
+use std::path::PathBuf;
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct AppConfig {
+    #[serde(default)]
+    pub telegram: TelegramConfig,
+    #[serde(default)]
+    pub database: DatabaseConfig,
+    #[serde(default)]
+    pub observability: ObservabilityConfig,
+    #[serde(default)]
+    pub storage: StorageConfig,
+    #[serde(default)]
+    pub llm: LlmConfig,
+    #[serde(default)]
+    pub reputation: ReputationConfig,
+    #[serde(default)]
+    pub toxic: ToxicConfig,
+    #[serde(default)]
+    pub quotes: QuotesConfig,
+    #[serde(default)]
+    pub analytics: AnalyticsConfig,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct TelegramConfig {
+    #[serde(default)]
+    pub token: String,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    #[serde(default)]
+    pub owner_user_id: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DatabaseConfig {
+    #[serde(default)]
+    pub url: String,
+    #[serde(default = "default_max_connections")]
+    pub max_connections: u32,
+    #[serde(default = "default_acquire_timeout_secs")]
+    pub acquire_timeout_secs: u64,
+}
+
+impl Default for DatabaseConfig {
+    fn default() -> Self {
+        Self {
+            url: String::new(),
+            max_connections: default_max_connections(),
+            acquire_timeout_secs: default_acquire_timeout_secs(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ObservabilityConfig {
+    #[serde(default = "default_log_format")]
+    pub log_format: String,
+    #[serde(default = "default_metrics_bind")]
+    pub metrics_bind: String,
+}
+
+impl Default for ObservabilityConfig {
+    fn default() -> Self {
+        Self {
+            log_format: default_log_format(),
+            metrics_bind: default_metrics_bind(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct StorageConfig {
+    #[serde(default = "default_cache_dir")]
+    pub cache_dir: PathBuf,
+    #[serde(default)]
+    pub rule_audio_dir: Option<PathBuf>,
+    #[serde(default = "default_twemoji_base_url")]
+    pub twemoji_base_url: String,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self {
+            cache_dir: default_cache_dir(),
+            rule_audio_dir: None,
+            twemoji_base_url: default_twemoji_base_url(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LlmConfig {
+    #[serde(default = "default_llm_base_url")]
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default = "default_llm_model")]
+    pub model: String,
+    #[serde(default = "default_llm_timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default = "default_llm_cooldown_secs")]
+    pub user_cooldown_secs: u64,
+}
+
+impl Default for LlmConfig {
+    fn default() -> Self {
+        Self {
+            base_url: default_llm_base_url(),
+            api_key: String::new(),
+            model: default_llm_model(),
+            timeout_secs: default_llm_timeout_secs(),
+            user_cooldown_secs: default_llm_cooldown_secs(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReputationConfig {
+    #[serde(default = "default_max_delta")]
+    pub max_delta: i32,
+    #[serde(default = "default_self_cost_multiplier")]
+    pub negative_self_cost_multiplier: f64,
+    #[serde(default = "default_true")]
+    pub allow_negative_self_balance: bool,
+    #[serde(default = "default_base_cooldown_secs")]
+    pub base_cooldown_secs: u64,
+    #[serde(default = "default_cooldown_exponent")]
+    pub cooldown_exponent: f64,
+}
+
+impl Default for ReputationConfig {
+    fn default() -> Self {
+        Self {
+            max_delta: default_max_delta(),
+            negative_self_cost_multiplier: default_self_cost_multiplier(),
+            allow_negative_self_balance: true,
+            base_cooldown_secs: default_base_cooldown_secs(),
+            cooldown_exponent: default_cooldown_exponent(),
+        }
+    }
+}
+
+impl ReputationConfig {
+    pub fn cooldown_for_delta(&self, delta: i32) -> i64 {
+        let abs = delta.unsigned_abs().max(1) as f64;
+        let secs = (self.base_cooldown_secs as f64) * abs.powf(self.cooldown_exponent);
+        secs.round().clamp(1.0, 86_400.0) as i64
+    }
+
+    pub fn self_cost_for_delta(&self, delta: i32) -> i32 {
+        if delta >= 0 {
+            return 0;
+        }
+        let raw = (delta.unsigned_abs() as f64) * self.negative_self_cost_multiplier;
+        raw.ceil() as i32
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ToxicConfig {
+    #[serde(default = "default_backfire_bps")]
+    pub backfire_bps: u16,
+    #[serde(default = "default_contagion_bps")]
+    pub contagion_bps: u16,
+    #[serde(default = "default_knockoff_bps")]
+    pub knockoff_bps: u16,
+    #[serde(default = "default_nomination_cooldown_secs")]
+    pub nomination_cooldown_secs: i64,
+}
+
+impl Default for ToxicConfig {
+    fn default() -> Self {
+        Self {
+            backfire_bps: default_backfire_bps(),
+            contagion_bps: default_contagion_bps(),
+            knockoff_bps: default_knockoff_bps(),
+            nomination_cooldown_secs: default_nomination_cooldown_secs(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct QuotesConfig {
+    #[serde(default = "default_max_quote_messages")]
+    pub max_messages: usize,
+    #[serde(default = "default_dm_forward_debounce_ms")]
+    pub dm_forward_debounce_ms: u64,
+    #[serde(default = "default_scale")]
+    pub default_scale: f32,
+    #[serde(default = "default_render_workers")]
+    pub max_render_workers: usize,
+}
+
+impl Default for QuotesConfig {
+    fn default() -> Self {
+        Self {
+            max_messages: default_max_quote_messages(),
+            dm_forward_debounce_ms: default_dm_forward_debounce_ms(),
+            default_scale: default_scale(),
+            max_render_workers: default_render_workers(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct AnalyticsConfig {
+    #[serde(default = "default_min_word_len")]
+    pub min_word_len: usize,
+}
+
+impl Default for AnalyticsConfig {
+    fn default() -> Self {
+        Self {
+            min_word_len: default_min_word_len(),
+        }
+    }
+}
+
+impl AppConfig {
+    pub fn load() -> Result<Self> {
+        let mut cfg = if let Some(path) = std::env::var_os("CONFIG_PATH") {
+            let content = std::fs::read_to_string(&path)
+                .with_context(|| format!("failed to read config file {:?}", path))?;
+            toml::from_str::<Self>(&content)
+                .with_context(|| format!("failed to parse TOML config {:?}", path))?
+        } else if std::path::Path::new("config.toml").exists() {
+            let content =
+                std::fs::read_to_string("config.toml").context("failed to read config.toml")?;
+            toml::from_str::<Self>(&content).context("failed to parse config.toml")?
+        } else {
+            Self::default()
+        };
+
+        cfg.apply_env_overrides();
+        Ok(cfg)
+    }
+
+    pub fn apply_env_overrides(&mut self) {
+        if let Some(v) =
+            non_empty_env("TELOXIDE_TOKEN").or_else(|| non_empty_env("SLOVOBOT_TELEGRAM_TOKEN"))
+        {
+            self.telegram.token = v;
+        }
+        if let Some(v) = non_empty_env("TELEGRAM_PROXY") {
+            self.telegram.proxy_url = Some(v);
+        }
+        if let Some(v) = non_empty_env("BOT_OWNER_USER_ID").and_then(|s| s.parse::<i64>().ok()) {
+            self.telegram.owner_user_id = Some(v);
+        }
+        if let Some(v) = non_empty_env("DATABASE_URL") {
+            self.database.url = v;
+        }
+        if let Some(v) = non_empty_env("DB_MAX_CONNECTIONS").and_then(|s| s.parse::<u32>().ok()) {
+            self.database.max_connections = v;
+        }
+        if let Some(v) = non_empty_env("LOG_FORMAT") {
+            self.observability.log_format = v;
+        }
+        if let Ok(v) = std::env::var("METRICS_BIND") {
+            self.observability.metrics_bind = v;
+        }
+        if let Some(v) = non_empty_env("CACHE_DIR") {
+            self.storage.cache_dir = PathBuf::from(v);
+        }
+        if let Some(v) = non_empty_env("RULE_AUDIO_DIR") {
+            self.storage.rule_audio_dir = Some(PathBuf::from(v));
+        }
+        if let Some(v) = non_empty_env("TWEMOJI_BASE_URL") {
+            self.storage.twemoji_base_url = v;
+        }
+        if let Some(v) = non_empty_env("LLM_BASE_URL") {
+            self.llm.base_url = v;
+        }
+        if let Some(v) = non_empty_env("LLM_API_KEY") {
+            self.llm.api_key = v;
+        }
+        if let Some(v) = non_empty_env("LLM_MODEL") {
+            self.llm.model = v;
+        }
+    }
+
+    pub fn validate_for_runtime(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self.telegram.token.trim().is_empty(),
+            "TELOXIDE_TOKEN (or telegram.token) must be set"
+        );
+        anyhow::ensure!(
+            !self.database.url.trim().is_empty(),
+            "DATABASE_URL (or database.url) must be set"
+        );
+        Ok(())
+    }
+}
+
+fn non_empty_env(key: &str) -> Option<String> {
+    std::env::var(key)
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn default_max_connections() -> u32 {
+    16
+}
+fn default_acquire_timeout_secs() -> u64 {
+    5
+}
+fn default_log_format() -> String {
+    "json".to_owned()
+}
+fn default_metrics_bind() -> String {
+    "127.0.0.1:9095".to_owned()
+}
+fn default_cache_dir() -> PathBuf {
+    PathBuf::from("/var/lib/slovobot/cache")
+}
+fn default_twemoji_base_url() -> String {
+    "https://cdn.jsdelivr.net/gh/jdecked/twemoji@latest/assets/72x72".to_owned()
+}
+fn default_llm_base_url() -> String {
+    "https://api.openai.com/v1".to_owned()
+}
+fn default_llm_model() -> String {
+    "gpt-4o-mini".to_owned()
+}
+fn default_llm_timeout_secs() -> u64 {
+    25
+}
+fn default_llm_cooldown_secs() -> u64 {
+    30
+}
+fn default_max_delta() -> i32 {
+    10
+}
+fn default_self_cost_multiplier() -> f64 {
+    1.0
+}
+fn default_true() -> bool {
+    true
+}
+fn default_base_cooldown_secs() -> u64 {
+    120
+}
+fn default_cooldown_exponent() -> f64 {
+    1.6
+}
+fn default_backfire_bps() -> u16 {
+    1500
+}
+fn default_contagion_bps() -> u16 {
+    1000
+}
+fn default_knockoff_bps() -> u16 {
+    100
+}
+fn default_nomination_cooldown_secs() -> i64 {
+    60
+}
+fn default_max_quote_messages() -> usize {
+    10
+}
+fn default_dm_forward_debounce_ms() -> u64 {
+    650
+}
+fn default_scale() -> f32 {
+    2.0
+}
+fn default_render_workers() -> usize {
+    2
+}
+fn default_min_word_len() -> usize {
+    4
+}

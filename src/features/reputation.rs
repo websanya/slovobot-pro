@@ -1,0 +1,352 @@
+use crate::db::rep::{ChatRepTriggers, RatingEntry, RepChangeOutcome, TriggerEditOp};
+use crate::features::text::{escape_html, format_ru_duration_accusative, plural_ru};
+
+/// Match a reply message text against explicit integer deltas (-max..max) or configured +/- words & emojis.
+pub fn match_rep_trigger(
+    text: &str,
+    triggers: &ChatRepTriggers,
+    max_delta: i32,
+) -> Option<(i32, String)> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    // 1. Explicit integer delta in [-max_delta ..= +max_delta] excluding 0 (e.g. "+5", "-3", "2")
+    if let Ok(val) = trimmed.parse::<i32>()
+        && val != 0
+        && val.unsigned_abs() <= max_delta.unsigned_abs()
+    {
+        return Some((val, trimmed.to_owned()));
+    }
+
+    // 2. Exact match on configured emojis (including multi-emoji strings like "❤️🔥")
+    for e in &triggers.pos_emojis {
+        if trimmed == e {
+            return Some((1, e.clone()));
+        }
+    }
+    for e in &triggers.neg_emojis {
+        if trimmed == e {
+            return Some((-1, e.clone()));
+        }
+    }
+
+    // 3. Normalized lowercase text match (stripping trailing punctuation like ! or .)
+    let norm = normalize_trigger_word(trimmed);
+    if !norm.is_empty() {
+        for w in &triggers.pos_words {
+            if norm == normalize_trigger_word(w) {
+                return Some((1, w.clone()));
+            }
+        }
+        for w in &triggers.neg_words {
+            if norm == normalize_trigger_word(w) {
+                return Some((-1, w.clone()));
+            }
+        }
+    }
+
+    None
+}
+
+fn normalize_trigger_word(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed == "+" || trimmed == "-" {
+        return trimmed.to_owned();
+    }
+    trimmed
+        .trim_end_matches(['.', '!', '?', ',', ';'])
+        .trim()
+        .to_lowercase()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RatingCommandsAction {
+    Show,
+    Edit {
+        is_emoji: bool,
+        delta: i32,
+        op: TriggerEditOp,
+        items: Vec<String>,
+    },
+    Reset {
+        delta: Option<i32>,
+    },
+    InvalidUsage,
+}
+
+/// Parse `/rating_commands` arguments matching @Slov0bot syntax:
+/// - `/rating_commands`
+/// - `/rating_commands +|- set|add|remove слово, другое слово`
+/// - `/rating_commands add|set|remove +|- слово, другое слово` (also accepted for convenience!)
+/// - `/rating_commands emoji +|- set|add|remove 👍, 🔥`
+/// - `/rating_commands reset [+|-]`
+pub fn parse_rating_commands_args(args: &str) -> RatingCommandsAction {
+    let trimmed = args.trim();
+    if trimmed.is_empty() {
+        return RatingCommandsAction::Show;
+    }
+
+    let mut tokens = trimmed.split_whitespace();
+    let Some(first) = tokens.next() else {
+        return RatingCommandsAction::Show;
+    };
+
+    if first.eq_ignore_ascii_case("reset") {
+        let delta = match tokens.next() {
+            None => None,
+            Some("+") => Some(1),
+            Some("-" | "−") => Some(-1),
+            Some(_) => return RatingCommandsAction::InvalidUsage,
+        };
+        return RatingCommandsAction::Reset { delta };
+    }
+
+    let (is_emoji, rest_first) = if first.eq_ignore_ascii_case("emoji") {
+        let Some(next) = tokens.next() else {
+            return RatingCommandsAction::InvalidUsage;
+        };
+        (true, next)
+    } else {
+        (false, first)
+    };
+
+    let Some(second) = tokens.next() else {
+        return RatingCommandsAction::InvalidUsage;
+    };
+
+    // Support both `<+|-> <set|add|remove>` and `<set|add|remove> <+|->`
+    let (delta, op) = if let (Some(d), Some(o)) = (parse_sign(rest_first), parse_op(second)) {
+        (d, o)
+    } else if let (Some(o), Some(d)) = (parse_op(rest_first), parse_sign(second)) {
+        (d, o)
+    } else {
+        return RatingCommandsAction::InvalidUsage;
+    };
+
+    let remaining: String = tokens.collect::<Vec<_>>().join(" ");
+    let items: Vec<String> = remaining
+        .split(',')
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if items.is_empty() {
+        return RatingCommandsAction::InvalidUsage;
+    }
+
+    RatingCommandsAction::Edit {
+        is_emoji,
+        delta,
+        op,
+        items,
+    }
+}
+
+fn parse_sign(s: &str) -> Option<i32> {
+    match s {
+        "+" => Some(1),
+        "-" | "−" => Some(-1),
+        _ => None,
+    }
+}
+
+fn parse_op(s: &str) -> Option<TriggerEditOp> {
+    match s.to_lowercase().as_str() {
+        "set" => Some(TriggerEditOp::Set),
+        "add" => Some(TriggerEditOp::Add),
+        "remove" | "del" | "rm" => Some(TriggerEditOp::Remove),
+        _ => None,
+    }
+}
+
+pub fn format_triggers_message(triggers: &ChatRepTriggers, updated_banner: bool) -> String {
+    let prefix = if updated_banner {
+        "Настройки рейтинга обновлены.\n\n"
+    } else {
+        ""
+    };
+    format!(
+        "{prefix}Настройки реакций этого чата:\n\n\
+         + команды: {}\n\
+         + эмодзи: {}\n\n\
+         - команды: {}\n\
+         - эмодзи: {}\n\n\
+         Изменение (только админ):\n\
+         /rating_commands + set слово, другое слово\n\
+         /rating_commands - add слово\n\
+         /rating_commands emoji + set 👍, 🔥\n\
+         /rating_commands emoji - remove 👎\n\
+         /rating_commands reset +|-",
+        triggers.pos_words.join(", "),
+        triggers.pos_emojis.join(", "),
+        triggers.neg_words.join(", "),
+        triggers.neg_emojis.join(", "),
+    )
+}
+
+pub fn format_rep_outcome(
+    giver_label: &str,
+    target_label: &str,
+    outcome: &RepChangeOutcome,
+) -> Option<String> {
+    match outcome {
+        RepChangeOutcome::Applied {
+            giver_balance,
+            target_balance,
+            delta,
+            self_cost,
+            ..
+        } => {
+            let abs = delta.unsigned_abs() as i64;
+            let pts = plural_ru(abs, "очко", "очка", "очков");
+            if *delta == 1 {
+                Some(format!(
+                    "{} ({}) повысил репутацию {} ({})",
+                    escape_html(giver_label),
+                    giver_balance,
+                    escape_html(target_label),
+                    target_balance,
+                ))
+            } else if *delta > 1 {
+                Some(format!(
+                    "{} ({}) увеличил репутацию {} ({}) на {} {}.",
+                    escape_html(giver_label),
+                    giver_balance,
+                    escape_html(target_label),
+                    target_balance,
+                    abs,
+                    pts,
+                ))
+            } else if *delta == -1 && *self_cost > 0 {
+                Some(format!(
+                    "{} ({}) снял с {} ({}) очко репутации, заплатив за это своей репутацией.",
+                    escape_html(giver_label),
+                    giver_balance,
+                    escape_html(target_label),
+                    target_balance,
+                ))
+            } else if *delta == -1 {
+                Some(format!(
+                    "{} ({}) снял с {} ({}) очко репутации.",
+                    escape_html(giver_label),
+                    giver_balance,
+                    escape_html(target_label),
+                    target_balance,
+                ))
+            } else if *self_cost > 0 {
+                Some(format!(
+                    "{} ({}) снизил репутацию {} ({}) на {} {}, заплатив за это своей репутацией.",
+                    escape_html(giver_label),
+                    giver_balance,
+                    escape_html(target_label),
+                    target_balance,
+                    abs,
+                    pts,
+                ))
+            } else {
+                Some(format!(
+                    "{} ({}) снизил репутацию {} ({}) на {} {}.",
+                    escape_html(giver_label),
+                    giver_balance,
+                    escape_html(target_label),
+                    target_balance,
+                    abs,
+                    pts,
+                ))
+            }
+        }
+        RepChangeOutcome::Cooldown { remaining_secs } => Some(format!(
+            "Подождите еще {} перед следующим изменением репутации. ⏳",
+            format_ru_duration_accusative(*remaining_secs)
+        )),
+        RepChangeOutcome::InsufficientSelfBalance {
+            giver_balance,
+            required,
+        } => Some(format!(
+            "Недостаточно репутации для списания (у вас {}, требуется {}).",
+            giver_balance, required
+        )),
+    }
+}
+
+pub fn format_leaderboard(chat_title: &str, entries: &[RatingEntry]) -> String {
+    if entries.is_empty() {
+        return "Рейтинг чата пока пуст. Ответьте «+» или «👍» на сообщение участника!".to_owned();
+    }
+    let mut out = format!("<b>Рейтинг {}</b>\n\n", escape_html(chat_title));
+    for (idx, e) in entries.iter().enumerate() {
+        out.push_str(&format!(
+            "{}. {} — {}\n",
+            idx + 1,
+            escape_html(&e.display_name()),
+            e.balance
+        ));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_triggers() -> ChatRepTriggers {
+        ChatRepTriggers {
+            pos_words: vec!["+".into(), "база".into(), "мое почтение".into()],
+            neg_words: vec!["-".into(), "кринж".into(), "баян".into()],
+            pos_emojis: vec!["👍".into(), "🔥".into()],
+            neg_emojis: vec!["👎".into(), "🤮".into()],
+        }
+    }
+
+    #[test]
+    fn matches_numbers_words_and_emojis() {
+        let t = sample_triggers();
+        assert_eq!(match_rep_trigger("+", &t, 10).map(|x| x.0), Some(1));
+        assert_eq!(match_rep_trigger("-", &t, 10).map(|x| x.0), Some(-1));
+        assert_eq!(match_rep_trigger("5", &t, 10).map(|x| x.0), Some(5));
+        assert_eq!(match_rep_trigger("-10", &t, 10).map(|x| x.0), Some(-10));
+        assert_eq!(match_rep_trigger("11", &t, 10), None);
+        assert_eq!(match_rep_trigger("0", &t, 10), None);
+        assert_eq!(match_rep_trigger("База!", &t, 10).map(|x| x.0), Some(1));
+        assert_eq!(match_rep_trigger("Кринж.", &t, 10).map(|x| x.0), Some(-1));
+        assert_eq!(match_rep_trigger("👍", &t, 10).map(|x| x.0), Some(1));
+        assert_eq!(match_rep_trigger("🤮", &t, 10).map(|x| x.0), Some(-1));
+    }
+
+    #[test]
+    fn parses_rating_commands_both_orders() {
+        assert_eq!(
+            parse_rating_commands_args("+ add кайф, годно"),
+            RatingCommandsAction::Edit {
+                is_emoji: false,
+                delta: 1,
+                op: TriggerEditOp::Add,
+                items: vec!["кайф".into(), "годно".into()],
+            }
+        );
+        assert_eq!(
+            parse_rating_commands_args("add - душнила"),
+            RatingCommandsAction::Edit {
+                is_emoji: false,
+                delta: -1,
+                op: TriggerEditOp::Add,
+                items: vec!["душнила".into()],
+            }
+        );
+        assert_eq!(
+            parse_rating_commands_args("emoji + set 👍, 🔥"),
+            RatingCommandsAction::Edit {
+                is_emoji: true,
+                delta: 1,
+                op: TriggerEditOp::Set,
+                items: vec!["👍".into(), "🔥".into()],
+            }
+        );
+        assert_eq!(
+            parse_rating_commands_args("reset -"),
+            RatingCommandsAction::Reset { delta: Some(-1) }
+        );
+    }
+}
