@@ -1,10 +1,12 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use anyhow::Result;
 use sqlx::PgPool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -93,6 +95,7 @@ pub fn init_tracing(log_format: &str) {
 
 pub async fn run_http_server(bind: String, pool: PgPool, metrics: Arc<Metrics>) -> Result<()> {
     let listener = TcpListener::bind(&bind).await?;
+    let conn_limit = Arc::new(Semaphore::new(16));
     info!(bind = %bind, "observability HTTP server listening");
 
     loop {
@@ -103,57 +106,78 @@ pub async fn run_http_server(bind: String, pool: PgPool, metrics: Arc<Metrics>) 
                 continue;
             }
         };
+        let Ok(permit) = conn_limit.clone().try_acquire_owned() else {
+            let _ = stream
+                .write_all(
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            continue;
+        };
         let pool = pool.clone();
         let metrics = Arc::clone(&metrics);
         tokio::spawn(async move {
+            let _permit = permit;
             let mut buf = [0u8; 1024];
-            let n = match tokio::time::timeout(
-                std::time::Duration::from_secs(2),
-                stream.read(&mut buf),
-            )
-            .await
+            let n = match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut buf)).await
             {
                 Ok(Ok(n)) if n > 0 => n,
                 _ => return,
             };
             let req = String::from_utf8_lossy(&buf[..n]);
             let first_line = req.lines().next().unwrap_or("");
-            let path = first_line.split_whitespace().nth(1).unwrap_or("/");
+            let mut parts = first_line.split_whitespace();
+            let method = parts.next().unwrap_or("");
+            let path = parts.next().unwrap_or("/");
 
-            let (status, content_type, body) = match path {
-                "/healthz" => match sqlx::query_scalar::<_, i32>("SELECT 1")
-                    .fetch_one(&pool)
-                    .await
-                {
-                    Ok(1) => (
-                        "200 OK",
-                        "application/json",
-                        "{\"status\":\"ok\"}\n".to_owned(),
-                    ),
-                    Ok(_) | Err(_) => (
-                        "503 Service Unavailable",
-                        "application/json",
-                        "{\"status\":\"degraded\"}\n".to_owned(),
-                    ),
-                },
-                "/metrics" => (
-                    "200 OK",
-                    "text/plain; version=0.0.4; charset=utf-8",
-                    metrics.render_prometheus(&pool),
-                ),
-                _ => (
-                    "404 Not Found",
+            let (status, content_type, body) = if method != "GET" {
+                (
+                    "405 Method Not Allowed",
                     "text/plain; charset=utf-8",
-                    "not found\n".to_owned(),
-                ),
+                    "method not allowed\n".to_owned(),
+                )
+            } else {
+                match path {
+                    "/healthz" => match tokio::time::timeout(
+                        Duration::from_secs(2),
+                        sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(&pool),
+                    )
+                    .await
+                    {
+                        Ok(Ok(1)) => (
+                            "200 OK",
+                            "application/json",
+                            "{\"status\":\"ok\"}\n".to_owned(),
+                        ),
+                        _ => (
+                            "503 Service Unavailable",
+                            "application/json",
+                            "{\"status\":\"degraded\"}\n".to_owned(),
+                        ),
+                    },
+                    "/metrics" => (
+                        "200 OK",
+                        "text/plain; version=0.0.4; charset=utf-8",
+                        metrics.render_prometheus(&pool),
+                    ),
+                    _ => (
+                        "404 Not Found",
+                        "text/plain; charset=utf-8",
+                        "not found\n".to_owned(),
+                    ),
+                }
             };
 
             let resp = format!(
-                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
-            if let Err(err) = stream.write_all(resp.as_bytes()).await {
-                error!(error = %err, "failed to write observability response");
+            match tokio::time::timeout(Duration::from_secs(2), stream.write_all(resp.as_bytes()))
+                .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => error!(error = %err, "failed to write observability response"),
+                Err(_) => warn!("timed out writing observability response"),
             }
         });
     }
@@ -167,23 +191,22 @@ pub async fn run_healthcheck_probe(bind: &str) -> Result<()> {
     } else {
         bind.to_owned()
     };
-    let mut stream = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        tokio::net::TcpStream::connect(&target),
-    )
-    .await??;
-    stream
-        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
-        .await?;
-    let mut resp = Vec::new();
-    stream.read_to_end(&mut resp).await?;
-    let text = String::from_utf8_lossy(&resp);
-    if text.starts_with("HTTP/1.1 200") {
-        Ok(())
-    } else {
-        anyhow::bail!(
-            "unhealthy response from {target}: {}",
-            text.lines().next().unwrap_or("")
-        );
-    }
+    tokio::time::timeout(Duration::from_secs(4), async move {
+        let mut stream = tokio::net::TcpStream::connect(&target).await?;
+        stream
+            .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await?;
+        let mut resp = Vec::new();
+        stream.take(4096).read_to_end(&mut resp).await?;
+        let text = String::from_utf8_lossy(&resp);
+        if text.starts_with("HTTP/1.1 200") {
+            Ok(())
+        } else {
+            anyhow::bail!(
+                "unhealthy response from {target}: {}",
+                text.lines().next().unwrap_or("")
+            );
+        }
+    })
+    .await?
 }

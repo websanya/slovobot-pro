@@ -18,7 +18,7 @@ use crate::bot::quote_handler::{
 };
 use crate::bot::telegram::{
     chat_type_str, extract_media_info, extract_profanity_skip_ranges, extract_quote_entities,
-    is_chat_admin, is_forum_chat, is_group_chat, is_thread_not_found, send_html,
+    is_forum_chat, is_group_chat, is_message_from_chat_admin, is_thread_not_found, send_html,
 };
 use crate::db::archive::{self, NewMessage};
 use crate::db::media_pool;
@@ -642,9 +642,7 @@ async fn dispatch_command(
             if !is_group {
                 return Ok(());
             }
-            if let Some(u) = msg.from.as_ref()
-                && !is_chat_admin(bot, chat_id, u.id).await
-            {
+            if !is_message_from_chat_admin(bot, msg).await {
                 send_html(
                     bot,
                     chat_id,
@@ -715,9 +713,7 @@ async fn dispatch_command(
                     op,
                     items,
                 } => {
-                    if let Some(u) = msg.from.as_ref()
-                        && !is_chat_admin(bot, chat_id, u.id).await
-                    {
+                    if !is_message_from_chat_admin(bot, msg).await {
                         send_html(
                             bot,
                             chat_id,
@@ -747,9 +743,7 @@ async fn dispatch_command(
                     .await?;
                 }
                 RatingCommandsAction::Reset { delta } => {
-                    if let Some(u) = msg.from.as_ref()
-                        && !is_chat_admin(bot, chat_id, u.id).await
-                    {
+                    if !is_message_from_chat_admin(bot, msg).await {
                         send_html(
                             bot,
                             chat_id,
@@ -806,7 +800,7 @@ async fn dispatch_command(
                 .llm_requests_total
                 .fetch_add(1, Ordering::Relaxed);
             match jokes::generate_ai_joke(
-                &state.http,
+                &state.llm_http,
                 &state.cfg.llm,
                 &state.llm_cooldowns,
                 uid,
@@ -871,7 +865,9 @@ async fn dispatch_command(
             }
             let approved_only = matches!(cmd, BotCommand::Gif);
             let count = parse_batch_count(args);
-            let items = media_pool::fetch_gifs(state.db.pool(), approved_only, count).await?;
+            let pool_scope = (!state.cfg.storage.is_global_media_pool()).then_some(chat_id.0);
+            let items =
+                media_pool::fetch_gifs(state.db.pool(), pool_scope, approved_only, count).await?;
             if items.is_empty() {
                 let empty_msg = if approved_only {
                     "Одобренных гифок пока нет. Используйте /gfi и оцените понравившиеся ответом «+»."
@@ -927,9 +923,7 @@ async fn dispatch_command(
             if !is_group {
                 return Ok(());
             }
-            if let Some(u) = msg.from.as_ref()
-                && !is_chat_admin(bot, chat_id, u.id).await
-            {
+            if !is_message_from_chat_admin(bot, msg).await {
                 send_html(
                     bot,
                     chat_id,
@@ -954,7 +948,9 @@ async fn dispatch_command(
             }
             let frequent = matches!(cmd, BotCommand::Sif);
             let count = parse_batch_count(args);
-            let items = media_pool::fetch_stickers(state.db.pool(), frequent, count).await?;
+            let pool_scope = (!state.cfg.storage.is_global_media_pool()).then_some(chat_id.0);
+            let items =
+                media_pool::fetch_stickers(state.db.pool(), pool_scope, frequent, count).await?;
             if items.is_empty() {
                 send_html(
                     bot,
@@ -1020,6 +1016,13 @@ async fn dispatch_command(
             let mut files = Vec::new();
             if let Ok(mut rd) = tokio::fs::read_dir(dir).await {
                 while let Ok(Some(entry)) = rd.next_entry().await {
+                    // Reject symlinks and subdirectories so RULE_AUDIO_DIR cannot escape its root
+                    let Ok(ft) = entry.file_type().await else {
+                        continue;
+                    };
+                    if !ft.is_file() {
+                        continue;
+                    }
                     if let Some(name) = entry.file_name().to_str() {
                         let lower = name.to_lowercase();
                         if lower.ends_with(".mp3")
@@ -1032,16 +1035,32 @@ async fn dispatch_command(
                 }
             }
             files.sort();
-            match media_pool::next_unseen_rule_episode(state.db.pool(), user.id.0 as i64, &files)
-                .await?
+            match media_pool::find_next_unseen_rule_episode(
+                state.db.pool(),
+                user.id.0 as i64,
+                &files,
+            )
+            .await?
             {
                 Some(filename) => {
                     let full_path = dir.join(&filename);
-                    let mut req = bot.send_audio(chat_id, InputFile::file(full_path));
+                    let mut req = bot.send_audio(chat_id, InputFile::file(full_path.clone()));
                     if let Some(tid) = thread_id {
                         req = req.message_thread_id(tid);
                     }
-                    req.await?;
+                    match req.await {
+                        Ok(_) => {}
+                        Err(err) if thread_id.is_some() && is_thread_not_found(&err) => {
+                            bot.send_audio(chat_id, InputFile::file(full_path)).await?;
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
+                    media_pool::mark_rule_episode_sent(
+                        state.db.pool(),
+                        user.id.0 as i64,
+                        &filename,
+                    )
+                    .await?;
                 }
                 None => {
                     send_html(

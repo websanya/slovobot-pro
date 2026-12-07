@@ -1,0 +1,11 @@
+title = "slovobot-pro betterleaks config"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Synthetic CI test passwords and example placeholders from initial commit ab8fe9a (replaced by trust auth and <placeholder> templates in HEAD)"
+commits = ["ab8fe9a0358edb3fcfc2306eecb07ed973ed2cf2"]
+regexes = [
+  '''(testpass|ci_test_password|CHANGE_ME_LOCAL_ONLY|CHANGE_ME_BEFORE_DEPLOY)''',
+]

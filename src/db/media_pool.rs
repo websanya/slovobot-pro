@@ -51,6 +51,7 @@ pub async fn index_media(
 
 pub async fn fetch_gifs(
     pool: &PgPool,
+    scope_chat_id: Option<i64>,
     approved_only: bool,
     limit: i64,
 ) -> AppResult<Vec<MediaPoolItem>> {
@@ -63,12 +64,15 @@ pub async fn fetch_gifs(
         r#"
         SELECT id, pool_kind, file_unique_id, file_id, status, usage_count, score
         FROM media_pool
-        WHERE pool_kind = 'gif' AND status = $1
+        WHERE pool_kind = 'gif'
+          AND status = $1
+          AND ($2::BIGINT IS NULL OR source_chat_id = $2)
         ORDER BY RANDOM()
-        LIMIT $2
+        LIMIT $3
         "#,
     )
     .bind(status)
+    .bind(scope_chat_id)
     .bind(limit)
     .fetch_all(pool)
     .await?;
@@ -77,6 +81,7 @@ pub async fn fetch_gifs(
 
 pub async fn fetch_stickers(
     pool: &PgPool,
+    scope_chat_id: Option<i64>,
     frequent_mode: bool,
     limit: i64,
 ) -> AppResult<Vec<MediaPoolItem>> {
@@ -85,11 +90,14 @@ pub async fn fetch_stickers(
             r#"
             SELECT id, pool_kind, file_unique_id, file_id, status, usage_count, score
             FROM media_pool
-            WHERE pool_kind = 'sticker' AND status <> 'banned'
+            WHERE pool_kind = 'sticker'
+              AND status <> 'banned'
+              AND ($1::BIGINT IS NULL OR source_chat_id = $1)
             ORDER BY (usage_count + GREATEST(score, 0)) DESC, RANDOM()
-            LIMIT $1
+            LIMIT $2
             "#,
         )
+        .bind(scope_chat_id)
         .bind(limit)
         .fetch_all(pool)
         .await?
@@ -98,11 +106,14 @@ pub async fn fetch_stickers(
             r#"
             SELECT id, pool_kind, file_unique_id, file_id, status, usage_count, score
             FROM media_pool
-            WHERE pool_kind = 'sticker' AND status = 'unreviewed'
+            WHERE pool_kind = 'sticker'
+              AND status = 'unreviewed'
+              AND ($1::BIGINT IS NULL OR source_chat_id = $1)
             ORDER BY RANDOM()
-            LIMIT $1
+            LIMIT $2
             "#,
         )
+        .bind(scope_chat_id)
         .bind(limit)
         .fetch_all(pool)
         .await?
@@ -244,7 +255,7 @@ pub async fn is_gif_enabled(pool: &PgPool, chat_id: i64) -> AppResult<bool> {
     Ok(enabled)
 }
 
-pub async fn next_unseen_rule_episode(
+pub async fn find_next_unseen_rule_episode(
     pool: &PgPool,
     user_id: i64,
     available_files: &[String],
@@ -259,19 +270,19 @@ pub async fn next_unseen_rule_episode(
     .fetch_all(pool)
     .await?;
 
-    let unseen = available_files
+    Ok(available_files
         .iter()
         .find(|f| !seen.iter().any(|s| s == *f))
-        .cloned();
+        .cloned())
+}
 
-    if let Some(ref chosen) = unseen {
-        sqlx::query(
-            "INSERT INTO rule_episodes_sent (user_id, filename) VALUES ($1, $2) ON CONFLICT DO NOTHING",
-        )
-        .bind(user_id)
-        .bind(chosen)
-        .execute(pool)
-        .await?;
-    }
-    Ok(unseen)
+pub async fn mark_rule_episode_sent(pool: &PgPool, user_id: i64, filename: &str) -> AppResult<()> {
+    sqlx::query(
+        "INSERT INTO rule_episodes_sent (user_id, filename) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+    )
+    .bind(user_id)
+    .bind(filename)
+    .execute(pool)
+    .await?;
+    Ok(())
 }

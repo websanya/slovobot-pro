@@ -1,13 +1,60 @@
 use std::collections::{HashMap, HashSet};
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use image::RgbaImage;
+use image::{ImageReader, Limits, RgbaImage};
 use moka::future::Cache;
 use tracing::debug;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::features::text::is_emoji_grapheme;
+
+const MAX_TWEMOJI_BYTES: usize = 1024 * 1024;
+const MAX_DECODE_DIM: u32 = 4096;
+const MAX_DECODE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Decode an untrusted image buffer with strict dimension and allocation limits
+/// to prevent PNG/WebP decompression bombs from OOM-killing the container.
+pub fn decode_rgba_bounded(bytes: &[u8]) -> Option<RgbaImage> {
+    let mut reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(MAX_DECODE_DIM);
+    limits.max_image_height = Some(MAX_DECODE_DIM);
+    limits.max_alloc = Some(MAX_DECODE_ALLOC_BYTES);
+    reader.limits(limits);
+    reader.decode().ok().map(|d| d.to_rgba8())
+}
+
+/// Offload bounded image decoding to Tokio's blocking pool so async workers are never stalled.
+pub async fn decode_rgba_bounded_async(bytes: Vec<u8>) -> Option<RgbaImage> {
+    tokio::task::spawn_blocking(move || decode_rgba_bounded(&bytes))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Read an HTTP response body up to `max_bytes`, aborting early if exceeded (gzip/payload bomb defense).
+pub async fn read_response_bytes_limited(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    if let Some(len) = resp.content_length()
+        && len > max_bytes as u64
+    {
+        return None;
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.ok()? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return None;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Some(buf)
+}
 
 #[derive(Clone)]
 pub struct AssetCache {
@@ -97,20 +144,22 @@ impl AssetCache {
             .send()
             .await
         {
-            Ok(resp) if resp.status().is_success() => match resp.bytes().await {
-                Ok(bytes) => match image::load_from_memory(&bytes) {
-                    Ok(dyn_img) => {
-                        let _ = tokio::fs::create_dir_all(self.cache_dir.join("twemoji")).await;
-                        let _ = tokio::fs::write(&path, &bytes).await;
-                        Some(dyn_img.to_rgba8())
-                    }
-                    Err(err) => {
-                        debug!(hex = %hex_key, error = %err, "failed decoding twemoji png");
-                        None
-                    }
-                },
-                Err(_) => None,
-            },
+            Ok(resp) if resp.status().is_success() => {
+                match read_response_bytes_limited(resp, MAX_TWEMOJI_BYTES).await {
+                    Some(bytes) => match decode_rgba_bounded_async(bytes.clone()).await {
+                        Some(rgba) => {
+                            let _ = tokio::fs::create_dir_all(self.cache_dir.join("twemoji")).await;
+                            let _ = tokio::fs::write(&path, &bytes).await;
+                            Some(rgba)
+                        }
+                        None => {
+                            debug!(hex = %hex_key, "failed decoding twemoji png");
+                            None
+                        }
+                    },
+                    None => None,
+                }
+            }
             _ => None,
         };
 
@@ -165,7 +214,7 @@ impl AssetCache {
 
 async fn load_image_from_disk(path: &Path) -> Option<RgbaImage> {
     let bytes = tokio::fs::read(path).await.ok()?;
-    image::load_from_memory(&bytes).ok().map(|d| d.to_rgba8())
+    decode_rgba_bounded_async(bytes).await
 }
 
 /// Convert a Unicode emoji grapheme cluster to Twemoji filename codepoint sequence.

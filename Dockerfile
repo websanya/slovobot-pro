@@ -1,13 +1,13 @@
 # syntax=docker/dockerfile:1.7
 
-FROM rust:1-bookworm AS builder
+FROM rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
 
 WORKDIR /build
 
 # Build tools required only for static compilation of libwebp-sys
 # hadolint ignore=DL3008
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         build-essential \
         clang \
         pkg-config \
@@ -26,12 +26,15 @@ COPY src ./src
 
 # Touch source files so cargo rebuilds the crate after dependency prebuild
 RUN touch src/lib.rs src/main.rs \
-    && cargo build --release --locked --bin slovobot-pro \
-    && strip target/release/slovobot-pro
+    && cargo build --release --locked --bin slovobot-pro
 
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
 
-# Apply latest Debian security patches on top of the monthly base image so
+LABEL org.opencontainers.image.source="https://github.com/websanya/slovobot-pro" \
+      org.opencontainers.image.description="Rust Telegram bot combining Slovobot analytics, reputation, toxic mechanics, anti-profanity, jokes, media pools, and native QuotLy quote rendering" \
+      org.opencontainers.image.licenses="MIT"
+
+# Apply latest Debian security patches on top of the pinned base image so
 # runtime OS libraries remain free of fixable HIGH/CRITICAL CVEs.
 # hadolint ignore=DL3005,DL3008
 RUN apt-get update \
