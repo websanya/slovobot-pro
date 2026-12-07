@@ -219,6 +219,8 @@ jobs:
       - name: Re-scan exact pushed per-arch GHCR digest (close TOCTOU gap)
         if: success() && steps.push.outputs.digest != ''
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        env:
+          TRIVY_PLATFORM: ${{ matrix.platform }}
         with:
           scan-type: image
           image-ref: ${{ steps.repo.outputs.image }}@${{ steps.push.outputs.digest }}
