@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
@@ -931,7 +932,7 @@ async fn build_bubble_from_archived(
     let media_rgba = if include_media && msg.media_type != "text" {
         if let Some(ref fid) = msg.file_id {
             match download_file_bytes(bot, fid).await {
-                Some(b) => decode_rgba_bounded_async(b).await,
+                Some(b) => decode_rgba_bounded_async(b).await.map(Arc::new),
                 None => None,
             }
         } else {
@@ -999,7 +1000,7 @@ async fn resolve_sender_identity(
     (cid, name, None)
 }
 
-async fn fetch_user_avatar(bot: &Bot, state: &AppState, user_id: i64) -> Option<RgbaImage> {
+async fn fetch_user_avatar(bot: &Bot, state: &AppState, user_id: i64) -> Option<Arc<RgbaImage>> {
     let key = user_id.to_string();
     if let Some(cached) = state.assets.get_cached_disk_image("avatars", &key).await {
         return Some(cached);
@@ -1018,17 +1019,19 @@ async fn fetch_user_avatar(bot: &Bot, state: &AppState, user_id: i64) -> Option<
         .or_else(|| sizes.last())?;
     let bytes = download_file_bytes(bot, &chosen.file.id.0).await?;
     let img = decode_rgba_bounded_async(bytes).await?;
-    state
-        .assets
-        .put_cached_disk_image("avatars", &key, img)
-        .await
+    Some(
+        state
+            .assets
+            .put_cached_disk_image("avatars", &key, img)
+            .await,
+    )
 }
 
 async fn fetch_custom_emojis(
     bot: &Bot,
     state: &AppState,
     entities: &[QuoteEntity],
-) -> HashMap<String, RgbaImage> {
+) -> HashMap<String, Arc<RgbaImage>> {
     let mut ids = HashSet::new();
     for ent in entities {
         if let QuoteEntityKind::CustomEmoji(id) = &ent.kind {
@@ -1065,11 +1068,11 @@ async fn fetch_custom_emojis(
                         && let Some(bytes) = download_file_bytes(bot, &fid).await
                         && let Some(rgba) = decode_rgba_bounded_async(bytes).await
                     {
-                        state
+                        let arc = state
                             .assets
-                            .put_cached_disk_image("cemoji", &cid, rgba.clone())
+                            .put_cached_disk_image("cemoji", &cid, rgba)
                             .await;
-                        out.insert(cid, rgba);
+                        out.insert(cid, arc);
                     }
                 }
             }

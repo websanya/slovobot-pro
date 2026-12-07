@@ -1,10 +1,13 @@
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use dashmap::DashMap;
+use moka::sync::Cache as SyncCache;
 use teloxide::payloads::SetMyCommandsSetters;
 use teloxide::prelude::*;
 use teloxide::types::{BotCommand as TgBotCommand, BotCommandScope};
+use tokio::sync::watch;
 use tracing::{info, warn};
 
 use slovobot_pro::bot::AppState;
@@ -29,9 +32,8 @@ async fn main() -> Result<()> {
         return run_healthcheck_probe(&bind).await;
     }
 
-    // Ensure single deterministic rustls crypto provider across sqlx, reqwest, and teloxide
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // Install aws-lc-rs as the single deterministic rustls CryptoProvider (PQC-ready 2026 default)
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let cfg = AppConfig::load()?;
     init_tracing(&cfg.observability.log_format);
@@ -41,17 +43,21 @@ async fn main() -> Result<()> {
     let metrics = Arc::new(Metrics::default());
 
     let db = Database::connect_and_migrate(&cfg.database).await?;
+    let db_pool_for_shutdown = db.pool().clone();
 
-    if !cfg.observability.metrics_bind.trim().is_empty() {
+    let (http_shutdown_tx, http_shutdown_rx) = watch::channel(false);
+    let http_server_task = if !cfg.observability.metrics_bind.trim().is_empty() {
         let bind = cfg.observability.metrics_bind.clone();
         let pool = db.pool().clone();
         let metrics_c = Arc::clone(&metrics);
-        tokio::spawn(async move {
-            if let Err(err) = run_http_server(bind, pool, metrics_c).await {
+        Some(tokio::spawn(async move {
+            if let Err(err) = run_http_server(bind, pool, metrics_c, http_shutdown_rx).await {
                 warn!(error = %err, "observability HTTP server exited");
             }
-        });
-    }
+        }))
+    } else {
+        None
+    };
 
     // Build reqwest client for Telegram (with optional HTTP/HTTPS/SOCKS5 proxy)
     let mut tg_client_builder = teloxide::net::default_reqwest_settings();
@@ -107,6 +113,17 @@ async fn main() -> Result<()> {
     if let Err(err) = assets.ensure_dirs() {
         warn!(error = %err, "failed creating cache directories (continuing)");
     }
+    let assets_for_prune = assets.clone();
+    tokio::spawn(async move {
+        assets_for_prune
+            .prune_stale_disk_files(Duration::from_secs(30 * 86_400))
+            .await;
+    });
+
+    let llm_cooldowns = SyncCache::builder()
+        .max_capacity(10_000)
+        .time_to_live(Duration::from_secs(cfg.llm.user_cooldown_secs.max(1)))
+        .build();
 
     let state = AppState {
         cfg: Arc::clone(&cfg),
@@ -118,7 +135,7 @@ async fn main() -> Result<()> {
         metrics,
         bot_username: Arc::new(bot_username),
         bot_user_id,
-        llm_cooldowns: Arc::new(DashMap::new()),
+        llm_cooldowns,
         dm_forward_batches: Arc::new(DashMap::new()),
     };
 
@@ -127,15 +144,51 @@ async fn main() -> Result<()> {
         .branch(Update::filter_callback_query().endpoint(handle_callback_query));
 
     info!("starting slovobot-pro long-polling dispatcher");
-    Dispatcher::builder(bot, handler)
+    let mut dispatcher = Dispatcher::builder(bot, handler)
         .dependencies(dptree::deps![state])
-        .enable_ctrlc_handler()
-        .build()
-        .dispatch()
-        .await;
+        .build();
+    let shutdown_token = dispatcher.shutdown_token();
+
+    tokio::spawn(async move {
+        wait_for_shutdown_signal().await;
+        info!("shutdown signal received; draining Telegram dispatcher and HTTP server");
+        let _ = http_shutdown_tx.send(true);
+        if let Err(err) = shutdown_token.shutdown() {
+            warn!(error = ?err, "dispatcher shutdown token already triggered");
+        }
+    });
+
+    dispatcher.dispatch().await;
+
+    if let Some(task) = http_server_task {
+        let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+    }
+    db_pool_for_shutdown.close().await;
 
     info!("slovobot-pro shut down cleanly");
     Ok(())
+}
+
+async fn wait_for_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut sigterm) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = sigterm.recv() => {}
+                }
+            }
+            Err(_) => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 async fn register_bot_commands(bot: &Bot, rule_enabled: bool) {

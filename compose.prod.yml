@@ -2,7 +2,7 @@
 # Deployed by .github/workflows/deploy.yml (never compiles Rust on the server).
 services:
   postgres:
-    image: postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+    image: postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f
     restart: unless-stopped
     shm_size: 256mb
     mem_limit: 512m
@@ -22,7 +22,8 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
       POSTGRES_DB: ${POSTGRES_DB:-slovobot}
     volumes:
-      - pgdata:/var/lib/postgresql/data
+      # PostgreSQL 18+ mounts /var/lib/postgresql (PGDATA=/var/lib/postgresql/19/docker)
+      - pgdata:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-slovobot} -d ${POSTGRES_DB:-slovobot}"]
       interval: 10s
@@ -40,6 +41,7 @@ services:
   bot:
     image: ${SLOVOBOT_IMAGE:?SLOVOBOT_IMAGE must be set to an immutable ghcr.io digest}
     restart: unless-stopped
+    stop_grace_period: 15s
     depends_on:
       postgres:
         condition: service_healthy

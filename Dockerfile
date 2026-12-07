@@ -1,21 +1,24 @@
 # syntax=docker/dockerfile:1.7
 
-FROM rust:1-bookworm@sha256:e8e9a26557403bec5a37ba8b0c3f57ec0992f984ade7dee820071ab418a86b85 AS builder
+FROM rust:1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS builder
 
 WORKDIR /build
 
-# Build tools required only for static compilation of libwebp-sys
+# Build tools required only for static compilation of libwebp-sys and aws-lc-sys
 # hadolint ignore=DL3008
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         build-essential \
         clang \
+        cmake \
         pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
 # Cache dependency compilation separately from application source
 COPY Cargo.toml Cargo.lock ./
-RUN mkdir -p src migrations \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    mkdir -p src migrations \
     && printf 'fn main() {}\n' > src/main.rs \
     && printf '' > src/lib.rs \
     && cargo build --release --locked \
@@ -25,10 +28,12 @@ COPY migrations ./migrations
 COPY src ./src
 
 # Touch source files so cargo rebuilds the crate after dependency prebuild
-RUN touch src/lib.rs src/main.rs \
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    touch src/lib.rs src/main.rs \
     && cargo build --release --locked --bin slovobot-pro
 
-FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e AS runtime
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS runtime
 
 LABEL org.opencontainers.image.source="https://github.com/websanya/slovobot-pro" \
       org.opencontainers.image.description="Rust Telegram bot combining Slovobot analytics, reputation, toxic mechanics, anti-profanity, jokes, media pools, and native QuotLy quote rendering" \

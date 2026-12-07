@@ -158,7 +158,7 @@ async fn full_postgres_integration_suite() {
             Some(topic_id),
             carol,
             Some(101),
-            "И Postgres 17 отличный выбор",
+            "И Postgres 19 отличный выбор",
             true,
         ),
         (

@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use image::{Rgba, RgbaImage};
 
@@ -8,7 +9,7 @@ use slovobot_pro::render::{
     QuoteReplyPreview, render_sync,
 };
 
-fn synthetic_avatar() -> RgbaImage {
+fn synthetic_avatar() -> Arc<RgbaImage> {
     let mut img = RgbaImage::new(128, 128);
     for y in 0..128 {
         for x in 0..128 {
@@ -18,10 +19,10 @@ fn synthetic_avatar() -> RgbaImage {
             img.put_pixel(x, y, Rgba([r, g, b, 255]));
         }
     }
-    img
+    Arc::new(img)
 }
 
-fn synthetic_photo() -> RgbaImage {
+fn synthetic_photo() -> Arc<RgbaImage> {
     let mut img = RgbaImage::from_pixel(400, 600, Rgba([28, 34, 52, 255]));
     // High-contrast focal banner in the middle-upper band
     for y in 180..320 {
@@ -34,10 +35,10 @@ fn synthetic_photo() -> RgbaImage {
             img.put_pixel(x, y, stripe);
         }
     }
-    img
+    Arc::new(img)
 }
 
-fn synthetic_emoji_rgba(color: [u8; 4]) -> RgbaImage {
+fn synthetic_emoji_rgba(color: [u8; 4]) -> Arc<RgbaImage> {
     let mut img = RgbaImage::new(72, 72);
     let cx = 36.0f32;
     let cy = 36.0f32;
@@ -52,7 +53,7 @@ fn synthetic_emoji_rgba(color: [u8; 4]) -> RgbaImage {
             }
         }
     }
-    img
+    Arc::new(img)
 }
 
 #[test]

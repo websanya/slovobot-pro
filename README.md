@@ -1,10 +1,10 @@
 # slovobot-pro
 
-Telegram-бот на Rust (`teloxide` + PostgreSQL 17 + нативный рендер `tiny-skia` / `cosmic-text` / `webp`), объединяющий возможности **Словобот** (`@Slov0bot`) и генератор цитат **QuotLy** (`@QuotLyBot`) в одном контейнере.
+Telegram-бот на Rust (`teloxide` + PostgreSQL 19 + нативный рендер `tiny-skia` / `cosmic-text` / `webp`), объединяющий возможности **Словобот** (`@Slov0bot`) и генератор цитат **QuotLy** (`@QuotLyBot`) в одном контейнере.
 
 ## Возможности
 
-### Аналитика и история чата (PostgreSQL 17, бессрочный архив)
+### Аналитика и история чата (PostgreSQL 19, бессрочный архив)
 - `/stat` — статистика группы (сообщения, стикеры, GIF, видео, фото, голосовые, файлы, рейтинг активности, период наблюдения).
 - `/me` — персональная статистика и вклад по типам медиа в группе; в ЛС — глобальная сводка по всем общим чатам.
 - `/top` — топ-100 самых частых слов (чата в группе, личного лексикона в ЛС).
@@ -31,7 +31,7 @@ Telegram-бот на Rust (`teloxide` + PostgreSQL 17 + нативный рен�
 - `/gif [1-12]`, `/gfi [1-12]`, `/gif_off`, `/sfi [1-12]`, `/sif [1-12]` — курируемый пул гифок и стикеров чата с оценкой `+` / `-` (по умолчанию изолирован per-chat через `MEDIA_POOL_SCOPE=chat`).
 - `/rule` — опциональная выдача аудиовыпусков без повторов при заданной папке `RULE_AUDIO_DIR`.
 
-## Быстрый старт (Docker Compose + PostgreSQL 17)
+## Быстрый старт (Docker Compose + PostgreSQL 19)
 
 1. Создайте `.env` из шаблона:
    ```bash
@@ -43,8 +43,8 @@ Telegram-бот на Rust (`teloxide` + PostgreSQL 17 + нативный рен�
    ```bash
    docker compose up -d --build
    ```
-   Для продакшн-сервера используйте [compose.prod.yml](compose.prod.yml) с неизменяемым digest-образом из GHCR (`SLOVOBOT_IMAGE=ghcr.io/websanya/slovobot-pro@sha256:...`).
-4. Логический бэкап PostgreSQL 17 (под Restic / Borg / S3):
+   Для продакшн-сервера используйте [compose.prod.yml](compose.prod.yml) с неизменяемым multi-arch (`amd64` + `arm64`) digest-образом из GHCR (`SLOVOBOT_IMAGE=ghcr.io/websanya/slovobot-pro@sha256:...`).
+4. Логический бэкап PostgreSQL 19 (под Restic / Borg / S3):
    ```bash
    BACKUP_DIR=/var/backups/slovobot ./deploy/backup-postgres.sh
    ```

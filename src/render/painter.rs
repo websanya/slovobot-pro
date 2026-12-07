@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use cosmic_text::{
     Attrs, Buffer, Color as CtColor, Family, FontSystem, Metrics, Shaping, Style, SwashCache,
@@ -68,6 +69,8 @@ pub fn author_color_rgb(sender_id: i64) -> (u8, u8, u8) {
     AUTHOR_PALETTE[idx]
 }
 
+static FONT_SYSTEM: OnceLock<Mutex<FontSystem>> = OnceLock::new();
+
 struct PreparedBubble<'a> {
     input: &'a QuoteBubbleInput,
     is_last_in_group: bool,
@@ -81,7 +84,7 @@ struct PreparedBubble<'a> {
     media_h: f32,
     body_buf: Option<Buffer>,
     body_h: f32,
-    inline_assets: Vec<RgbaImage>,
+    inline_assets: Vec<Arc<RgbaImage>>,
     bubble_w: f32,
     bubble_h: f32,
     y_offset: f32,
@@ -89,7 +92,10 @@ struct PreparedBubble<'a> {
 
 pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
     let s = job.scale.clamp(1.0, 4.0);
-    let mut font_system = FontSystem::new();
+    let mut font_system = FONT_SYSTEM
+        .get_or_init(|| Mutex::new(FontSystem::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut swash_cache = SwashCache::new();
 
     // Logical layout dimensions scaled cleanly up-front
@@ -129,7 +135,7 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
             };
         }
 
-        let mut inline_assets: Vec<RgbaImage> = Vec::new();
+        let mut inline_assets: Vec<Arc<RgbaImage>> = Vec::new();
         let mut content_w = 0.0f32;
         let mut content_h = 0.0f32;
 
@@ -251,10 +257,12 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
 
         // 3. Embedded media (/q m) + optional smart focal crop (/q c)
         let (media_img, _media_w, media_h) = if let Some(ref raw_media) = msg.media_rgba {
-            let processed = if job.smart_crop {
-                focal_crop(raw_media, 2.2)
+            let cropped_owned;
+            let processed: &RgbaImage = if job.smart_crop {
+                cropped_owned = focal_crop(raw_media, 2.2);
+                &cropped_owned
             } else {
-                raw_media.clone()
+                raw_media.as_ref()
             };
             let max_mw = max_content_w;
             let max_mh = if job.smart_crop { 150.0 * s } else { 240.0 * s };
@@ -263,7 +271,7 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
                 .min(1.0);
             let mw = ((processed.width() as f32 * scale_f).round() as u32).max(1);
             let mh = ((processed.height() as f32 * scale_f).round() as u32).max(1);
-            let resized = imageops::resize(&processed, mw, mh, imageops::FilterType::Lanczos3);
+            let resized = imageops::resize(processed, mw, mh, imageops::FilterType::Lanczos3);
             content_w = content_w.max(mw as f32);
             content_h += mh as f32
                 + if !msg.text.is_empty() {
@@ -442,7 +450,7 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
                 avatar_size,
                 pb.input.sender_id,
                 &pb.input.sender_name,
-                pb.input.avatar_rgba.as_ref(),
+                pb.input.avatar_rgba.as_deref(),
             );
         }
 
@@ -604,6 +612,8 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
         }
     }
 
+    drop(font_system);
+
     Ok(pixmap_to_straight_rgba(&pixmap))
 }
 
@@ -743,7 +753,7 @@ fn draw_text_buffer(
     origin_x: f32,
     origin_y: f32,
     scale: f32,
-    inline_assets: &[RgbaImage],
+    inline_assets: &[Arc<RgbaImage>],
 ) {
     // Merge contiguous code/pre/spoiler glyph boxes per line so pills have seamless rounded edges
     let mut code_spans: Vec<(f32, f32, f32, f32)> = Vec::new();
@@ -839,6 +849,7 @@ fn draw_text_buffer(
     }
 
     // Pass 2: glyphs, inline emojis, underline & strikethrough
+    let mut emoji_pixmap_cache: HashMap<(usize, u32), Option<Pixmap>> = HashMap::new();
     for run in buffer.layout_runs() {
         let baseline_y = origin_y + run.line_y;
         let line_top = origin_y + run.line_top;
@@ -852,13 +863,18 @@ fn draw_text_buffer(
                 && let Some(emoji_img) = inline_assets.get(inline_idx - 1)
             {
                 let target_sz = (glyph.font_size * 1.12).round().max(8.0) as u32;
-                let resized = imageops::resize(
-                    emoji_img,
-                    target_sz,
-                    target_sz,
-                    imageops::FilterType::Lanczos3,
-                );
-                if let Some(epm) = straight_rgba_to_pixmap(&resized) {
+                let cached_pm = emoji_pixmap_cache
+                    .entry((inline_idx, target_sz))
+                    .or_insert_with(|| {
+                        let resized = imageops::resize(
+                            emoji_img.as_ref(),
+                            target_sz,
+                            target_sz,
+                            imageops::FilterType::Lanczos3,
+                        );
+                        straight_rgba_to_pixmap(&resized)
+                    });
+                if let Some(epm) = cached_pm.as_ref() {
                     let ex = (gx + (glyph.w - target_sz as f32) * 0.5).round() as i32;
                     let ey = (line_top + (line_h - target_sz as f32) * 0.5).round() as i32;
                     pixmap.draw_pixmap(
@@ -1101,14 +1117,25 @@ fn attrs_from_style(style: usize, color: CtColor, inline_asset_idx: usize) -> At
         .metadata(pack_metadata(style, inline_asset_idx))
 }
 
+fn push_inline_asset(inline_assets: &mut Vec<Arc<RgbaImage>>, img: &Arc<RgbaImage>) -> usize {
+    if let Some(pos) = inline_assets
+        .iter()
+        .position(|existing| Arc::ptr_eq(existing, img))
+    {
+        return pos + 1;
+    }
+    inline_assets.push(Arc::clone(img));
+    inline_assets.len()
+}
+
 /// Convert Telegram UTF-16 entity offsets into UTF-8 byte ranges, sweep overlapping entities
 /// into elementary non-overlapping intervals, and replace Twemoji/CustomEmoji with EM SPACE placeholders.
 fn build_rich_spans(
     text: &str,
     entities: &[QuoteEntity],
-    twemoji_map: &HashMap<String, RgbaImage>,
-    custom_emojis: &HashMap<String, RgbaImage>,
-    inline_assets: &mut Vec<RgbaImage>,
+    twemoji_map: &HashMap<String, Arc<RgbaImage>>,
+    custom_emojis: &HashMap<String, Arc<RgbaImage>>,
+    inline_assets: &mut Vec<Arc<RgbaImage>>,
 ) -> Vec<(String, usize, CtColor, usize)> {
     let utf16_to_byte = build_utf16_offset_map(text);
     let max_u16 = utf16_to_byte.len().saturating_sub(1);
@@ -1167,8 +1194,7 @@ fn build_rich_spans(
         if let Some(cid) = custom_id
             && let Some(img) = custom_emojis.get(cid)
         {
-            inline_assets.push(img.clone());
-            let idx = inline_assets.len();
+            let idx = push_inline_asset(inline_assets, img);
             spans.push(("\u{2003}".to_owned(), style, color, idx));
             continue;
         }
@@ -1189,8 +1215,8 @@ fn build_plain_emoji_spans(
     text: &str,
     style: usize,
     color: CtColor,
-    twemoji_map: &HashMap<String, RgbaImage>,
-    inline_assets: &mut Vec<RgbaImage>,
+    twemoji_map: &HashMap<String, Arc<RgbaImage>>,
+    inline_assets: &mut Vec<Arc<RgbaImage>>,
 ) -> Vec<(String, usize, CtColor, usize)> {
     let mut out = Vec::new();
     let mut acc = String::new();
@@ -1201,8 +1227,7 @@ fn build_plain_emoji_spans(
             if !acc.is_empty() {
                 out.push((std::mem::take(&mut acc), style, color, 0));
             }
-            inline_assets.push(img.clone());
-            let idx = inline_assets.len();
+            let idx = push_inline_asset(inline_assets, img);
             out.push(("\u{2003}".to_owned(), style, color, idx));
         } else {
             acc.push_str(g);

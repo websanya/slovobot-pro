@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
 
 use image::{ImageReader, Limits, RgbaImage};
 use moka::future::Cache;
@@ -13,6 +14,7 @@ use crate::features::text::is_emoji_grapheme;
 const MAX_TWEMOJI_BYTES: usize = 1024 * 1024;
 const MAX_DECODE_DIM: u32 = 4096;
 const MAX_DECODE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
+const AVATAR_DISK_TTL: Duration = Duration::from_secs(24 * 3600);
 
 /// Decode an untrusted image buffer with strict dimension and allocation limits
 /// to prevent PNG/WebP decompression bombs from OOM-killing the container.
@@ -61,7 +63,7 @@ pub struct AssetCache {
     cache_dir: PathBuf,
     twemoji_base_url: String,
     http: reqwest::Client,
-    ram_images: Cache<String, Option<RgbaImage>>,
+    ram_images: Cache<String, Option<Arc<RgbaImage>>>,
     offline_twemoji: bool,
 }
 
@@ -90,11 +92,47 @@ impl AssetCache {
         Ok(())
     }
 
+    /// Remove stale cached PNGs older than `max_age` across disk cache subdirectories
+    /// so the mounted cache volume cannot grow without bound over months of uptime.
+    pub async fn prune_stale_disk_files(&self, max_age: Duration) -> usize {
+        let now = SystemTime::now();
+        let mut removed = 0usize;
+        for subdir in ["avatars", "cemoji", "twemoji"] {
+            let dir = self.cache_dir.join(subdir);
+            let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
+                continue;
+            };
+            while let Ok(Some(entry)) = entries.next_entry().await {
+                let Ok(ft) = entry.file_type().await else {
+                    continue;
+                };
+                if !ft.is_file() {
+                    continue;
+                }
+                let Ok(meta) = entry.metadata().await else {
+                    continue;
+                };
+                let Ok(mtime) = meta.modified() else {
+                    continue;
+                };
+                if now.duration_since(mtime).is_ok_and(|age| age > max_age)
+                    && tokio::fs::remove_file(entry.path()).await.is_ok()
+                {
+                    removed += 1;
+                }
+            }
+        }
+        if removed > 0 {
+            debug!(removed, "pruned stale cached asset files from disk");
+        }
+        removed
+    }
+
     /// Collect and prefetch Twemoji PNGs for all emoji graphemes appearing in a slice of texts.
     pub async fn prefetch_twemojis_for_texts<'a>(
         &self,
         texts: impl IntoIterator<Item = &'a str>,
-    ) -> HashMap<String, RgbaImage> {
+    ) -> HashMap<String, Arc<RgbaImage>> {
         let mut keys = HashSet::new();
         for text in texts {
             for g in text.graphemes(true) {
@@ -112,7 +150,7 @@ impl AssetCache {
         out
     }
 
-    pub async fn get_twemoji(&self, grapheme: &str) -> Option<RgbaImage> {
+    pub async fn get_twemoji(&self, grapheme: &str) -> Option<Arc<RgbaImage>> {
         let hex_key = grapheme_to_twemoji_hex(grapheme);
         if hex_key.is_empty() {
             return None;
@@ -126,8 +164,10 @@ impl AssetCache {
             .cache_dir
             .join("twemoji")
             .join(format!("{hex_key}.png"));
-        if let Some(img) = load_image_from_disk(&path).await {
-            self.ram_images.insert(cache_key, Some(img.clone())).await;
+        if let Some(img) = load_image_from_disk(&path, None).await {
+            self.ram_images
+                .insert(cache_key, Some(Arc::clone(&img)))
+                .await;
             return Some(img);
         }
 
@@ -150,7 +190,7 @@ impl AssetCache {
                         Some(rgba) => {
                             let _ = tokio::fs::create_dir_all(self.cache_dir.join("twemoji")).await;
                             let _ = tokio::fs::write(&path, &bytes).await;
-                            Some(rgba)
+                            Some(Arc::new(rgba))
                         }
                         None => {
                             debug!(hex = %hex_key, "failed decoding twemoji png");
@@ -167,7 +207,7 @@ impl AssetCache {
         fetched
     }
 
-    pub async fn get_cached_disk_image(&self, subdir: &str, id: &str) -> Option<RgbaImage> {
+    pub async fn get_cached_disk_image(&self, subdir: &str, id: &str) -> Option<Arc<RgbaImage>> {
         let safe_id: String = id
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
@@ -180,9 +220,14 @@ impl AssetCache {
             return cached;
         }
         let path = self.cache_dir.join(subdir).join(format!("{safe_id}.png"));
-        let loaded = load_image_from_disk(&path).await;
-        if loaded.is_some() {
-            self.ram_images.insert(key, loaded.clone()).await;
+        let max_age = if subdir == "avatars" {
+            Some(AVATAR_DISK_TTL)
+        } else {
+            None
+        };
+        let loaded = load_image_from_disk(&path, max_age).await;
+        if let Some(ref img) = loaded {
+            self.ram_images.insert(key, Some(Arc::clone(img))).await;
         }
         loaded
     }
@@ -192,13 +237,14 @@ impl AssetCache {
         subdir: &str,
         id: &str,
         img: RgbaImage,
-    ) -> Option<RgbaImage> {
+    ) -> Arc<RgbaImage> {
+        let img = Arc::new(img);
         let safe_id: String = id
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
             .collect();
         if safe_id.is_empty() {
-            return Some(img);
+            return img;
         }
         let dir = self.cache_dir.join(subdir);
         let _ = tokio::fs::create_dir_all(&dir).await;
@@ -207,14 +253,25 @@ impl AssetCache {
             let _ = tokio::fs::write(&path, png_bytes).await;
         }
         let key = format!("{subdir}:{safe_id}");
-        self.ram_images.insert(key, Some(img.clone())).await;
-        Some(img)
+        self.ram_images.insert(key, Some(Arc::clone(&img))).await;
+        img
     }
 }
 
-async fn load_image_from_disk(path: &Path) -> Option<RgbaImage> {
+async fn load_image_from_disk(path: &Path, max_age: Option<Duration>) -> Option<Arc<RgbaImage>> {
+    if let Some(limit) = max_age {
+        let meta = tokio::fs::metadata(path).await.ok()?;
+        let mtime = meta.modified().ok()?;
+        if SystemTime::now()
+            .duration_since(mtime)
+            .ok()
+            .is_some_and(|age| age > limit)
+        {
+            return None;
+        }
+    }
     let bytes = tokio::fs::read(path).await.ok()?;
-    decode_rgba_bounded_async(bytes).await
+    decode_rgba_bounded_async(bytes).await.map(Arc::new)
 }
 
 /// Convert a Unicode emoji grapheme cluster to Twemoji filename codepoint sequence.
@@ -239,5 +296,43 @@ mod tests {
         assert_eq!(grapheme_to_twemoji_hex("❤️"), "2764");
         assert_eq!(grapheme_to_twemoji_hex("👍🏽"), "1f44d-1f3fd");
         assert_eq!(grapheme_to_twemoji_hex("🔥"), "1f525");
+    }
+
+    #[tokio::test]
+    async fn prunes_only_stale_regular_files() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!(
+                "test_asset_prune_{}_{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(SystemTime::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+        let cache = AssetCache::new(
+            dir.clone(),
+            "https://example.invalid".to_owned(),
+            reqwest::Client::new(),
+        );
+        cache.ensure_dirs().unwrap();
+        let file = dir.join("avatars").join("123.png");
+        tokio::fs::write(&file, b"stub").await.unwrap();
+
+        // Fresh file survives a 1-hour threshold
+        assert_eq!(
+            cache
+                .prune_stale_disk_files(Duration::from_secs(3600))
+                .await,
+            0
+        );
+        assert!(file.exists());
+
+        // Zero-age threshold removes the file
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert_eq!(cache.prune_stale_disk_files(Duration::ZERO).await, 1);
+        assert!(!file.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

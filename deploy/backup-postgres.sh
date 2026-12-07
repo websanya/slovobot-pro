@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Logical PostgreSQL 17 backup script (ready for off-host Restic/Borg/S3 sync).
+# Logical PostgreSQL 19 backup script (ready for off-host Restic/Borg/S3 sync).
 # Usage: BACKUP_DIR=/var/backups/slovobot ./deploy/backup-postgres.sh
 set -euo pipefail
 umask 077

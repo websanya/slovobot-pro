@@ -18,7 +18,7 @@ lint: ## Run strict clippy lints (native cargo)
 test-unit: ## Run unit & renderer tests (no Postgres required)
 	cargo test --lib --tests
 
-test: ## Run full test suite (requires DATABASE_URL pointing to Postgres 17)
+test: ## Run full test suite (requires DATABASE_URL pointing to Postgres 19)
 	cargo test --all-targets --locked
 
 docker-build: ## Build production hardened Docker image

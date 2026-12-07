@@ -1,6 +1,7 @@
 use std::time::{Duration, Instant};
 
-use dashmap::DashMap;
+use moka::ops::compute::Op;
+use moka::sync::Cache as SyncCache;
 use scraper::{Html, Selector};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -153,7 +154,7 @@ fn is_loopback_base_url(raw: &str) -> bool {
 pub async fn generate_ai_joke(
     http: &reqwest::Client,
     cfg: &LlmConfig,
-    cooldowns: &DashMap<i64, Instant>,
+    cooldowns: &SyncCache<i64, Instant>,
     user_id: i64,
     topic: Option<&str>,
 ) -> AiJokeOutcome {
@@ -162,13 +163,20 @@ pub async fn generate_ai_joke(
     }
 
     let now = Instant::now();
-    if let Some(prev) = cooldowns.get(&user_id) {
-        let elapsed = now.duration_since(*prev).as_secs();
-        if elapsed < cfg.user_cooldown_secs {
-            return AiJokeOutcome::Cooldown(cfg.user_cooldown_secs - elapsed);
+    let mut remaining_secs: Option<u64> = None;
+    cooldowns.entry(user_id).and_compute_with(|maybe_entry| {
+        if let Some(entry) = maybe_entry {
+            let elapsed = now.duration_since(*entry.value()).as_secs();
+            if elapsed < cfg.user_cooldown_secs {
+                remaining_secs = Some(cfg.user_cooldown_secs - elapsed);
+                return Op::Nop;
+            }
         }
+        Op::Put(now)
+    });
+    if let Some(wait) = remaining_secs {
+        return AiJokeOutcome::Cooldown(wait);
     }
-    cooldowns.insert(user_id, now);
 
     let user_prompt = match topic.map(str::trim).filter(|s| !s.is_empty()) {
         Some(t) => {

@@ -52,12 +52,12 @@ pub struct QuoteBubbleInput {
     pub sender_id: i64,
     pub sender_name: String,
     pub role_badge: Option<String>,
-    pub avatar_rgba: Option<RgbaImage>,
+    pub avatar_rgba: Option<Arc<RgbaImage>>,
     pub text: String,
     pub entities: Vec<QuoteEntity>,
     pub reply: Option<QuoteReplyPreview>,
-    pub media_rgba: Option<RgbaImage>,
-    pub custom_emojis: HashMap<String, RgbaImage>,
+    pub media_rgba: Option<Arc<RgbaImage>>,
+    pub custom_emojis: HashMap<String, Arc<RgbaImage>>,
 }
 
 #[derive(Debug, Clone)]
@@ -67,7 +67,7 @@ pub struct QuoteRenderJob {
     pub output_format: QuoteOutputFormat,
     pub show_role_badge: bool,
     pub smart_crop: bool,
-    pub twemoji_map: HashMap<String, RgbaImage>,
+    pub twemoji_map: HashMap<String, Arc<RgbaImage>>,
 }
 
 #[derive(Debug, Clone)]

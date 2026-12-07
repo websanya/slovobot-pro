@@ -6,7 +6,7 @@ use anyhow::Result;
 use sqlx::PgPool;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -93,13 +93,28 @@ pub fn init_tracing(log_format: &str) {
     }
 }
 
-pub async fn run_http_server(bind: String, pool: PgPool, metrics: Arc<Metrics>) -> Result<()> {
+pub async fn run_http_server(
+    bind: String,
+    pool: PgPool,
+    metrics: Arc<Metrics>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<()> {
     let listener = TcpListener::bind(&bind).await?;
     let conn_limit = Arc::new(Semaphore::new(16));
     info!(bind = %bind, "observability HTTP server listening");
 
     loop {
-        let (mut stream, _) = match listener.accept().await {
+        let accepted = tokio::select! {
+            res = listener.accept() => res,
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    info!("observability HTTP server shutting down");
+                    break;
+                }
+                continue;
+            }
+        };
+        let (mut stream, _) = match accepted {
             Ok(pair) => pair,
             Err(err) => {
                 warn!(error = %err, "failed to accept observability connection");
@@ -181,6 +196,10 @@ pub async fn run_http_server(bind: String, pool: PgPool, metrics: Arc<Metrics>) 
             }
         });
     }
+
+    // Drain in-flight observability connections briefly before exit
+    let _ = tokio::time::timeout(Duration::from_secs(2), conn_limit.acquire_many(16)).await;
+    Ok(())
 }
 
 pub async fn run_healthcheck_probe(bind: &str) -> Result<()> {

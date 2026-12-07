@@ -33,6 +33,10 @@ updates:
       time: "04:00"
       timezone: UTC
     open-pull-requests-limit: 5
+    ignore:
+      # Major PostgreSQL upgrades require an explicit pg_dump/pg_upgrade plan
+      - dependency-name: "postgres"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: github-actions
     directory: /
