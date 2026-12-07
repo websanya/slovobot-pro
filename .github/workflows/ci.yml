@@ -118,6 +118,7 @@ jobs:
         uses: google/osv-scanner-action/osv-scanner-action@v2.7.1
         with:
           scan-args: |-
+            --config=osv-scanner.toml
             --lockfile=Cargo.lock
 
   container-security:
