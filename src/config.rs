@@ -1,3 +1,4 @@
+use std::fmt;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -25,7 +26,7 @@ pub struct AppConfig {
     pub analytics: AnalyticsConfig,
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 pub struct TelegramConfig {
     #[serde(default)]
     pub token: String,
@@ -35,7 +36,17 @@ pub struct TelegramConfig {
     pub owner_user_id: Option<i64>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+impl fmt::Debug for TelegramConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TelegramConfig")
+            .field("token", &"[REDACTED]")
+            .field("proxy_url", &self.proxy_url.as_ref().map(|_| "[REDACTED]"))
+            .field("owner_user_id", &self.owner_user_id)
+            .finish()
+    }
+}
+
+#[derive(Clone, Deserialize)]
 pub struct DatabaseConfig {
     #[serde(default)]
     pub url: String,
@@ -43,6 +54,16 @@ pub struct DatabaseConfig {
     pub max_connections: u32,
     #[serde(default = "default_acquire_timeout_secs")]
     pub acquire_timeout_secs: u64,
+}
+
+impl fmt::Debug for DatabaseConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DatabaseConfig")
+            .field("url", &"[REDACTED]")
+            .field("max_connections", &self.max_connections)
+            .field("acquire_timeout_secs", &self.acquire_timeout_secs)
+            .finish()
+    }
 }
 
 impl Default for DatabaseConfig {
@@ -80,6 +101,8 @@ pub struct StorageConfig {
     pub rule_audio_dir: Option<PathBuf>,
     #[serde(default = "default_twemoji_base_url")]
     pub twemoji_base_url: String,
+    #[serde(default = "default_media_pool_scope")]
+    pub media_pool_scope: String,
 }
 
 impl Default for StorageConfig {
@@ -88,11 +111,18 @@ impl Default for StorageConfig {
             cache_dir: default_cache_dir(),
             rule_audio_dir: None,
             twemoji_base_url: default_twemoji_base_url(),
+            media_pool_scope: default_media_pool_scope(),
         }
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+impl StorageConfig {
+    pub fn is_global_media_pool(&self) -> bool {
+        self.media_pool_scope.eq_ignore_ascii_case("global")
+    }
+}
+
+#[derive(Clone, Deserialize)]
 pub struct LlmConfig {
     #[serde(default = "default_llm_base_url")]
     pub base_url: String,
@@ -104,6 +134,25 @@ pub struct LlmConfig {
     pub timeout_secs: u64,
     #[serde(default = "default_llm_cooldown_secs")]
     pub user_cooldown_secs: u64,
+}
+
+impl fmt::Debug for LlmConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LlmConfig")
+            .field("base_url", &self.base_url)
+            .field(
+                "api_key",
+                if self.api_key.is_empty() {
+                    &""
+                } else {
+                    &"[REDACTED]"
+                },
+            )
+            .field("model", &self.model)
+            .field("timeout_secs", &self.timeout_secs)
+            .field("user_cooldown_secs", &self.user_cooldown_secs)
+            .finish()
+    }
 }
 
 impl Default for LlmConfig {
@@ -272,6 +321,9 @@ impl AppConfig {
         if let Some(v) = non_empty_env("TWEMOJI_BASE_URL") {
             self.storage.twemoji_base_url = v;
         }
+        if let Some(v) = non_empty_env("MEDIA_POOL_SCOPE") {
+            self.storage.media_pool_scope = v;
+        }
         if let Some(v) = non_empty_env("LLM_BASE_URL") {
             self.llm.base_url = v;
         }
@@ -291,6 +343,29 @@ impl AppConfig {
         anyhow::ensure!(
             !self.database.url.trim().is_empty(),
             "DATABASE_URL (or database.url) must be set"
+        );
+        anyhow::ensure!(
+            self.reputation.max_delta > 0 && self.reputation.max_delta <= 100,
+            "reputation.max_delta must be in 1..=100"
+        );
+        anyhow::ensure!(
+            self.reputation.negative_self_cost_multiplier.is_finite()
+                && self.reputation.negative_self_cost_multiplier >= 0.0,
+            "reputation.negative_self_cost_multiplier must be finite and >= 0"
+        );
+        anyhow::ensure!(
+            self.reputation.cooldown_exponent.is_finite()
+                && self.reputation.cooldown_exponent >= 0.0,
+            "reputation.cooldown_exponent must be finite and >= 0"
+        );
+        anyhow::ensure!(
+            self.quotes.max_messages > 0 && self.quotes.max_messages <= 20,
+            "quotes.max_messages must be in 1..=20"
+        );
+        anyhow::ensure!(
+            self.quotes.default_scale.is_finite()
+                && (1.0..=4.0).contains(&self.quotes.default_scale),
+            "quotes.default_scale must be in 1.0..=4.0"
         );
         Ok(())
     }
@@ -320,6 +395,9 @@ fn default_cache_dir() -> PathBuf {
 }
 fn default_twemoji_base_url() -> String {
     "https://cdn.jsdelivr.net/gh/jdecked/twemoji@latest/assets/72x72".to_owned()
+}
+fn default_media_pool_scope() -> String {
+    "chat".to_owned()
 }
 fn default_llm_base_url() -> String {
     "https://api.openai.com/v1".to_owned()

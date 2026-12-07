@@ -16,13 +16,15 @@ use crate::bot::AppState;
 use crate::bot::commands::parse_quote_flags;
 use crate::bot::telegram::{
     download_file_bytes, extract_media_info, extract_quote_entities, is_chat_admin,
-    resolve_role_badge, send_html, send_png_document, send_webp_sticker,
+    is_message_from_chat_admin, resolve_role_badge, send_html, send_png_document,
+    send_webp_sticker,
 };
 use crate::db::archive::{self, ArchivedMessage};
 use crate::db::quotes::{self, QuoteSettings};
 use crate::error::AppResult;
 use crate::features::stats::effective_reply_parent;
 use crate::features::text::escape_html;
+use crate::render::assets::decode_rgba_bounded_async;
 use crate::render::{
     QuoteBubbleInput, QuoteEntity, QuoteEntityKind, QuoteOutputFormat, QuoteRenderJob,
     QuoteReplyPreview,
@@ -330,6 +332,18 @@ pub async fn handle_quote_save(
     let chat_id = msg.chat.id;
     let thread_id = msg.thread_id;
 
+    if chat_id.0 > 0 {
+        send_html(
+            bot,
+            chat_id,
+            thread_id,
+            Some(msg.id),
+            "Команда <code>/qs</code> работает только в групповых чатах.",
+        )
+        .await?;
+        return Ok(());
+    }
+
     let Some(replied) = msg.reply_to_message() else {
         send_html(
             bot,
@@ -381,9 +395,17 @@ pub async fn handle_quote_save(
             .await?;
             return Ok(());
         };
-        let img = image::load_from_memory(&raw)
-            .map_err(|e| crate::error::AppError::Render(e.to_string()))?
-            .to_rgba8();
+        let Some(img) = decode_rgba_bounded_async(raw).await else {
+            send_html(
+                bot,
+                chat_id,
+                thread_id,
+                Some(msg.id),
+                "Не удалось декодировать стикер (неподдерживаемый формат или слишком большой размер).",
+            )
+            .await?;
+            return Ok(());
+        };
         crate::render::encode::encode_webp_sticker(&img, true)?.0
     } else {
         // Render the replied message directly at strict 512px max edge
@@ -421,8 +443,16 @@ pub async fn handle_quote_save(
         Some(p) => p.sticker_count >= 120,
     };
 
-    let owner_candidates =
-        build_owner_candidates(caller.id.0 as i64, state.cfg.telegram.owner_user_id);
+    let allow_owner_fallback = state.cfg.telegram.owner_user_id == Some(caller.id.0 as i64)
+        || is_message_from_chat_admin(bot, msg).await;
+    let owner_candidates = build_owner_candidates(
+        caller.id.0 as i64,
+        if allow_owner_fallback {
+            state.cfg.telegram.owner_user_id
+        } else {
+            None
+        },
+    );
 
     let pack_name_result = if need_new_pack {
         let pack_index = quotes::count_chat_packs(state.db.pool(), chat_id.0).await? + 1;
@@ -545,6 +575,7 @@ pub async fn handle_quote_save(
             .await?;
         }
         Err(err_text) => {
+            warn!(error = %err_text, chat_id = chat_id.0, "failed saving sticker to pack");
             let friendly = if err_text.contains("PEER_ID_INVALID")
                 || err_text.contains("USER_ID_INVALID")
             {
@@ -553,10 +584,7 @@ pub async fn handle_quote_save(
                     escape_html(&state.bot_username)
                 )
             } else {
-                format!(
-                    "Не удалось сохранить стикер в пак: <code>{}</code>",
-                    escape_html(&err_text)
-                )
+                "Не удалось сохранить стикер в пак. Попробуйте еще раз позже.".to_owned()
             };
             send_html(bot, chat_id, thread_id, Some(msg.id), &friendly).await?;
         }
@@ -570,9 +598,7 @@ pub async fn handle_quote_delete(bot: &Bot, state: &AppState, msg: &Message) -> 
     let chat_id = msg.chat.id;
     let thread_id = msg.thread_id;
 
-    if let Some(user) = msg.from.as_ref()
-        && !is_chat_admin(bot, chat_id, user.id).await
-    {
+    if !is_message_from_chat_admin(bot, msg).await {
         send_html(
             bot,
             chat_id,
@@ -641,9 +667,7 @@ pub async fn handle_qsettings_command(bot: &Bot, state: &AppState, msg: &Message
     let chat_id = msg.chat.id;
     let thread_id = msg.thread_id;
 
-    if let Some(user) = msg.from.as_ref()
-        && !is_chat_admin(bot, chat_id, user.id).await
-    {
+    if !is_message_from_chat_admin(bot, msg).await {
         send_html(
             bot,
             chat_id,
@@ -698,6 +722,27 @@ pub async fn handle_qsettings_callback(
     let Ok(scope_id) = scope_str.parse::<i64>() else {
         return Ok(());
     };
+
+    let Some(msg) = q.regular_message() else {
+        return Ok(());
+    };
+    if msg.chat.id.0 != scope_id {
+        let _ = bot
+            .answer_callback_query(q.id.clone())
+            .text("Эта панель настроек относится к другому чату.")
+            .show_alert(true)
+            .await;
+        return Ok(());
+    }
+
+    if scope_id > 0 && (q.from.id.0 as i64) != scope_id {
+        let _ = bot
+            .answer_callback_query(q.id.clone())
+            .text("Нельзя менять чужие личные настройки цитат.")
+            .show_alert(true)
+            .await;
+        return Ok(());
+    }
 
     if scope_id < 0 && !is_chat_admin(bot, ChatId(scope_id), q.from.id).await {
         let _ = bot
@@ -885,10 +930,10 @@ async fn build_bubble_from_archived(
     // Optional embedded media (/q m)
     let media_rgba = if include_media && msg.media_type != "text" {
         if let Some(ref fid) = msg.file_id {
-            download_file_bytes(bot, fid)
-                .await
-                .and_then(|b| image::load_from_memory(&b).ok())
-                .map(|d| d.to_rgba8())
+            match download_file_bytes(bot, fid).await {
+                Some(b) => decode_rgba_bounded_async(b).await,
+                None => None,
+            }
         } else {
             None
         }
@@ -972,7 +1017,7 @@ async fn fetch_user_avatar(bot: &Bot, state: &AppState, user_id: i64) -> Option<
         .find(|p| p.width >= 160)
         .or_else(|| sizes.last())?;
     let bytes = download_file_bytes(bot, &chosen.file.id.0).await?;
-    let img = image::load_from_memory(&bytes).ok()?.to_rgba8();
+    let img = decode_rgba_bounded_async(bytes).await?;
     state
         .assets
         .put_cached_disk_image("avatars", &key, img)
@@ -1018,9 +1063,8 @@ async fn fetch_custom_emojis(
                     };
                     if let Some(fid) = fid
                         && let Some(bytes) = download_file_bytes(bot, &fid).await
-                        && let Ok(dyn_img) = image::load_from_memory(&bytes)
+                        && let Some(rgba) = decode_rgba_bounded_async(bytes).await
                     {
-                        let rgba = dyn_img.to_rgba8();
                         state
                             .assets
                             .put_cached_disk_image("cemoji", &cid, rgba.clone())

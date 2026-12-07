@@ -78,7 +78,6 @@ struct PreparedBubble<'a> {
     reply_text_buf: Option<Buffer>,
     reply_h: f32,
     media_img: Option<RgbaImage>,
-    media_w: f32,
     media_h: f32,
     body_buf: Option<Buffer>,
     body_h: f32,
@@ -251,7 +250,7 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
         };
 
         // 3. Embedded media (/q m) + optional smart focal crop (/q c)
-        let (media_img, media_w, media_h) = if let Some(ref raw_media) = msg.media_rgba {
+        let (media_img, _media_w, media_h) = if let Some(ref raw_media) = msg.media_rgba {
             let processed = if job.smart_crop {
                 focal_crop(raw_media, 2.2)
             } else {
@@ -324,7 +323,6 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
             reply_text_buf,
             reply_h,
             media_img,
-            media_w,
             media_h,
             body_buf,
             body_h,
@@ -343,6 +341,14 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
         .fold(min_bubble_w, f32::max);
     let total_w = (canvas_pad * 2.0 + avatar_size + avatar_gap + max_bw).ceil() as u32;
     let total_h = (cur_y + canvas_pad).ceil() as u32;
+
+    const MAX_CANVAS_HEIGHT: u32 = 8192;
+    const MAX_CANVAS_PIXELS: u64 = 16_000_000;
+    if total_h > MAX_CANVAS_HEIGHT || u64::from(total_w) * u64::from(total_h) > MAX_CANVAS_PIXELS {
+        return Err(AppError::Render(format!(
+            "quote canvas too large ({total_w}x{total_h}); reduce message count or scale"
+        )));
+    }
 
     let mut pixmap = Pixmap::new(total_w.max(1), total_h.max(1))
         .ok_or_else(|| AppError::Render(format!("invalid pixmap size {total_w}x{total_h}")))?;
@@ -544,22 +550,33 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
             cy += box_h + 6.0 * s;
         }
 
-        // 4c. Embedded media (/q m)
+        // 4c. Embedded media (/q m) — clip onto a local-sized surface instead of a full-canvas Mask
         if let Some(ref media_rgba) = pb.media_img {
             if let Some(media_pm) = straight_rgba_to_pixmap(media_rgba) {
                 let rad = 10.0 * s;
+                let mw = media_pm.width();
+                let mh = media_pm.height();
                 if let Some(clip_path) =
-                    rounded_rect_path(cx, cy, pb.media_w, pb.media_h, rad, rad, rad, rad)
-                    && let Some(mut mask) = Mask::new(pixmap.width(), pixmap.height())
+                    rounded_rect_path(0.0, 0.0, mw as f32, mh as f32, rad, rad, rad, rad)
+                    && let Some(mut local_pm) = Pixmap::new(mw, mh)
+                    && let Some(mut mask) = Mask::new(mw, mh)
                 {
                     mask.fill_path(&clip_path, FillRule::Winding, true, Transform::identity());
-                    pixmap.draw_pixmap(
-                        cx.round() as i32,
-                        cy.round() as i32,
+                    local_pm.draw_pixmap(
+                        0,
+                        0,
                         media_pm.as_ref(),
                         &PixmapPaint::default(),
                         Transform::identity(),
                         Some(&mask),
+                    );
+                    pixmap.draw_pixmap(
+                        cx.round() as i32,
+                        cy.round() as i32,
+                        local_pm.as_ref(),
+                        &PixmapPaint::default(),
+                        Transform::identity(),
+                        None,
                     );
                 }
             }
@@ -617,17 +634,33 @@ fn draw_avatar(
         let sq = imageops::crop_imm(img, ox, oy, min_side, min_side).to_image();
         let sz = size.round().max(1.0) as u32;
         let resized = imageops::resize(&sq, sz, sz, imageops::FilterType::Lanczos3);
+        let local_r = (sz as f32) * 0.5;
         if let Some(av_pm) = straight_rgba_to_pixmap(&resized)
-            && let Some(mut mask) = Mask::new(pixmap.width(), pixmap.height())
+            && let Some(local_circle) = PathBuilder::from_circle(local_r, local_r, local_r)
+            && let Some(mut local_pm) = Pixmap::new(sz, sz)
+            && let Some(mut mask) = Mask::new(sz, sz)
         {
-            mask.fill_path(&circle, FillRule::Winding, true, Transform::identity());
-            pixmap.draw_pixmap(
-                x.round() as i32,
-                y.round() as i32,
+            mask.fill_path(
+                &local_circle,
+                FillRule::Winding,
+                true,
+                Transform::identity(),
+            );
+            local_pm.draw_pixmap(
+                0,
+                0,
                 av_pm.as_ref(),
                 &PixmapPaint::default(),
                 Transform::identity(),
                 Some(&mask),
+            );
+            pixmap.draw_pixmap(
+                x.round() as i32,
+                y.round() as i32,
+                local_pm.as_ref(),
+                &PixmapPaint::default(),
+                Transform::identity(),
+                None,
             );
             return;
         }

@@ -28,7 +28,7 @@ Telegram-бот на Rust (`teloxide` + PostgreSQL 17 + нативный рен�
 ### Развлечения
 - `/anek` (`/anekdot`, `/анек`, `/анекдот`) — анекдоты с `anekdot.ru` с кэшированием в PostgreSQL.
 - `/ia [тема]` (`/ianek`, `/иа`, `/ианек`...) — ИИ-анекдоты через любой OpenAI-совместимый API (`LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`).
-- `/gif [1-12]`, `/gfi [1-12]`, `/gif_off`, `/sfi [1-12]`, `/sif [1-12]` — курируемый пул гифок и стикеров чата с оценкой `+` / `-`.
+- `/gif [1-12]`, `/gfi [1-12]`, `/gif_off`, `/sfi [1-12]`, `/sif [1-12]` — курируемый пул гифок и стикеров чата с оценкой `+` / `-` (по умолчанию изолирован per-chat через `MEDIA_POOL_SCOPE=chat`).
 - `/rule` — опциональная выдача аудиовыпусков без повторов при заданной папке `RULE_AUDIO_DIR`.
 
 ## Быстрый старт (Docker Compose + PostgreSQL 17)
@@ -37,19 +37,21 @@ Telegram-бот на Rust (`teloxide` + PostgreSQL 17 + нативный рен�
    ```bash
    cp .env.example .env
    ```
-   Заполните `POSTGRES_PASSWORD`, `TELOXIDE_TOKEN`, при необходимости `TELEGRAM_PROXY` (например `socks5h://host.docker.internal:1080` для выхода с `nvme` через `out1`/`out2`) и `LLM_API_KEY`.
+   Заполните `POSTGRES_PASSWORD` (используйте URL-безопасные символы), `TELOXIDE_TOKEN`, при необходимости `TELEGRAM_PROXY` (например `socks5h://host.docker.internal:1080`) и `LLM_API_KEY`.
 2. В `@BotFather` отключите **Group Privacy** (`/setprivacy` → `Disable`) или выдайте боту права администратора в группе, чтобы он видел все сообщения для статистики и `/q N`.
-3. Запустите стек:
+3. Запустите стек локально:
    ```bash
    docker compose up -d --build
    ```
-4. Бэкап PostgreSQL 17 для `vault` / Restic:
+   Для продакшн-сервера используйте [compose.prod.yml](compose.prod.yml) с неизменяемым digest-образом из GHCR (`SLOVOBOT_IMAGE=ghcr.io/websanya/slovobot-pro@sha256:...`).
+4. Логический бэкап PostgreSQL 17 (под Restic / Borg / S3):
    ```bash
    BACKUP_DIR=/var/backups/slovobot ./deploy/backup-postgres.sh
    ```
 
-## Observability (`nvme` / Grafana / Loki / Zabbix)
+## Observability и безопасность
 
-- Логи пишутся в `stdout` в JSON-формате (`LOG_FORMAT=json`) без секретов — готовы для сбора Alloy → Loki.
+- Логи пишутся в `stdout` в JSON-формате (`LOG_FORMAT=json`) без секретов (под Prometheus / Grafana / Loki).
 - На `127.0.0.1:9095` доступны `/healthz` (проверка `SELECT 1` в PostgreSQL) и `/metrics` (Prometheus).
-- Docker `HEALTHCHECK` выполняется самим бинарником (`slovobot-pro --healthcheck`) без `curl` в runtime-образе.
+- Docker `HEALTHCHECK` выполняется самим бинарником (`slovobot-pro --healthcheck`) без `curl` в runtime-образе; контейнер бота запускается под non-root UID `10001:10001` с `read_only: true`, `cap_drop: [ALL]` и `no-new-privileges:true`.
+- Политика раскрытия уязвимостей описана в [SECURITY.md](SECURITY.md).

@@ -415,8 +415,19 @@ async fn full_postgres_integration_suite() {
     )
     .await
     .unwrap();
-    let unrev = media_pool::fetch_gifs(pool, false, 5).await.unwrap();
+    let unrev = media_pool::fetch_gifs(pool, Some(chat_id), false, 5)
+        .await
+        .unwrap();
     assert!(unrev.iter().any(|g| g.file_unique_id == "uniq_gif_test_1"));
+    // Cross-chat isolation: another chat must not see this chat's media when scoped
+    let other_chat = media_pool::fetch_gifs(pool, Some(chat_id - 1), false, 5)
+        .await
+        .unwrap();
+    assert!(
+        !other_chat
+            .iter()
+            .any(|g| g.file_unique_id == "uniq_gif_test_1")
+    );
     let gif_id = unrev
         .iter()
         .find(|g| g.file_unique_id == "uniq_gif_test_1")

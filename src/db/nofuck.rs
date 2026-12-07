@@ -199,26 +199,30 @@ pub async fn get_leaderboard(
     chat_id: i64,
     limit: i64,
 ) -> AppResult<Vec<NofuckLeaderboardEntry>> {
-    let mut rows = sqlx::query_as::<_, NofuckLeaderboardEntry>(
+    let rows = sqlx::query_as::<_, NofuckLeaderboardEntry>(
         r#"
         SELECT c.user_id, c.active, c.started_at, c.best_secs, c.attempts,
                u.username, u.first_name, u.last_name
         FROM nofuck_challenges c
         JOIN users u ON u.user_id = c.user_id
         WHERE c.chat_id = $1
+        ORDER BY
+            GREATEST(
+                c.best_secs,
+                CASE
+                    WHEN c.active THEN GREATEST(EXTRACT(EPOCH FROM (NOW() - c.started_at))::BIGINT, 0)
+                    ELSE 0
+                END
+            ) DESC,
+            c.active DESC,
+            c.user_id ASC
+        LIMIT $2
         "#,
     )
     .bind(chat_id)
+    .bind(limit.clamp(1, 100))
     .fetch_all(pool)
     .await?;
 
-    let now = Utc::now();
-    rows.sort_by(|a, b| {
-        b.effective_best_secs(now)
-            .cmp(&a.effective_best_secs(now))
-            .then_with(|| b.active.cmp(&a.active))
-            .then_with(|| a.user_id.cmp(&b.user_id))
-    });
-    rows.truncate(limit as usize);
     Ok(rows)
 }

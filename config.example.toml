@@ -3,20 +3,20 @@
 
 [telegram]
 # Required: Telegram Bot API token (override via TELOXIDE_TOKEN or SLOVOBOT_TELEGRAM_TOKEN)
-token = "REPLACE_WITH_BOT_TOKEN"
-# Optional: proxy URL for nvme -> Telegram API (supports http://, https://, socks5://, socks5h://)
+token = "<telegram-bot-token>"
+# Optional: proxy URL for Telegram Bot API (supports http://, https://, socks5://, socks5h://)
 # proxy_url = "socks5h://127.0.0.1:1080"
-# Optional: fallback Telegram user ID owning created sticker packs if invoking user never started bot in DM
+# Optional: fallback Telegram user ID owning created sticker packs (used only for chat admins or owner)
 # owner_user_id = 0
 
 [database]
 # Required: PostgreSQL 17 connection URL (override via DATABASE_URL)
-url = "postgres://slovobot:CHANGE_ME_LOCAL_ONLY@postgres:5432/slovobot"
+url = "postgres://slovobot:<postgres-password>@postgres:5432/slovobot"
 max_connections = 16
 acquire_timeout_secs = 5
 
 [observability]
-# JSON stdout logging for Alloy -> Loki ("json" or "pretty")
+# Structured stdout logging ("json" or "pretty")
 log_format = "json"
 # Loopback-only HTTP healthz & Prometheus metrics endpoint (empty string disables)
 metrics_bind = "127.0.0.1:9095"
@@ -27,6 +27,8 @@ cache_dir = "/var/lib/slovobot/cache"
 # rule_audio_dir = "/var/lib/slovobot/rule_audio"
 # Optional Twemoji CDN base URL for on-demand 72x72 PNG caching
 twemoji_base_url = "https://cdn.jsdelivr.net/gh/jdecked/twemoji@latest/assets/72x72"
+# Media pool isolation: "chat" (per-group, default) or "global" (shared across chats)
+media_pool_scope = "chat"
 
 [llm]
 # OpenAI-compatible API for /ia jokes (OpenAI, OpenRouter, Ollama, vLLM, etc.)

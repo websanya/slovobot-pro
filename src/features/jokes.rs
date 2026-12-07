@@ -10,8 +10,12 @@ use crate::config::LlmConfig;
 use crate::db::anek::{self, CachedJoke};
 use crate::error::AppResult;
 use crate::features::text::escape_html;
+use crate::render::assets::read_response_bytes_limited;
 
 const ANEKDOT_RANDOM_URL: &str = "https://www.anekdot.ru/random/anekdot/";
+const MAX_ANEKDOT_HTML_BYTES: usize = 2 * 1024 * 1024;
+const MAX_LLM_RESPONSE_BYTES: usize = 512 * 1024;
+const MAX_LLM_TOPIC_CHARS: usize = 200;
 
 pub fn parse_anekdot_html(html: &str) -> Vec<(String, Option<String>)> {
     let document = Html::parse_document(html);
@@ -78,14 +82,23 @@ async fn fetch_and_cache_anekdots(pool: &PgPool, http: &reqwest::Client) -> AppR
         .send()
         .await?
         .error_for_status()?;
-    let html = resp.text().await?;
+    let bytes = read_response_bytes_limited(resp, MAX_ANEKDOT_HTML_BYTES)
+        .await
+        .ok_or_else(|| {
+            crate::error::AppError::Other(anyhow::anyhow!("anekdot.ru response too large"))
+        })?;
+    let html = String::from_utf8_lossy(&bytes);
     let parsed = parse_anekdot_html(&html);
     anek::store_jokes(pool, &parsed).await
 }
 
 pub fn format_anekdot_html(joke: &CachedJoke) -> String {
     let escaped = escape_html(&joke.body);
-    match &joke.source_url {
+    match joke
+        .source_url
+        .as_deref()
+        .filter(|u| u.starts_with("https://"))
+    {
         Some(url) => format!("{escaped} <a href=\"{}\">.</a>", escape_html(url)),
         None => escaped,
     }
@@ -127,6 +140,16 @@ pub enum AiJokeOutcome {
     UpstreamError(String),
 }
 
+fn is_loopback_base_url(raw: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(raw) else {
+        return false;
+    };
+    matches!(
+        parsed.host_str(),
+        Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+    )
+}
+
 pub async fn generate_ai_joke(
     http: &reqwest::Client,
     cfg: &LlmConfig,
@@ -134,10 +157,7 @@ pub async fn generate_ai_joke(
     user_id: i64,
     topic: Option<&str>,
 ) -> AiJokeOutcome {
-    if cfg.api_key.trim().is_empty()
-        && !cfg.base_url.contains("127.0.0.1")
-        && !cfg.base_url.contains("localhost")
-    {
+    if cfg.api_key.trim().is_empty() && !is_loopback_base_url(&cfg.base_url) {
         return AiJokeOutcome::NotConfigured;
     }
 
@@ -151,7 +171,10 @@ pub async fn generate_ai_joke(
     cooldowns.insert(user_id, now);
 
     let user_prompt = match topic.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(t) => format!("Придумай короткий остроумный анекдот на тему: {t}"),
+        Some(t) => {
+            let clean_topic: String = t.chars().take(MAX_LLM_TOPIC_CHARS).collect();
+            format!("Придумай короткий остроумный анекдот на тему: {clean_topic}")
+        }
         None => "Придумай короткий остроумный анекдот на случайную жизненную или айтишную тему."
             .to_owned(),
     };
@@ -187,7 +210,11 @@ pub async fn generate_ai_joke(
                 let code = resp.status();
                 return AiJokeOutcome::UpstreamError(format!("HTTP {code}"));
             }
-            match resp.json::<ChatCompletionResponse>().await {
+            let Some(bytes) = read_response_bytes_limited(resp, MAX_LLM_RESPONSE_BYTES).await
+            else {
+                return AiJokeOutcome::UpstreamError("ответ модели превышает лимит".to_owned());
+            };
+            match serde_json::from_slice::<ChatCompletionResponse>(&bytes) {
                 Ok(parsed) => {
                     let text = parsed
                         .choices
@@ -201,10 +228,10 @@ pub async fn generate_ai_joke(
                         None => AiJokeOutcome::UpstreamError("пустой ответ модели".to_owned()),
                     }
                 }
-                Err(err) => AiJokeOutcome::UpstreamError(err.to_string()),
+                Err(err) => AiJokeOutcome::UpstreamError(format!("invalid JSON response: {err}")),
             }
         }
-        Err(err) => AiJokeOutcome::UpstreamError(err.to_string()),
+        Err(err) => AiJokeOutcome::UpstreamError(err.without_url().to_string()),
     }
 }
 

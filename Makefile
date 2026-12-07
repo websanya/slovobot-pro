@@ -1,12 +1,10 @@
 SHELL := /usr/bin/env bash
 .DEFAULT_GOAL := help
 
-RUST_DEV_IMAGE ?= slovobot-pro-dev:local
 PG_TEST_CONTAINER ?= slovobot-pro-pg-test
 PG_TEST_NET ?= slovobot-pro-test-net
-PG_TEST_URL ?= postgres://slovobot:testpass@postgres:5432/slovobot_test
 
-.PHONY: help fmt lint test test-unit test-docker docker-build compose-check secrets clean-test
+.PHONY: help fmt lint test test-unit docker-build compose-check secrets clean-test
 
 help: ## Show available targets
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-16s %s\n", $$1, $$2}'
@@ -26,8 +24,9 @@ test: ## Run full test suite (requires DATABASE_URL pointing to Postgres 17)
 docker-build: ## Build production hardened Docker image
 	docker build -t slovobot-pro:local .
 
-compose-check: ## Validate docker-compose.yml syntax with dummy env
-	POSTGRES_PASSWORD=dummy TELOXIDE_TOKEN=dummy docker compose config --quiet
+compose-check: ## Validate docker-compose.yml and compose.prod.yml syntax with dummy env
+	POSTGRES_PASSWORD=dummy TELOXIDE_TOKEN=dummy docker compose -f docker-compose.yml config --quiet
+	POSTGRES_PASSWORD=dummy TELOXIDE_TOKEN=dummy SLOVOBOT_IMAGE=ghcr.io/example/slovobot-pro:v0.1.0 docker compose -f compose.prod.yml config --quiet
 
 secrets: ## Run secret pattern hygiene check on tracked files
 	@! grep -rnE '(gh[pousr]_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}|[0-9]{8,10}:AA[A-Za-z0-9_-]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)' \

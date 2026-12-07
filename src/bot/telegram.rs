@@ -138,6 +138,12 @@ pub fn is_forum_chat(chat: &teloxide::types::Chat) -> bool {
     }
 }
 
+/// Telegram's synthetic user ID used when an anonymous group administrator posts as the group.
+const GROUP_ANONYMOUS_BOT_ID: u64 = 1_087_968_824;
+
+/// Maximum media file size downloaded from Telegram Bot API (10 MiB).
+const MAX_TELEGRAM_DOWNLOAD_BYTES: usize = 10 * 1024 * 1024;
+
 /// Check if user is an administrator or owner in a group chat (always true in private DM).
 pub async fn is_chat_admin(bot: &Bot, chat_id: ChatId, user_id: UserId) -> bool {
     if chat_id.0 > 0 {
@@ -150,6 +156,26 @@ pub async fn is_chat_admin(bot: &Bot, chat_id: ChatId, user_id: UserId) -> bool 
         ),
         Err(_) => false,
     }
+}
+
+/// Fail-closed administrator authorization check for a Telegram `Message`.
+/// Rejects messages where `msg.from` is `None` (e.g., linked channel posts),
+/// permits genuine anonymous admins posting as this exact group, and verifies
+/// membership via `getChatMember` for regular users.
+pub async fn is_message_from_chat_admin(bot: &Bot, msg: &Message) -> bool {
+    let chat_id = msg.chat.id;
+    if chat_id.0 > 0 {
+        return true;
+    }
+    let Some(user) = msg.from.as_ref() else {
+        return false;
+    };
+    if user.id.0 == GROUP_ANONYMOUS_BOT_ID
+        && msg.sender_chat.as_ref().map(|c| c.id) == Some(chat_id)
+    {
+        return true;
+    }
+    is_chat_admin(bot, chat_id, user.id).await
 }
 
 /// Resolve and cache Telegram admin custom_title / role badge ("владелец" / "админ") for QuotLy bubbles.
@@ -198,14 +224,63 @@ pub async fn resolve_role_badge(
     title
 }
 
+struct BoundedWriter {
+    buf: Vec<u8>,
+    limit: usize,
+}
+
+impl BoundedWriter {
+    fn new(limit: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            limit,
+        }
+    }
+}
+
+impl tokio::io::AsyncWrite for BoundedWriter {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+        data: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        if self.buf.len().saturating_add(data.len()) > self.limit {
+            return std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "downloaded file exceeds size limit",
+            )));
+        }
+        self.buf.extend_from_slice(data);
+        std::task::Poll::Ready(Ok(data.len()))
+    }
+
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::task::Poll::Ready(Ok(()))
+    }
+}
+
 pub async fn download_file_bytes(bot: &Bot, file_id: &str) -> Option<Vec<u8>> {
     let file = bot
         .get_file(teloxide::types::FileId(file_id.to_owned()))
         .await
         .ok()?;
-    let mut buf = Vec::new();
-    bot.download_file(&file.path, &mut buf).await.ok()?;
-    Some(buf)
+    if (file.size as usize) > MAX_TELEGRAM_DOWNLOAD_BYTES {
+        debug!(size = file.size, "skipping oversized Telegram file");
+        return None;
+    }
+    let mut writer = BoundedWriter::new(MAX_TELEGRAM_DOWNLOAD_BYTES);
+    bot.download_file(&file.path, &mut writer).await.ok()?;
+    Some(writer.buf)
 }
 
 /// Convert Telegram `MessageEntity` list into serializable `QuoteEntity` items.

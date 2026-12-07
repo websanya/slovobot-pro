@@ -1,0 +1,232 @@
+name: Deploy Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Published SemVer release tag to deploy (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  verify-release:
+    name: Verify Release Digest, Provenance & Trivy Gate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      image_ref: ${{ steps.resolve.outputs.image_ref }}
+      release_tag: ${{ steps.validate.outputs.release_tag }}
+    steps:
+      - name: Validate release tag format & GitHub Release existence
+        id: validate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          if [[ ! "${RELEASE_TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid SemVer release tag: ${RELEASE_TAG}"
+            exit 1
+          fi
+          gh release view "${RELEASE_TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+          echo "image_tag=${RELEASE_TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Resolve immutable OCI image digest
+        id: resolve
+        env:
+          IMAGE_TAG: ${{ steps.validate.outputs.image_tag }}
+        run: |
+          DIGEST="$(docker buildx imagetools inspect "ghcr.io/${GITHUB_REPOSITORY}:${IMAGE_TAG}" --format '{{json .Manifest.Digest}}' | tr -d '"')"
+          if [[ ! "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Failed to resolve valid sha256 digest for ghcr.io/${GITHUB_REPOSITORY}:${IMAGE_TAG} (got: ${DIGEST})"
+            exit 1
+          fi
+          IMAGE_REF="ghcr.io/${GITHUB_REPOSITORY}@${DIGEST}"
+          echo "Resolved immutable image: ${IMAGE_REF}"
+          echo "image_ref=${IMAGE_REF}" >> "$GITHUB_OUTPUT"
+
+      - name: Verify SLSA build provenance attestation (public repos)
+        if: github.event.repository.private == false
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE_REF: ${{ steps.resolve.outputs.image_ref }}
+        run: |
+          gh attestation verify "oci://${IMAGE_REF}" --owner "${GITHUB_REPOSITORY_OWNER}"
+
+      - name: Pre-deploy Trivy vulnerability gate (HIGH/CRITICAL)
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          scan-type: image
+          image-ref: ${{ steps.resolve.outputs.image_ref }}
+          format: table
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          hide-progress: true
+
+  deploy:
+    name: Deploy to Production VPS (manual gated)
+    runs-on: ubuntu-latest
+    needs: [verify-release]
+    environment: production
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.verify-release.outputs.release_tag }}
+          persist-credentials: false
+
+      - name: Check required production environment secrets
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          missing=0
+          for var in VPS_HOST VPS_USER VPS_SSH_KEY VPS_KNOWN_HOSTS; do
+            if [ -z "${!var:-}" ]; then
+              echo "::error::Missing required production Environment secret: ${var}"
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      - name: Configure pinned SSH client
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          umask 077
+          mkdir -p ~/.ssh
+          printf '%s\n' "${VPS_SSH_KEY}" > ~/.ssh/deploy_key
+          printf '%s\n' "${VPS_KNOWN_HOSTS}" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/deploy_key ~/.ssh/known_hosts
+
+      - name: Upload compose.prod.yml and backup script
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_PORT: ${{ secrets.VPS_PORT || '22' }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_DEPLOY_DIR: ${{ vars.VPS_DEPLOY_DIR || '/opt/slovobot-pro' }}
+        run: |
+          if [[ ! "${VPS_DEPLOY_DIR}" =~ ^/[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error::Invalid VPS_DEPLOY_DIR path: ${VPS_DEPLOY_DIR}"
+            exit 1
+          fi
+          SSH_OPTS=(-i ~/.ssh/deploy_key -p "${VPS_PORT}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o ConnectTimeout=15)
+          # shellcheck disable=SC2029
+          ssh "${SSH_OPTS[@]}" "${VPS_USER}@${VPS_HOST}" "mkdir -p '${VPS_DEPLOY_DIR}/deploy'"
+          scp -i ~/.ssh/deploy_key -P "${VPS_PORT}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts \
+            compose.prod.yml "${VPS_USER}@${VPS_HOST}:${VPS_DEPLOY_DIR}/compose.prod.yml"
+          scp -i ~/.ssh/deploy_key -P "${VPS_PORT}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts \
+            deploy/backup-postgres.sh "${VPS_USER}@${VPS_HOST}:${VPS_DEPLOY_DIR}/deploy/backup-postgres.sh"
+
+      - name: Authenticate target host to GHCR (if GHCR_READ_TOKEN is set)
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_PORT: ${{ secrets.VPS_PORT || '22' }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          GHCR_USER: ${{ github.repository_owner }}
+          GHCR_READ_TOKEN: ${{ secrets.GHCR_READ_TOKEN }}
+        run: |
+          if [ -n "${GHCR_READ_TOKEN:-}" ]; then
+            SSH_OPTS=(-i ~/.ssh/deploy_key -p "${VPS_PORT}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o ConnectTimeout=15)
+            # shellcheck disable=SC2029
+            printf '%s\n' "${GHCR_READ_TOKEN}" | ssh "${SSH_OPTS[@]}" "${VPS_USER}@${VPS_HOST}" "docker login ghcr.io -u '${GHCR_USER}' --password-stdin >/dev/null"
+          fi
+
+      - name: Backup Postgres, deploy immutable digest, and verify /healthz
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_PORT: ${{ secrets.VPS_PORT || '22' }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          VPS_DEPLOY_DIR: ${{ vars.VPS_DEPLOY_DIR || '/opt/slovobot-pro' }}
+          IMAGE_REF: ${{ needs.verify-release.outputs.image_ref }}
+        run: |
+          SSH_OPTS=(-i ~/.ssh/deploy_key -p "${VPS_PORT}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o ConnectTimeout=15)
+          # shellcheck disable=SC2029
+          ssh "${SSH_OPTS[@]}" "${VPS_USER}@${VPS_HOST}" \
+            "bash -s -- '${IMAGE_REF}' '${VPS_DEPLOY_DIR}'" <<'REMOTE'
+          set -euo pipefail
+          IMAGE_REF="$1"
+          VPS_DEPLOY_DIR="$2"
+          cd "${VPS_DEPLOY_DIR}"
+          chmod +x deploy/backup-postgres.sh
+
+          if [ ! -f .env ]; then
+            echo "ERROR: ${VPS_DEPLOY_DIR}/.env does not exist on target host" >&2
+            exit 1
+          fi
+
+          # 1. Record current running image for rollback
+          PREV_IMAGE=""
+          if docker compose -f compose.prod.yml ps -q bot 2>/dev/null | grep -q .; then
+            PREV_IMAGE="$(docker inspect --format '{{.Config.Image}}' "$(docker compose -f compose.prod.yml ps -q bot)" 2>/dev/null || true)"
+            if [ -n "${PREV_IMAGE}" ]; then
+              printf '%s\n' "${PREV_IMAGE}" > .last_good_image
+            fi
+          fi
+
+          # 2. Ensure Postgres is running and take a verified pre-deploy backup
+          SLOVOBOT_IMAGE="${IMAGE_REF}" docker compose -f compose.prod.yml up -d postgres
+          COMPOSE_FILE=compose.prod.yml ./deploy/backup-postgres.sh
+
+          # 3. Pull exact immutable image digest
+          SLOVOBOT_IMAGE="${IMAGE_REF}" docker compose -f compose.prod.yml pull bot
+
+          # 4. Stop previous bot instance before starting new one (prevents Telegram 409 Conflict)
+          SLOVOBOT_IMAGE="${IMAGE_REF}" docker compose -f compose.prod.yml stop bot || true
+          SLOVOBOT_IMAGE="${IMAGE_REF}" docker compose -f compose.prod.yml up -d --no-deps --remove-orphans bot
+
+          # 5. Wait for loopback /healthz
+          ok=0
+          for _ in $(seq 1 15); do
+            if curl -fsS --max-time 3 http://127.0.0.1:9095/healthz >/dev/null 2>&1; then
+              ok=1
+              break
+            fi
+            sleep 3
+          done
+
+          if [ "${ok}" -ne 1 ]; then
+            echo "ERROR: new container failed /healthz check; dumping recent logs" >&2
+            docker compose -f compose.prod.yml logs --tail=80 bot >&2 || true
+            if [ -n "${PREV_IMAGE}" ]; then
+              echo "Rolling back to ${PREV_IMAGE}" >&2
+              SLOVOBOT_IMAGE="${PREV_IMAGE}" docker compose -f compose.prod.yml stop bot || true
+              SLOVOBOT_IMAGE="${PREV_IMAGE}" docker compose -f compose.prod.yml up -d --no-deps bot
+            fi
+            exit 1
+          fi
+
+          # Persist active digest for future `docker compose -f compose.prod.yml` restarts
+          grep -v '^SLOVOBOT_IMAGE=' .env > .env.tmp || true
+          printf 'SLOVOBOT_IMAGE=%s\n' "${IMAGE_REF}" >> .env.tmp
+          chmod 600 .env.tmp
+          mv .env.tmp .env
+
+          docker image prune -f --filter "until=168h" >/dev/null || true
+          echo "Deploy verified healthy: ${IMAGE_REF}"
+          REMOTE
+
+      - name: Clean up SSH key material
+        if: always()
+        run: rm -rf ~/.ssh/deploy_key ~/.ssh/known_hosts

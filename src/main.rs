@@ -17,7 +17,8 @@ use slovobot_pro::render::assets::AssetCache;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().collect();
+    // nosemgrep: rust.lang.security.args.args -- argv[0] is skipped; only CLI flags --version/--healthcheck are inspected
+    let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
         return Ok(());
@@ -52,7 +53,7 @@ async fn main() -> Result<()> {
         });
     }
 
-    // Build reqwest client for Telegram (with optional HTTP/HTTPS/SOCKS5 proxy for nvme)
+    // Build reqwest client for Telegram (with optional HTTP/HTTPS/SOCKS5 proxy)
     let mut tg_client_builder = teloxide::net::default_reqwest_settings();
     if let Some(proxy_url) = cfg.telegram.proxy_url.as_deref() {
         info!(proxy = %redact_proxy_url(proxy_url), "configuring proxy for Telegram Bot API");
@@ -64,7 +65,7 @@ async fn main() -> Result<()> {
         .context("failed to build Telegram HTTP client")?;
     let bot = Bot::with_client(cfg.telegram.token.clone(), tg_client);
 
-    // Separate general HTTP client for anekdot.ru, OpenAI-compatible LLM, and Twemoji PNG fetching
+    // General HTTP client for anekdot.ru and Twemoji PNG fetching
     let mut http_builder = reqwest::Client::builder();
     if let Some(proxy_url) = cfg.telegram.proxy_url.as_deref() {
         http_builder = http_builder
@@ -73,6 +74,17 @@ async fn main() -> Result<()> {
     let http = http_builder
         .build()
         .context("failed to build HTTP client")?;
+
+    // Dedicated LLM client with redirects disabled so Bearer credentials are never forwarded
+    let mut llm_http_builder =
+        reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    if let Some(proxy_url) = cfg.telegram.proxy_url.as_deref() {
+        llm_http_builder = llm_http_builder
+            .proxy(reqwest::Proxy::all(proxy_url).context("invalid proxy URL for LLM client")?);
+    }
+    let llm_http = llm_http_builder
+        .build()
+        .context("failed to build LLM HTTP client")?;
 
     let me = bot
         .get_me()
@@ -100,6 +112,7 @@ async fn main() -> Result<()> {
         cfg: Arc::clone(&cfg),
         db,
         http,
+        llm_http,
         renderer: QuoteRenderer::new(cfg.quotes.max_render_workers),
         assets,
         metrics,

@@ -19,6 +19,7 @@ pub struct AppState {
     pub cfg: Arc<AppConfig>,
     pub db: Database,
     pub http: reqwest::Client,
+    pub llm_http: reqwest::Client,
     pub renderer: QuoteRenderer,
     pub assets: AssetCache,
     pub metrics: Arc<Metrics>,
