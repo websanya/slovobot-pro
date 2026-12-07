@@ -10,7 +10,7 @@ token = "<telegram-bot-token>"
 # owner_user_id = 0
 
 [database]
-# Required: PostgreSQL 17 connection URL (override via DATABASE_URL)
+# Required: PostgreSQL 19 connection URL (override via DATABASE_URL)
 url = "postgres://slovobot:<postgres-password>@postgres:5432/slovobot"
 max_connections = 16
 acquire_timeout_secs = 5

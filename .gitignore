@@ -8,4 +8,5 @@ output/
 *.webp
 !tests/fixtures/*.png
 !tests/fixtures/*.webp
+!docs/diagrams/*.png
 .DS_Store

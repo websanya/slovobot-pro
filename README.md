@@ -55,3 +55,10 @@ Telegram-бот на Rust (`teloxide` + PostgreSQL 19 + нативный рен�
 - На `127.0.0.1:9095` доступны `/healthz` (проверка `SELECT 1` в PostgreSQL) и `/metrics` (Prometheus).
 - Docker `HEALTHCHECK` выполняется самим бинарником (`slovobot-pro --healthcheck`) без `curl` в runtime-образе; контейнер бота запускается под non-root UID `10001:10001` с `read_only: true`, `cap_drop: [ALL]` и `no-new-privileges:true`.
 - Политика раскрытия уязвимостей описана в [SECURITY.md](SECURITY.md).
+
+## Документация и схемы
+
+- [Руководство пользователя](docs/USER_GUIDE.md): подробный разбор всех команд и механик (статистика, репутация, токсик, «Без мата», цитаты QuotLy, анекдоты, пул медиа).
+- [Руководство администратора](docs/ADMIN_GUIDE.md): права в Telegram, настройка `config.toml` и `.env`, ручной релизный CD, бэкапы PostgreSQL 19 и мониторинг.
+- [Архитектурный аудит и дорожная карта](docs/ROADMAP.md): анализ стека (Rust edition 2024, `distroless/cc-debian13`, P0/P1/P2 точки роста) и трехфазный план развития.
+- [Редактируемые схемы draw.io](docs/diagrams/slovobot-pro.drawio) (экспорт PNG/SVG и генератор [build_diagrams.py](docs/diagrams/build_diagrams.py)).
