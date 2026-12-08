@@ -506,3 +506,507 @@ pub async fn get_chat_title(pool: &PgPool, chat_id: i64) -> AppResult<Option<Str
             .flatten();
     Ok(title)
 }
+
+/// Atomically and idempotently migrate all chat-scoped PostgreSQL state when Telegram upgrades a
+/// basic group (`old_chat_id`) to a supergroup (`new_chat_id`).
+///
+/// Safe even if both `migrate_to_chat_id` and `migrate_from_chat_id` arrive out of order or if
+/// early messages in `new_chat_id` already created rows before migration ran.
+pub async fn migrate_chat_id(pool: &PgPool, old_chat_id: i64, new_chat_id: i64) -> AppResult<bool> {
+    if old_chat_id == new_chat_id {
+        return Ok(false);
+    }
+
+    let mut tx = pool.begin().await?;
+    let (lock_a, lock_b) = if old_chat_id < new_chat_id {
+        (old_chat_id, new_chat_id)
+    } else {
+        (new_chat_id, old_chat_id)
+    };
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(lock_a)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(lock_b)
+        .execute(&mut *tx)
+        .await?;
+
+    let already = sqlx::query_scalar::<_, i64>(
+        "SELECT new_chat_id FROM chat_migrations WHERE old_chat_id = $1",
+    )
+    .bind(old_chat_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if already.is_some() {
+        tx.commit().await?;
+        return Ok(false);
+    }
+
+    // 1. Copy/merge parent `chats` row BEFORE touching `chat_members` (FK ON DELETE CASCADE)
+    sqlx::query(
+        r#"
+        INSERT INTO chats (
+            chat_id, chat_type, title, username, is_forum,
+            rating_enabled, gif_enabled, custom_rep_triggers, created_at, updated_at
+        )
+        SELECT $2, 'supergroup', title, username, is_forum,
+               rating_enabled, gif_enabled, custom_rep_triggers, created_at, NOW()
+        FROM chats
+        WHERE chat_id = $1
+        ON CONFLICT (chat_id) DO UPDATE SET
+            chat_type = 'supergroup',
+            title = COALESCE(chats.title, EXCLUDED.title),
+            username = COALESCE(chats.username, EXCLUDED.username),
+            rating_enabled = EXCLUDED.rating_enabled,
+            gif_enabled = EXCLUDED.gif_enabled,
+            custom_rep_triggers = chats.custom_rep_triggers OR EXCLUDED.custom_rep_triggers,
+            created_at = LEAST(chats.created_at, EXCLUDED.created_at),
+            updated_at = NOW()
+        "#,
+    )
+    .bind(old_chat_id)
+    .bind(new_chat_id)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query("INSERT INTO chats (chat_id, chat_type) VALUES ($1, 'supergroup') ON CONFLICT (chat_id) DO NOTHING")
+        .bind(new_chat_id)
+        .execute(&mut *tx)
+        .await?;
+
+    // 2. Migrate `chat_members` safely before deleting old `chats` row
+    sqlx::query(
+        r#"
+        INSERT INTO chat_members (
+            chat_id, user_id, is_tg_admin, tg_admin_title,
+            admin_checked_at, rating_muted, last_seen_at
+        )
+        SELECT $2, user_id, is_tg_admin, tg_admin_title,
+               admin_checked_at, rating_muted, last_seen_at
+        FROM chat_members
+        WHERE chat_id = $1
+        ON CONFLICT (chat_id, user_id) DO UPDATE SET
+            is_tg_admin = chat_members.is_tg_admin OR EXCLUDED.is_tg_admin,
+            tg_admin_title = COALESCE(chat_members.tg_admin_title, EXCLUDED.tg_admin_title),
+            admin_checked_at = GREATEST(chat_members.admin_checked_at, EXCLUDED.admin_checked_at),
+            rating_muted = chat_members.rating_muted OR EXCLUDED.rating_muted,
+            last_seen_at = GREATEST(chat_members.last_seen_at, EXCLUDED.last_seen_at)
+        "#,
+    )
+    .bind(old_chat_id)
+    .bind(new_chat_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM chat_members WHERE chat_id = $1")
+        .bind(old_chat_id)
+        .execute(&mut *tx)
+        .await?;
+
+    // 3. Preserve sticker packs and quote settings (collision-proof on pack_index)
+    let existing_new_max = sqlx::query_scalar::<_, i32>(
+        "SELECT COALESCE(MAX(pack_index), 0)::INTEGER FROM sticker_packs WHERE chat_id = $1",
+    )
+    .bind(new_chat_id)
+    .fetch_one(&mut *tx)
+    .await?;
+    if existing_new_max == 0 {
+        sqlx::query("UPDATE sticker_packs SET chat_id = $2 WHERE chat_id = $1")
+            .bind(old_chat_id)
+            .bind(new_chat_id)
+            .execute(&mut *tx)
+            .await?;
+    } else {
+        sqlx::query(
+            r#"
+            UPDATE sticker_packs
+            SET chat_id = $2,
+                pack_index = pack_index + $3,
+                is_active = FALSE
+            WHERE chat_id = $1
+            "#,
+        )
+        .bind(old_chat_id)
+        .bind(new_chat_id)
+        .bind(existing_new_max)
+        .execute(&mut *tx)
+        .await?;
+    }
+    sqlx::query("UPDATE sticker_pack_items SET source_chat_id = $2 WHERE source_chat_id = $1")
+        .bind(old_chat_id)
+        .bind(new_chat_id)
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO quote_settings (
+            scope_id, output_format, scale, include_reply, include_media,
+            smart_crop, show_role_badge, sticker_emoji, active_pack_id, updated_at
+        )
+        SELECT $2, output_format, scale, include_reply, include_media,
+               smart_crop, show_role_badge, sticker_emoji, active_pack_id, updated_at
+        FROM quote_settings
+        WHERE scope_id = $1
+        ON CONFLICT (scope_id) DO NOTHING
+        "#,
+    )
+    .bind(old_chat_id)
+    .bind(new_chat_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM quote_settings WHERE scope_id = $1")
+        .bind(old_chat_id)
+        .execute(&mut *tx)
+        .await?;
+
+    // 4. Archive & analytics (supergroup message IDs restart at 1, so skip colliding IDs safely)
+    sqlx::query(
+        r#"
+        INSERT INTO messages (
+            chat_id, message_id, message_thread_id, user_id, sender_chat_id,
+            sender_name_cache, reply_to_message_id, forward_origin, text, entities,
+            media_type, file_id, file_unique_id, is_topic_message, created_at
+        )
+        SELECT $2, message_id, message_thread_id, user_id,
+               CASE WHEN sender_chat_id = $1 THEN $2 ELSE sender_chat_id END,
+               sender_name_cache, reply_to_message_id, forward_origin, text, entities,
+               media_type, file_id, file_unique_id, is_topic_message, created_at
+        FROM messages
+        WHERE chat_id = $1
+        ON CONFLICT (chat_id, message_id) DO NOTHING
+        "#,
+    )
+    .bind(old_chat_id)
+    .bind(new_chat_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM messages WHERE chat_id = $1")
+        .bind(old_chat_id)
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO word_stats (chat_id, user_id, word, cnt, last_used_at)
+        SELECT $2, user_id, word, cnt, last_used_at
+        FROM word_stats
+        WHERE chat_id = $1
+        ON CONFLICT (chat_id, user_id, word) DO UPDATE SET
+            cnt = word_stats.cnt + EXCLUDED.cnt,
+            last_used_at = GREATEST(word_stats.last_used_at, EXCLUDED.last_used_at)
+        "#,
+    )
+    .bind(old_chat_id)
+    .bind(new_chat_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM word_stats WHERE chat_id = $1")
+        .bind(old_chat_id)
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO chat_word_stats (chat_id, word, cnt)
+        SELECT $2, word, cnt
+        FROM chat_word_stats
+        WHERE chat_id = $1
+        ON CONFLICT (chat_id, word) DO UPDATE SET
+            cnt = chat_word_stats.cnt + EXCLUDED.cnt
+        "#,
+    )
+    .bind(old_chat_id)
+    .bind(new_chat_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM chat_word_stats WHERE chat_id = $1")
+        .bind(old_chat_id)
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO user_chat_counters (
+            chat_id, user_id, msg_count, word_count, char_count, emoji_count, command_count,
+            photo_count, video_count, voice_count, video_note_count, sticker_count, gif_count,
+            doc_count, reply_count, forward_count, last_msg_at
+        )
+        SELECT $2, user_id, msg_count, word_count, char_count, emoji_count, command_count,
+               photo_count, video_count, voice_count, video_note_count, sticker_count, gif_count,
+               doc_count, reply_count, forward_count, last_msg_at
+        FROM user_chat_counters
+        WHERE chat_id = $1
+        ON CONFLICT (chat_id, user_id) DO UPDATE SET
+            msg_count = user_chat_counters.msg_count + EXCLUDED.msg_count,
+            word_count = user_chat_counters.word_count + EXCLUDED.word_count,
+            char_count = user_chat_counters.char_count + EXCLUDED.char_count,
+            emoji_count = user_chat_counters.emoji_count + EXCLUDED.emoji_count,
+            command_count = user_chat_counters.command_count + EXCLUDED.command_count,
+            photo_count = user_chat_counters.photo_count + EXCLUDED.photo_count,
+            video_count = user_chat_counters.video_count + EXCLUDED.video_count,
+            voice_count = user_chat_counters.voice_count + EXCLUDED.voice_count,
+            video_note_count = user_chat_counters.video_note_count + EXCLUDED.video_note_count,
+            sticker_count = user_chat_counters.sticker_count + EXCLUDED.sticker_count,
+            gif_count = user_chat_counters.gif_count + EXCLUDED.gif_count,
+            doc_count = user_chat_counters.doc_count + EXCLUDED.doc_count,
+            reply_count = user_chat_counters.reply_count + EXCLUDED.reply_count,
+            forward_count = user_chat_counters.forward_count + EXCLUDED.forward_count,
+            last_msg_at = GREATEST(user_chat_counters.last_msg_at, EXCLUDED.last_msg_at)
+        "#,
+    )
+    .bind(old_chat_id)
+    .bind(new_chat_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM user_chat_counters WHERE chat_id = $1")
+        .bind(old_chat_id)
+        .execute(&mut *tx)
+        .await?;
+
+    // 5. Reputation
+    sqlx::query(
+        r#"
+        INSERT INTO rep_balances (
+            chat_id, user_id, balance, given_pos, given_neg, recv_pos, recv_neg, last_given_at
+        )
+        SELECT $2, user_id, balance, given_pos, given_neg, recv_pos, recv_neg, last_given_at
+        FROM rep_balances
+        WHERE chat_id = $1
+        ON CONFLICT (chat_id, user_id) DO UPDATE SET
+            balance = rep_balances.balance + EXCLUDED.balance,
+            given_pos = rep_balances.given_pos + EXCLUDED.given_pos,
+            given_neg = rep_balances.given_neg + EXCLUDED.given_neg,
+            recv_pos = rep_balances.recv_pos + EXCLUDED.recv_pos,
+            recv_neg = rep_balances.recv_neg + EXCLUDED.recv_neg,
+            last_given_at = GREATEST(rep_balances.last_given_at, EXCLUDED.last_given_at)
+        "#,
+    )
+    .bind(old_chat_id)
+    .bind(new_chat_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM rep_balances WHERE chat_id = $1")
+        .bind(old_chat_id)
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO rep_cooldowns (chat_id, giver_id, cooldown_until, last_delta, updated_at)
+        SELECT $2, giver_id, cooldown_until, last_delta, updated_at
+        FROM rep_cooldowns
+        WHERE chat_id = $1
+        ON CONFLICT (chat_id, giver_id) DO UPDATE SET
+            cooldown_until = GREATEST(rep_cooldowns.cooldown_until, EXCLUDED.cooldown_until),
+            updated_at = NOW()
+        "#,
+    )
+    .bind(old_chat_id)
+    .bind(new_chat_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM rep_cooldowns WHERE chat_id = $1")
+        .bind(old_chat_id)
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO rep_triggers (chat_id, trigger_text, delta, is_emoji)
+        SELECT $2, trigger_text, delta, is_emoji
+        FROM rep_triggers
+        WHERE chat_id = $1
+        ON CONFLICT (chat_id, trigger_text, delta, is_emoji) DO NOTHING
+        "#,
+    )
+    .bind(old_chat_id)
+    .bind(new_chat_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM rep_triggers WHERE chat_id = $1")
+        .bind(old_chat_id)
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query("UPDATE rep_ledger SET chat_id = $2 WHERE chat_id = $1")
+        .bind(old_chat_id)
+        .bind(new_chat_id)
+        .execute(&mut *tx)
+        .await?;
+
+    // 6. Toxic & Nofuck
+    sqlx::query(
+        r#"
+        INSERT INTO toxic_state (
+            chat_id, current_user_id, assigned_by_user_id, assigned_at,
+            cooldown_until, last_event_kind, updated_at
+        )
+        SELECT $2, current_user_id, assigned_by_user_id, assigned_at,
+               cooldown_until, last_event_kind, updated_at
+        FROM toxic_state
+        WHERE chat_id = $1
+        ON CONFLICT (chat_id) DO NOTHING
+        "#,
+    )
+    .bind(old_chat_id)
+    .bind(new_chat_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM toxic_state WHERE chat_id = $1")
+        .bind(old_chat_id)
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO toxic_user_stats (
+            chat_id, user_id, times_crowned, total_secs_held, steals,
+            backfires, contagions, knockoffs, user_cooldown_until
+        )
+        SELECT $2, user_id, times_crowned, total_secs_held, steals,
+               backfires, contagions, knockoffs, user_cooldown_until
+        FROM toxic_user_stats
+        WHERE chat_id = $1
+        ON CONFLICT (chat_id, user_id) DO UPDATE SET
+            times_crowned = toxic_user_stats.times_crowned + EXCLUDED.times_crowned,
+            total_secs_held = toxic_user_stats.total_secs_held + EXCLUDED.total_secs_held,
+            steals = toxic_user_stats.steals + EXCLUDED.steals,
+            backfires = toxic_user_stats.backfires + EXCLUDED.backfires,
+            contagions = toxic_user_stats.contagions + EXCLUDED.contagions,
+            knockoffs = toxic_user_stats.knockoffs + EXCLUDED.knockoffs,
+            user_cooldown_until = GREATEST(toxic_user_stats.user_cooldown_until, EXCLUDED.user_cooldown_until)
+        "#,
+    )
+    .bind(old_chat_id)
+    .bind(new_chat_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM toxic_user_stats WHERE chat_id = $1")
+        .bind(old_chat_id)
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query("UPDATE toxic_events SET chat_id = $2 WHERE chat_id = $1")
+        .bind(old_chat_id)
+        .bind(new_chat_id)
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO nofuck_challenges (
+            chat_id, user_id, active, started_at, best_secs, attempts, violations, updated_at
+        )
+        SELECT $2, user_id, active, started_at, best_secs, attempts, violations, updated_at
+        FROM nofuck_challenges
+        WHERE chat_id = $1
+        ON CONFLICT (chat_id, user_id) DO UPDATE SET
+            active = nofuck_challenges.active OR EXCLUDED.active,
+            started_at = COALESCE(nofuck_challenges.started_at, EXCLUDED.started_at),
+            best_secs = GREATEST(nofuck_challenges.best_secs, EXCLUDED.best_secs),
+            attempts = nofuck_challenges.attempts + EXCLUDED.attempts,
+            violations = nofuck_challenges.violations + EXCLUDED.violations,
+            updated_at = NOW()
+        "#,
+    )
+    .bind(old_chat_id)
+    .bind(new_chat_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM nofuck_challenges WHERE chat_id = $1")
+        .bind(old_chat_id)
+        .execute(&mut *tx)
+        .await?;
+
+    // 7. Media pool: preserve IDs for non-colliding rows (keeps media_votes & bot_sent_media FKs intact)
+    sqlx::query(
+        r#"
+        UPDATE media_pool old_m
+        SET source_chat_id = $2
+        WHERE old_m.source_chat_id = $1
+          AND NOT EXISTS (
+              SELECT 1 FROM media_pool new_m
+              WHERE new_m.source_chat_id = $2
+                AND new_m.file_unique_id = old_m.file_unique_id
+          )
+        "#,
+    )
+    .bind(old_chat_id)
+    .bind(new_chat_id)
+    .execute(&mut *tx)
+    .await?;
+
+    // Merge usage_count on any duplicate media_pool rows that already landed in `new_chat_id`
+    sqlx::query(
+        r#"
+        UPDATE media_pool new_m
+        SET usage_count = new_m.usage_count + old_m.usage_count,
+            updated_at = NOW()
+        FROM media_pool old_m
+        WHERE old_m.source_chat_id = $1
+          AND new_m.source_chat_id = $2
+          AND new_m.file_unique_id = old_m.file_unique_id
+        "#,
+    )
+    .bind(old_chat_id)
+    .bind(new_chat_id)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO media_votes (media_id, user_id, vote, created_at)
+        SELECT new_m.id, mv.user_id, mv.vote, mv.created_at
+        FROM media_votes mv
+        JOIN media_pool old_m ON old_m.id = mv.media_id
+        JOIN media_pool new_m
+          ON new_m.source_chat_id = $2 AND new_m.file_unique_id = old_m.file_unique_id
+        WHERE old_m.source_chat_id = $1
+        ON CONFLICT (media_id, user_id) DO NOTHING
+        "#,
+    )
+    .bind(old_chat_id)
+    .bind(new_chat_id)
+    .execute(&mut *tx)
+    .await?;
+
+    sqlx::query("DELETE FROM media_pool WHERE source_chat_id = $1")
+        .bind(old_chat_id)
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO bot_sent_media (chat_id, message_id, media_id, created_at)
+        SELECT $2, message_id, media_id, created_at
+        FROM bot_sent_media
+        WHERE chat_id = $1
+        ON CONFLICT (chat_id, message_id) DO NOTHING
+        "#,
+    )
+    .bind(old_chat_id)
+    .bind(new_chat_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM bot_sent_media WHERE chat_id = $1")
+        .bind(old_chat_id)
+        .execute(&mut *tx)
+        .await?;
+
+    // 8. Record idempotency row and retire old `chats` row
+    sqlx::query(
+        "INSERT INTO chat_migrations (old_chat_id, new_chat_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+    )
+    .bind(old_chat_id)
+    .bind(new_chat_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM chats WHERE chat_id = $1")
+        .bind(old_chat_id)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(true)
+}

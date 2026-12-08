@@ -244,7 +244,7 @@ pub fn is_forum_chat(chat: &teloxide::types::Chat) -> bool {
 }
 
 /// Telegram's synthetic user ID used when an anonymous group administrator posts as the group.
-const GROUP_ANONYMOUS_BOT_ID: u64 = 1_087_968_824;
+pub const GROUP_ANONYMOUS_BOT_ID: u64 = 1_087_968_824;
 
 /// Maximum media file size downloaded from Telegram Bot API (10 MiB).
 const MAX_TELEGRAM_DOWNLOAD_BYTES: usize = 10 * 1024 * 1024;

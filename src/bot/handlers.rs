@@ -7,14 +7,15 @@ use rand::RngExt;
 use teloxide::payloads::{SendAnimationSetters, SendAudioSetters, SendStickerSetters};
 use teloxide::prelude::*;
 use teloxide::types::{ChatAction, InputFile, ReplyParameters};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::bot::commands::{
     BotCommand, dm_commands_text, group_commands_text, parse_batch_count, parse_command,
 };
 use crate::bot::quote_handler::{
-    enqueue_dm_forwarded_quote, extract_forward_json, handle_qsettings_callback,
-    handle_qsettings_command, handle_quote_command, handle_quote_delete, handle_quote_save,
+    enqueue_dm_forwarded_quote, extract_forward_json, handle_qpack_callback,
+    handle_qsettings_callback, handle_qsettings_command, handle_quote_command, handle_quote_delete,
+    handle_quote_pack_command, handle_quote_position, handle_quote_save,
 };
 use crate::bot::telegram::{
     chat_type_str, extract_media_info, extract_profanity_skip_ranges, extract_quote_entities,
@@ -64,7 +65,13 @@ pub async fn handle_callback_query(
     state: AppState,
 ) -> ResponseResult<()> {
     state.metrics.updates_total.fetch_add(1, Ordering::Relaxed);
-    if let Err(err) = handle_qsettings_callback(&bot, &state, &q).await {
+    let data = q.data.as_deref().unwrap_or("");
+    let res = if data.starts_with("qpack:") {
+        handle_qpack_callback(&bot, &state, &q).await
+    } else {
+        handle_qsettings_callback(&bot, &state, &q).await
+    };
+    if let Err(err) = res {
         warn!(error = %err, "error handling callback query");
     }
     Ok(())
@@ -111,7 +118,75 @@ async fn get_cached_gif_enabled(state: &AppState, chat_id: i64) -> AppResult<boo
     Ok(enabled)
 }
 
+async fn handle_chat_migration(
+    state: &AppState,
+    old_chat_id: i64,
+    new_chat_id: i64,
+) -> AppResult<()> {
+    if old_chat_id == new_chat_id {
+        return Ok(());
+    }
+    // Lock per-chat pack mutexes in deterministic order while migrating DB state
+    let (id_a, id_b) = if old_chat_id < new_chat_id {
+        (old_chat_id, new_chat_id)
+    } else {
+        (new_chat_id, old_chat_id)
+    };
+    let lock_a = state
+        .pack_locks
+        .entry(id_a)
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone();
+    let lock_b = state
+        .pack_locks
+        .entry(id_b)
+        .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+        .clone();
+    let _ga = lock_a.lock().await;
+    let _gb = lock_b.lock().await;
+
+    let migrated = archive::migrate_chat_id(state.db.pool(), old_chat_id, new_chat_id).await?;
+    if migrated {
+        info!(
+            old_chat_id,
+            new_chat_id, "migrated chat state after supergroup upgrade"
+        );
+    }
+
+    // Evict/remap in-memory caches for both IDs so stale group metadata is never served
+    for cid in [old_chat_id, new_chat_id] {
+        state.known_chats.invalidate(&cid);
+        state.rep_triggers.invalidate(&cid);
+        state.rating_enabled.invalidate(&cid);
+        state.gif_enabled.invalidate(&cid);
+        state.toxic_holders.invalidate(&cid);
+        state.chat_ranks.invalidate(&cid);
+    }
+
+    let remapped_users: Vec<i64> = state
+        .active_nofuck
+        .iter()
+        .filter(|entry| entry.key().0 == old_chat_id)
+        .map(|entry| entry.key().1)
+        .collect();
+    for uid in remapped_users {
+        state.active_nofuck.remove(&(old_chat_id, uid));
+        state.active_nofuck.insert((new_chat_id, uid));
+    }
+
+    Ok(())
+}
+
 async fn process_message(bot: &AppBot, msg: &Message, state: &AppState) -> AppResult<()> {
+    // 0. Handle Telegram group -> supergroup chat_id migration BEFORE ingesting the message!
+    if let Some(new_chat_id) = msg.migrate_to_chat_id() {
+        handle_chat_migration(state, msg.chat.id.0, new_chat_id.0).await?;
+        return Ok(());
+    }
+    if let Some(old_chat_id) = msg.migrate_from_chat_id() {
+        handle_chat_migration(state, old_chat_id.0, msg.chat.id.0).await?;
+    }
+
     let chat_id = msg.chat.id;
     let thread_id = msg.thread_id;
     let is_group = is_group_chat(&msg.chat);
@@ -1302,6 +1377,24 @@ async fn dispatch_command(
             let msg_c = msg.clone();
             spawn_heavy_command(state, chat_id.0, msg.id.0, async move {
                 handle_quote_delete(&bot_c, &state_c, &msg_c).await
+            });
+        }
+        BotCommand::QuotePack => {
+            let bot_c = bot.clone();
+            let state_c = state.clone();
+            let msg_c = msg.clone();
+            let args_c = args.to_owned();
+            spawn_heavy_command(state, chat_id.0, msg.id.0, async move {
+                handle_quote_pack_command(&bot_c, &state_c, &msg_c, &args_c).await
+            });
+        }
+        BotCommand::QuotePosition => {
+            let bot_c = bot.clone();
+            let state_c = state.clone();
+            let msg_c = msg.clone();
+            let args_c = args.to_owned();
+            spawn_heavy_command(state, chat_id.0, msg.id.0, async move {
+                handle_quote_position(&bot_c, &state_c, &msg_c, &args_c).await
             });
         }
         BotCommand::QuoteSettings => {

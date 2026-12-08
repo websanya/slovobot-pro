@@ -222,6 +222,10 @@ async fn async_main(args: Vec<String>) -> Result<()> {
         .max_capacity(1_000)
         .time_to_live(Duration::from_secs(120))
         .build();
+    let pending_pack_creations = SyncCache::builder()
+        .max_capacity(64)
+        .time_to_live(Duration::from_secs(900))
+        .build();
 
     let state = AppState {
         cfg: Arc::clone(&cfg),
@@ -246,6 +250,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
         toxic_holders,
         chat_ranks,
         pack_locks: Arc::new(DashMap::new()),
+        pending_pack_creations,
     };
     let bot_for_shutdown = bot.clone();
     let state_for_shutdown = state.clone();
@@ -324,23 +329,31 @@ async fn register_bot_commands(bot: &AppBot, rule_enabled: bool) {
         TgBotCommand::new("me", "Моя активность и лексикон"),
         TgBotCommand::new("top", "Топ-100 слов чата"),
         TgBotCommand::new("q", "Сделать цитату-стикер"),
-        TgBotCommand::new("qs", "Сохранить цитату в стикерпак"),
-        TgBotCommand::new("qd", "Удалить стикер из пака"),
-        TgBotCommand::new("qsettings", "Настройки цитат"),
         TgBotCommand::new("toxic", "Кто токсик чата"),
         TgBotCommand::new("nofuck_challenge", "Вызов «Без мата»"),
         TgBotCommand::new("rating", "Рейтинг репутации"),
         TgBotCommand::new("rating_commands", "Слова и эмодзи рейтинга"),
-        TgBotCommand::new("rating_switch", "Уведомления о репутации"),
         TgBotCommand::new("rating_mute", "Скрыть упоминания рейтинга"),
         TgBotCommand::new("anek", "Анекдот с anekdot.ru"),
         TgBotCommand::new("ia", "Анекдот от нейросети"),
         TgBotCommand::new("gif", "Одобренная гифка"),
         TgBotCommand::new("gfi", "Непросмотренная гифка"),
-        TgBotCommand::new("gif_off", "Вкл/выкл гифки (админ)"),
         TgBotCommand::new("sfi", "Неоцененный стикер"),
         TgBotCommand::new("sif", "Часто используемый стикер"),
     ];
+
+    // Telegram overrides AllGroupChats for chat admins, so admin scope repeats member commands
+    // and appends admin-only moderation & stickerpack controls.
+    let mut admin_cmds = group_cmds.clone();
+    admin_cmds.extend([
+        TgBotCommand::new("qs", "Сохранить в стикерпак чата"),
+        TgBotCommand::new("qd", "Удалить стикер из пака чата"),
+        TgBotCommand::new("qpos", "Переместить стикер в паке"),
+        TgBotCommand::new("qpack", "Управление стикерпаками чата"),
+        TgBotCommand::new("qsettings", "Настройки цитат чата"),
+        TgBotCommand::new("rating_switch", "Уведомления о репутации"),
+        TgBotCommand::new("gif_off", "Вкл/выкл гифки в чате"),
+    ]);
 
     if let Err(err) = bot
         .set_my_commands(group_cmds)
@@ -348,6 +361,14 @@ async fn register_bot_commands(bot: &AppBot, rule_enabled: bool) {
         .await
     {
         warn!(error = %err, "failed registering group bot commands");
+    }
+
+    if let Err(err) = bot
+        .set_my_commands(admin_cmds)
+        .scope(BotCommandScope::AllChatAdministrators)
+        .await
+    {
+        warn!(error = %err, "failed registering group admin bot commands");
     }
 
     let mut dm_cmds = vec![

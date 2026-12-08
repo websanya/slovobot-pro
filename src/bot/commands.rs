@@ -26,6 +26,8 @@ pub enum BotCommand {
     Quote,
     QuoteSave,
     QuoteDelete,
+    QuotePack,
+    QuotePosition,
     QuoteSettings,
 }
 
@@ -88,6 +90,8 @@ pub fn parse_command(text: &str, bot_username: &str) -> Option<ParsedCommand> {
         "q" => BotCommand::Quote,
         "qs" => BotCommand::QuoteSave,
         "qd" => BotCommand::QuoteDelete,
+        "qpack" => BotCommand::QuotePack,
+        "qpos" => BotCommand::QuotePosition,
         "qsettings" => BotCommand::QuoteSettings,
         _ => return None,
     };
@@ -213,9 +217,11 @@ pub fn group_commands_text(rule_enabled: bool) -> String {
          /nofuck_challenge — вызов «Без мата» и таблица рекордов чата\n\n\
          <b>Цитаты (QuotLy)</b>\n\
          /q — сделать цитату-стикер из сообщения (флаги: <code>N</code> / <code>-N</code>, <code>r</code> ответ, <code>m</code> медиа, <code>c</code> умная обрезка, <code>p</code> PNG, <code>s2.5</code> масштаб)\n\
-         /qs [эмодзи] — сохранить цитату в стикерпак чата\n\
-         /qd — удалить стикер из пака чата\n\
-         /qsettings — настройки цитат\n\n\
+         /qs [эмодзи] — сохранить стикер, фото или цитату в стикерпак чата (админ)\n\
+         /qd — удалить стикер из пака чата (админ)\n\
+         /qpos &lt;номер&gt; — переместить стикер в паке чата (админ)\n\
+         /qpack — стикерпаки чата: список, <code>rename</code>, <code>use</code>, <code>new</code> (админ)\n\
+         /qsettings — настройки цитат (админ)\n\n\
          <b>Анекдоты, гифки и стикеры</b>\n\
          /anek | /анек — анекдот с anekdot.ru\n\
          /ia [тема] | /иа [тема] — анекдот от нейросети\n\
@@ -277,6 +283,20 @@ mod tests {
             })
         );
         assert_eq!(parse_command("/stat@other_bot", "mybot"), None);
+        assert_eq!(
+            parse_command("/qpack rename #2 Лучшие перлы", "mybot"),
+            Some(ParsedCommand {
+                kind: BotCommand::QuotePack,
+                args: "rename #2 Лучшие перлы".into()
+            })
+        );
+        assert_eq!(
+            parse_command("/qpos 1", "mybot"),
+            Some(ParsedCommand {
+                kind: BotCommand::QuotePosition,
+                args: "1".into()
+            })
+        );
     }
 
     #[test]

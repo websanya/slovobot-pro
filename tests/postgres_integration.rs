@@ -628,4 +628,238 @@ async fn full_postgres_integration_suite() {
     )
     .await
     .unwrap();
+
+    // 9. QuotLy 1:1 multi-pack management + group rename + group->supergroup migration
+    let old_group_id = -444000111i64;
+    let new_supergroup_id = -100444000222i64;
+    for cid in [old_group_id, new_supergroup_id] {
+        sqlx::query("DELETE FROM chat_migrations WHERE old_chat_id = $1 OR new_chat_id = $1")
+            .bind(cid)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM chats WHERE chat_id = $1")
+            .bind(cid)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM sticker_packs WHERE chat_id = $1")
+            .bind(cid)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM quote_settings WHERE scope_id = $1")
+            .bind(cid)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM user_chat_counters WHERE chat_id = $1")
+            .bind(cid)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM rep_balances WHERE chat_id = $1")
+            .bind(cid)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM nofuck_challenges WHERE chat_id = $1")
+            .bind(cid)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM media_pool WHERE source_chat_id = $1")
+            .bind(cid)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM messages WHERE chat_id = $1")
+            .bind(cid)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+
+    archive::upsert_chat(
+        pool,
+        old_group_id,
+        "group",
+        Some("Old Group Name"),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    archive::update_member_admin_info(pool, old_group_id, alice, true, Some("главный"))
+        .await
+        .unwrap();
+    rep::toggle_rating_switch(pool, old_group_id).await.unwrap(); // rating_enabled -> false
+
+    let idx1 = quotes::next_pack_index(pool, old_group_id).await.unwrap();
+    assert_eq!(idx1, 1);
+    let p1 = quotes::create_pack_record(
+        pool,
+        old_group_id,
+        idx1,
+        alice,
+        "g444000111_p1_by_testbot",
+        "Old Group Name — цитаты #1 (@testbot)",
+        1,
+    )
+    .await
+    .unwrap();
+    quotes::record_pack_item(
+        pool,
+        p1.id,
+        "st_fid_1",
+        "st_uniq_1",
+        old_group_id,
+        Some(10),
+        alice,
+        Some(120),
+    )
+    .await
+    .unwrap();
+    // Rename pack #1
+    quotes::rename_pack(pool, p1.id, "Золотой фонд чата")
+        .await
+        .unwrap();
+    // Create pack #2 explicitly
+    let idx2 = quotes::next_pack_index(pool, old_group_id).await.unwrap();
+    assert_eq!(idx2, 2);
+    let p2 = quotes::create_pack_record(
+        pool,
+        old_group_id,
+        idx2,
+        bob,
+        "g444000111_p2_by_testbot",
+        "Том 2",
+        1,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        quotes::get_active_pack(pool, old_group_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .id,
+        p2.id
+    );
+    // Switch active pack back to #1 after cleanup
+    quotes::remove_pack_item(pool, p1.id, "st_uniq_1", Some(119))
+        .await
+        .unwrap();
+    assert!(
+        quotes::set_active_pack(pool, old_group_id, p1.id)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        quotes::get_active_pack(pool, old_group_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .sticker_count,
+        119
+    );
+
+    // Group rename must NOT lose sticker pack binding
+    archive::upsert_chat(
+        pool,
+        old_group_id,
+        "group",
+        Some("Completely Renamed Group"),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        quotes::list_chat_packs(pool, old_group_id)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+
+    // Seed an early message + colliding media row in new_supergroup_id before migration runs
+    archive::upsert_chat(
+        pool,
+        new_supergroup_id,
+        "supergroup",
+        Some("Completely Renamed Group"),
+        None,
+        false,
+    )
+    .await
+    .unwrap();
+    media_pool::index_media(
+        pool,
+        "gif",
+        "mig_gif_dup",
+        "fid_old",
+        old_group_id,
+        Some(alice),
+    )
+    .await
+    .unwrap();
+    media_pool::index_media(
+        pool,
+        "gif",
+        "mig_gif_dup",
+        "fid_new",
+        new_supergroup_id,
+        Some(bob),
+    )
+    .await
+    .unwrap();
+    let _ = nofuck::start_or_status(pool, old_group_id, alice, now)
+        .await
+        .unwrap();
+
+    // Perform atomic group -> supergroup migration
+    assert!(
+        archive::migrate_chat_id(pool, old_group_id, new_supergroup_id)
+            .await
+            .unwrap()
+    );
+    // Second call (e.g. migrate_from_chat_id after migrate_to_chat_id) must be an idempotent no-op
+    assert!(
+        !archive::migrate_chat_id(pool, old_group_id, new_supergroup_id)
+            .await
+            .unwrap()
+    );
+
+    // Both sticker packs + custom title + active flag survive under new_supergroup_id!
+    let migrated_packs = quotes::list_chat_packs(pool, new_supergroup_id)
+        .await
+        .unwrap();
+    assert_eq!(migrated_packs.len(), 2);
+    assert_eq!(migrated_packs[0].pack_title, "Золотой фонд чата");
+    assert!(migrated_packs[0].is_active);
+    assert_eq!(migrated_packs[1].pack_title, "Том 2");
+    assert!(
+        quotes::list_chat_packs(pool, old_group_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // Chat settings & chat_members FK survived migration
+    assert!(
+        !rep::is_rating_enabled(pool, new_supergroup_id)
+            .await
+            .unwrap()
+    );
+    let migrated_member = archive::get_chat_member(pool, new_supergroup_id, alice)
+        .await
+        .unwrap()
+        .expect("chat_members must survive migration");
+    assert_eq!(migrated_member.tg_admin_title.as_deref(), Some("главный"));
+    assert!(
+        nofuck::load_active_participants(pool)
+            .await
+            .unwrap()
+            .contains(&(new_supergroup_id, alice))
+    );
 }

@@ -35,11 +35,14 @@ impl QuoteSettings {
 pub struct StickerPackRow {
     pub id: i64,
     pub chat_id: i64,
+    pub pack_index: i32,
     pub owner_user_id: i64,
     pub pack_name: String,
     pub pack_title: String,
     pub sticker_count: i32,
     pub is_active: bool,
+    pub is_deleted: bool,
+    pub owner_unreachable: bool,
 }
 
 pub async fn get_or_default_settings(
@@ -98,9 +101,10 @@ pub async fn upsert_settings(pool: &PgPool, settings: &QuoteSettings) -> AppResu
 pub async fn get_active_pack(pool: &PgPool, chat_id: i64) -> AppResult<Option<StickerPackRow>> {
     let row = sqlx::query_as::<_, StickerPackRow>(
         r#"
-        SELECT id, chat_id, owner_user_id, pack_name, pack_title, sticker_count, is_active
+        SELECT id, chat_id, pack_index, owner_user_id, pack_name, pack_title,
+               sticker_count, is_active, is_deleted, owner_unreachable
         FROM sticker_packs
-        WHERE chat_id = $1 AND is_active = TRUE
+        WHERE chat_id = $1 AND is_active = TRUE AND is_deleted = FALSE
         ORDER BY id DESC
         LIMIT 1
         "#,
@@ -111,22 +115,100 @@ pub async fn get_active_pack(pool: &PgPool, chat_id: i64) -> AppResult<Option<St
     Ok(row)
 }
 
-pub async fn count_chat_packs(pool: &PgPool, chat_id: i64) -> AppResult<i64> {
-    let cnt = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*)::BIGINT FROM sticker_packs WHERE chat_id = $1",
+pub async fn list_chat_packs(pool: &PgPool, chat_id: i64) -> AppResult<Vec<StickerPackRow>> {
+    let rows = sqlx::query_as::<_, StickerPackRow>(
+        r#"
+        SELECT id, chat_id, pack_index, owner_user_id, pack_name, pack_title,
+               sticker_count, is_active, is_deleted, owner_unreachable
+        FROM sticker_packs
+        WHERE chat_id = $1 AND is_deleted = FALSE
+        ORDER BY pack_index ASC
+        "#,
+    )
+    .bind(chat_id)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+pub async fn get_pack_by_index(
+    pool: &PgPool,
+    chat_id: i64,
+    pack_index: i32,
+) -> AppResult<Option<StickerPackRow>> {
+    let row = sqlx::query_as::<_, StickerPackRow>(
+        r#"
+        SELECT id, chat_id, pack_index, owner_user_id, pack_name, pack_title,
+               sticker_count, is_active, is_deleted, owner_unreachable
+        FROM sticker_packs
+        WHERE chat_id = $1 AND pack_index = $2 AND is_deleted = FALSE
+        "#,
+    )
+    .bind(chat_id)
+    .bind(pack_index)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+pub async fn get_pack_by_id(
+    pool: &PgPool,
+    chat_id: i64,
+    pack_id: i64,
+) -> AppResult<Option<StickerPackRow>> {
+    let row = sqlx::query_as::<_, StickerPackRow>(
+        r#"
+        SELECT id, chat_id, pack_index, owner_user_id, pack_name, pack_title,
+               sticker_count, is_active, is_deleted, owner_unreachable
+        FROM sticker_packs
+        WHERE chat_id = $1 AND id = $2 AND is_deleted = FALSE
+        "#,
+    )
+    .bind(chat_id)
+    .bind(pack_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+pub async fn get_pack_by_name(
+    pool: &PgPool,
+    chat_id: i64,
+    pack_name: &str,
+) -> AppResult<Option<StickerPackRow>> {
+    let row = sqlx::query_as::<_, StickerPackRow>(
+        r#"
+        SELECT id, chat_id, pack_index, owner_user_id, pack_name, pack_title,
+               sticker_count, is_active, is_deleted, owner_unreachable
+        FROM sticker_packs
+        WHERE chat_id = $1 AND pack_name = $2 AND is_deleted = FALSE
+        "#,
+    )
+    .bind(chat_id)
+    .bind(pack_name)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+pub async fn next_pack_index(pool: &PgPool, chat_id: i64) -> AppResult<i32> {
+    let next = sqlx::query_scalar::<_, i32>(
+        "SELECT (COALESCE(MAX(pack_index), 0) + 1)::INTEGER FROM sticker_packs WHERE chat_id = $1",
     )
     .bind(chat_id)
     .fetch_one(pool)
     .await?;
-    Ok(cnt)
+    Ok(next)
 }
 
 pub async fn create_pack_record(
     pool: &PgPool,
     chat_id: i64,
+    pack_index: i32,
     owner_user_id: i64,
     pack_name: &str,
     pack_title: &str,
+    initial_count: i32,
 ) -> AppResult<StickerPackRow> {
     let mut tx = pool.begin().await?;
     sqlx::query("UPDATE sticker_packs SET is_active = FALSE WHERE chat_id = $1")
@@ -136,15 +218,21 @@ pub async fn create_pack_record(
 
     let row = sqlx::query_as::<_, StickerPackRow>(
         r#"
-        INSERT INTO sticker_packs (chat_id, owner_user_id, pack_name, pack_title, sticker_count, is_active)
-        VALUES ($1, $2, $3, $4, 1, TRUE)
-        RETURNING id, chat_id, owner_user_id, pack_name, pack_title, sticker_count, is_active
+        INSERT INTO sticker_packs (
+            chat_id, pack_index, owner_user_id, pack_name, pack_title,
+            sticker_count, is_active, is_deleted, owner_unreachable
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, TRUE, FALSE, FALSE)
+        RETURNING id, chat_id, pack_index, owner_user_id, pack_name, pack_title,
+                  sticker_count, is_active, is_deleted, owner_unreachable
         "#,
     )
     .bind(chat_id)
+    .bind(pack_index)
     .bind(owner_user_id)
     .bind(pack_name)
     .bind(pack_title)
+    .bind(initial_count.max(1))
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -160,7 +248,7 @@ pub async fn record_pack_item(
     source_chat_id: i64,
     source_message_id: Option<i32>,
     added_by_user_id: i64,
-    increment_count: bool,
+    exact_count: Option<i32>,
 ) -> AppResult<()> {
     let mut tx = pool.begin().await?;
     sqlx::query(
@@ -181,35 +269,84 @@ pub async fn record_pack_item(
     .execute(&mut *tx)
     .await?;
 
-    if increment_count {
-        sqlx::query("UPDATE sticker_packs SET sticker_count = sticker_count + 1 WHERE id = $1")
-            .bind(pack_id)
-            .execute(&mut *tx)
-            .await?;
+    if let Some(cnt) = exact_count {
+        sqlx::query(
+            "UPDATE sticker_packs SET sticker_count = $2, owner_unreachable = FALSE WHERE id = $1",
+        )
+        .bind(pack_id)
+        .bind(cnt.max(0))
+        .execute(&mut *tx)
+        .await?;
+    } else {
+        sqlx::query(
+            "UPDATE sticker_packs SET sticker_count = sticker_count + 1, owner_unreachable = FALSE WHERE id = $1",
+        )
+        .bind(pack_id)
+        .execute(&mut *tx)
+        .await?;
     }
     tx.commit().await?;
     Ok(())
 }
 
-pub async fn is_pack_owned_by_chat(
+pub async fn sync_pack_state(
     pool: &PgPool,
-    chat_id: i64,
-    pack_name: &str,
-) -> AppResult<Option<i64>> {
-    let id = sqlx::query_scalar::<_, i64>(
-        "SELECT id FROM sticker_packs WHERE chat_id = $1 AND pack_name = $2",
+    pack_id: i64,
+    sticker_count: i32,
+    pack_title: Option<&str>,
+) -> AppResult<()> {
+    if let Some(title) = pack_title {
+        sqlx::query(
+            "UPDATE sticker_packs SET sticker_count = $2, pack_title = $3, is_deleted = FALSE WHERE id = $1",
+        )
+        .bind(pack_id)
+        .bind(sticker_count.max(0))
+        .bind(title)
+        .execute(pool)
+        .await?;
+    } else {
+        sqlx::query(
+            "UPDATE sticker_packs SET sticker_count = $2, is_deleted = FALSE WHERE id = $1",
+        )
+        .bind(pack_id)
+        .bind(sticker_count.max(0))
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+pub async fn rename_pack(pool: &PgPool, pack_id: i64, new_title: &str) -> AppResult<()> {
+    sqlx::query("UPDATE sticker_packs SET pack_title = $2 WHERE id = $1")
+        .bind(pack_id)
+        .bind(new_title)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn set_active_pack(pool: &PgPool, chat_id: i64, pack_id: i64) -> AppResult<bool> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("UPDATE sticker_packs SET is_active = FALSE WHERE chat_id = $1")
+        .bind(chat_id)
+        .execute(&mut *tx)
+        .await?;
+    let res = sqlx::query(
+        "UPDATE sticker_packs SET is_active = TRUE WHERE id = $1 AND chat_id = $2 AND is_deleted = FALSE",
     )
+    .bind(pack_id)
     .bind(chat_id)
-    .bind(pack_name)
-    .fetch_optional(pool)
+    .execute(&mut *tx)
     .await?;
-    Ok(id)
+    tx.commit().await?;
+    Ok(res.rows_affected() > 0)
 }
 
 pub async fn remove_pack_item(
     pool: &PgPool,
     pack_id: i64,
     sticker_file_unique_id: &str,
+    exact_count: Option<i32>,
 ) -> AppResult<()> {
     let mut tx = pool.begin().await?;
     let res = sqlx::query(
@@ -220,7 +357,13 @@ pub async fn remove_pack_item(
     .execute(&mut *tx)
     .await?;
 
-    if res.rows_affected() > 0 {
+    if let Some(cnt) = exact_count {
+        sqlx::query("UPDATE sticker_packs SET sticker_count = $2 WHERE id = $1")
+            .bind(pack_id)
+            .bind(cnt.max(0))
+            .execute(&mut *tx)
+            .await?;
+    } else if res.rows_affected() > 0 {
         sqlx::query(
             "UPDATE sticker_packs SET sticker_count = GREATEST(sticker_count - 1, 0) WHERE id = $1",
         )
@@ -232,8 +375,16 @@ pub async fn remove_pack_item(
     Ok(())
 }
 
-pub async fn deactivate_pack(pool: &PgPool, pack_id: i64) -> AppResult<()> {
-    sqlx::query("UPDATE sticker_packs SET is_active = FALSE WHERE id = $1")
+pub async fn mark_pack_deleted(pool: &PgPool, pack_id: i64) -> AppResult<()> {
+    sqlx::query("UPDATE sticker_packs SET is_deleted = TRUE, is_active = FALSE WHERE id = $1")
+        .bind(pack_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn mark_pack_owner_unreachable(pool: &PgPool, pack_id: i64) -> AppResult<()> {
+    sqlx::query("UPDATE sticker_packs SET owner_unreachable = TRUE WHERE id = $1")
         .bind(pack_id)
         .execute(pool)
         .await?;
