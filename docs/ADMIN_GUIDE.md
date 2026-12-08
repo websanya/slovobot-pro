@@ -55,7 +55,7 @@
 
 #### Удаление стикера из пака чата (`/qd`)
 
-Ответьте командой `/qd` на стикер, принадлежащий стикерпаку этого чата. Бот проверит по базе, что стикерпак действительно закреплен за текущей группой, удалит стикер через Telegram Bot API и уберет запись из таблицы `quote_pack_items`. Чужие стикеры и паки других чатов удалить нельзя.
+Ответьте командой `/qd` на стикер, принадлежащий стикерпаку этого чата. Бот проверит по базе, что стикерпак действительно закреплен за текущей группой, удалит стикер через Telegram Bot API и уберет запись из таблицы `sticker_pack_items`. Чужие стикеры и паки других чатов удалить нельзя.
 
 #### Настройки цитат группы (`/qsettings`)
 
@@ -93,7 +93,8 @@
 | `LOG_FORMAT` | `observability.log_format` | `json` | Формат логов в `stdout`: `json` (для Loki/Grafana) или `pretty` |
 | `RUST_LOG` | фильтр tracing | `info,slovobot_pro=info` | Уровень логирования по крейтам |
 | `METRICS_BIND` | `observability.metrics_bind` | `127.0.0.1:9095` | Адрес HTTP-сервера `/healthz` и `/metrics`; пустая строка отключает сервер |
-| `CACHE_DIR` | `storage.cache_dir` | `/var/lib/slovobot/cache` | Дисковый кэш аватаров (TTL 24ч), Twemoji и Custom Emoji (автоочистка файлов старше 30 дней при старте) |
+| `CACHE_DIR` | `storage.cache_dir` | `/var/lib/slovobot/cache` | Дисковый кэш сырых аватаров (TTL 24ч), Twemoji и Custom Emoji (RAM <= 24 МБ; суточная автоочистка файлов > 30д и `bot_sent_media` > 14д) |
+| `FONT_DIR` | переменная среды | `/usr/share/fonts/slovobot` | Каталог с 10 отобранными статическими TTF-шрифтами (4,1 МБ) в Distroless-образе |
 | `RULE_AUDIO_DIR` | `storage.rule_audio_dir` | не задан | Каталог с `.mp3`/`.ogg`/`.m4a` для `/rule` (симлинки и подкаталоги отклоняются); без него команда выключена |
 | `TWEMOJI_BASE_URL` | `storage.twemoji_base_url` | `jsDelivr jdecked/twemoji` | Источник PNG 72x72 для эмодзи в цитатах (для офлайн-тестов: `TWEMOJI_OFFLINE=1`) |
 | `MEDIA_POOL_SCOPE` | `storage.media_pool_scope` | `chat` | Изоляция пула медиа: `chat` (отдельно на группу) или `global` (общий пул) |
@@ -109,7 +110,7 @@
 
 ### Первичная подготовка VPS
 
-На целевом сервере не нужны компилятор Rust и исходники: [compose.prod.yml](../compose.prod.yml) тянет готовый multi-arch образ (`linux/amd64` или `linux/arm64`) из GHCR по неизменяемому `@sha256` дайджесту.
+На целевом сервере не нужны компилятор Rust и исходники: [compose.prod.yml](../compose.prod.yml) тянет готовый multi-arch Distroless-образ (`gcr.io/distroless/cc-debian13:nonroot`, 87,5 МБ, `linux/amd64` или `linux/arm64`, `cargo-auditable` SBOM внутри ELF) из GHCR по неизменяемому `@sha256` дайджесту. Контейнер `postgres:19-alpine` работает в режиме `read_only: true` с `tmpfs` на `/tmp` и `/var/run/postgresql` и преднастроен под `512m` cgroup (`io_method=worker`, `wal_compression=zstd`, `shared_buffers=128MB`, `max_connections=32`).
 
 1. Создайте каталог деплоя (по умолчанию `/opt/slovobot-pro`) и файл `.env` с правами `chmod 600 .env`, скопировав поля из [.env.example](../.env.example).
 2. Задайте надежный `POSTGRES_PASSWORD` (только URL-безопасные ASCII-символы) и рабочий `TELOXIDE_TOKEN`.
@@ -160,7 +161,7 @@ gunzip -c /var/backups/slovobot/slovobot-YYYYMMDDTHHMMSSZ.sql.gz \
 - `GET /healthz`: выполняет `SELECT 1` в PostgreSQL с таймаутом 2 секунды, возвращает `200 OK` (`{"status":"ok"}`) или `503 Service Unavailable`. Эту же точку дергает встроенный Docker `HEALTHCHECK` (`slovobot-pro --healthcheck`), поэтому `curl` в runtime-образе не нужен.
 - `GET /metrics`: экспортирует 13 метрик в формате Prometheus: `slovobot_updates_total`, `slovobot_commands_total`, `slovobot_messages_archived_total`, `slovobot_rep_changes_total`, `slovobot_toxic_events_total`, `slovobot_nofuck_violations_total`, `slovobot_quotes_rendered_total`, `slovobot_quotes_failed_total`, `slovobot_quote_render_duration_ms_sum`, `slovobot_llm_requests_total`, `slovobot_llm_errors_total`, `slovobot_db_pool_connections`, `slovobot_db_pool_idle`.
 
-При остановке контейнера (`docker compose stop bot`) процесс перехватывает `SIGTERM` и `SIGINT`, останавливает прием новых апдейтов через `Dispatcher::shutdown_token()`, дожидается завершения текущих обработчиков, мягко дренирует HTTP-сервер (до 2 секунд) и закрывает пул PostgreSQL. В Compose задан `stop_grace_period: 15s`.
+При остановке контейнера (`docker compose stop bot`) процесс перехватывает `SIGTERM` и `SIGINT`, останавливает прием новых апдейтов через `Dispatcher::shutdown_token()`, сбрасывает накопленные батчи пересылок ЛС (до 10 секунд), дожидается завершения фоновых задач `TaskTracker` (до 20 секунд), мягко дренирует HTTP-сервер (до 3 секунд) и закрывает пул PostgreSQL. В Compose задан `stop_grace_period: 30s`.
 
 ### Диагностика типовых сбоев
 
