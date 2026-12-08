@@ -1,22 +1,46 @@
 use chrono::{Duration, Utc};
 use sqlx::PgPool;
 use teloxide::net::Download;
-use teloxide::payloads::{SendDocumentSetters, SendMessageSetters, SendStickerSetters};
+use teloxide::payloads::{
+    SendChatActionSetters, SendDocumentSetters, SendMessageSetters, SendStickerSetters,
+};
 use teloxide::prelude::*;
 use teloxide::types::{
-    ChatKind, ChatMemberKind, InputFile, LinkPreviewOptions, MessageEntityKind, ParseMode,
-    ReplyParameters, ThreadId,
+    ChatAction, ChatKind, ChatMemberKind, InputFile, LinkPreviewOptions, MessageEntityKind,
+    ParseMode, ReplyParameters, ThreadId,
 };
 use tracing::debug;
 
+use crate::bot::AppBot;
 use crate::db::archive;
 use crate::error::AppResult;
 use crate::render::{QuoteEntity, QuoteEntityKind};
 
+/// Safe per-chunk ceiling (Telegram enforces 4096 UTF-16 code units for text messages).
+const MAX_TELEGRAM_HTML_UTF16: usize = 3950;
+
 /// Send an HTML text message preserving Telegram Forum `message_thread_id`,
-/// with automatic retry without thread_id if Telegram rejects General topic thread_id == 1.
+/// splitting cleanly on line boundaries when exceeding Telegram's 4096-char limit,
+/// and retrying without thread_id if Telegram rejects General topic thread_id == 1.
 pub async fn send_html(
-    bot: &Bot,
+    bot: &AppBot,
+    chat_id: ChatId,
+    thread_id: Option<ThreadId>,
+    reply_to: Option<teloxide::types::MessageId>,
+    html: &str,
+) -> AppResult<Message> {
+    let chunks = split_telegram_html(html, MAX_TELEGRAM_HTML_UTF16);
+    let mut last_msg = None;
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let r_to = if idx == 0 { reply_to } else { None };
+        let msg = send_html_single(bot, chat_id, thread_id, r_to, chunk).await?;
+        last_msg = Some(msg);
+    }
+    Ok(last_msg.expect("split_telegram_html always yields at least 1 chunk"))
+}
+
+async fn send_html_single(
+    bot: &AppBot,
     chat_id: ChatId,
     thread_id: Option<ThreadId>,
     reply_to: Option<teloxide::types::MessageId>,
@@ -54,8 +78,89 @@ pub async fn send_html(
     }
 }
 
+/// Best-effort chat action feedback (e.g., `Typing`, `ChooseSticker`) for slow/backgrounded commands.
+pub async fn send_chat_action(
+    bot: &AppBot,
+    chat_id: ChatId,
+    thread_id: Option<ThreadId>,
+    action: ChatAction,
+) {
+    let mut req = bot.send_chat_action(chat_id, action);
+    if let Some(tid) = thread_id {
+        req = req.message_thread_id(tid);
+    }
+    if let Err(err) = req.await
+        && thread_id.is_some()
+        && is_thread_not_found(&err)
+    {
+        let _ = bot.send_chat_action(chat_id, action).await;
+    }
+}
+
+/// Split an HTML message into chunks whose UTF-16 length does not exceed `max_utf16`,
+/// preferring newline boundaries so inline HTML tags stay balanced.
+pub fn split_telegram_html(html: &str, max_utf16: usize) -> Vec<String> {
+    let max_utf16 = max_utf16.max(64);
+    // UTF-16 length is always <= UTF-8 byte length, so short messages skip scanning altogether.
+    if html.len() <= max_utf16 || html.encode_utf16().count() <= max_utf16 {
+        return vec![html.to_owned()];
+    }
+
+    let mut chunks: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut current_u16 = 0usize;
+
+    for line in html.split('\n') {
+        let line_u16 = line.encode_utf16().count();
+        let sep_u16 = usize::from(!current.is_empty());
+
+        if current_u16 + sep_u16 + line_u16 <= max_utf16 {
+            if !current.is_empty() {
+                current.push('\n');
+                current_u16 += 1;
+            }
+            current.push_str(line);
+            current_u16 += line_u16;
+            continue;
+        }
+
+        if !current.is_empty() {
+            chunks.push(std::mem::take(&mut current));
+            current_u16 = 0;
+        }
+
+        if line_u16 <= max_utf16 {
+            current.push_str(line);
+            current_u16 = line_u16;
+        } else {
+            // Single oversized line: split on char boundaries while avoiding breaking inside `<...>` tags.
+            let mut in_tag = false;
+            for ch in line.chars() {
+                let ch_u16 = ch.len_utf16();
+                if ch == '<' {
+                    in_tag = true;
+                }
+                if !in_tag && current_u16 + ch_u16 > max_utf16 && !current.is_empty() {
+                    chunks.push(std::mem::take(&mut current));
+                    current_u16 = 0;
+                }
+                current.push(ch);
+                current_u16 += ch_u16;
+                if ch == '>' {
+                    in_tag = false;
+                }
+            }
+        }
+    }
+
+    if !current.is_empty() || chunks.is_empty() {
+        chunks.push(current);
+    }
+    chunks
+}
+
 pub async fn send_webp_sticker(
-    bot: &Bot,
+    bot: &AppBot,
     chat_id: ChatId,
     thread_id: Option<ThreadId>,
     reply_to: Option<teloxide::types::MessageId>,
@@ -82,7 +187,7 @@ pub async fn send_webp_sticker(
 }
 
 pub async fn send_png_document(
-    bot: &Bot,
+    bot: &AppBot,
     chat_id: ChatId,
     thread_id: Option<ThreadId>,
     reply_to: Option<teloxide::types::MessageId>,
@@ -145,7 +250,7 @@ const GROUP_ANONYMOUS_BOT_ID: u64 = 1_087_968_824;
 const MAX_TELEGRAM_DOWNLOAD_BYTES: usize = 10 * 1024 * 1024;
 
 /// Check if user is an administrator or owner in a group chat (always true in private DM).
-pub async fn is_chat_admin(bot: &Bot, chat_id: ChatId, user_id: UserId) -> bool {
+pub async fn is_chat_admin(bot: &AppBot, chat_id: ChatId, user_id: UserId) -> bool {
     if chat_id.0 > 0 {
         return true;
     }
@@ -162,7 +267,7 @@ pub async fn is_chat_admin(bot: &Bot, chat_id: ChatId, user_id: UserId) -> bool 
 /// Rejects messages where `msg.from` is `None` (e.g., linked channel posts),
 /// permits genuine anonymous admins posting as this exact group, and verifies
 /// membership via `getChatMember` for regular users.
-pub async fn is_message_from_chat_admin(bot: &Bot, msg: &Message) -> bool {
+pub async fn is_message_from_chat_admin(bot: &AppBot, msg: &Message) -> bool {
     let chat_id = msg.chat.id;
     if chat_id.0 > 0 {
         return true;
@@ -180,7 +285,7 @@ pub async fn is_message_from_chat_admin(bot: &Bot, msg: &Message) -> bool {
 
 /// Resolve and cache Telegram admin custom_title / role badge ("владелец" / "админ") for QuotLy bubbles.
 pub async fn resolve_role_badge(
-    bot: &Bot,
+    bot: &AppBot,
     pool: &PgPool,
     chat_id: i64,
     user_id: i64,
@@ -230,9 +335,9 @@ struct BoundedWriter {
 }
 
 impl BoundedWriter {
-    fn new(limit: usize) -> Self {
+    fn with_capacity(cap: usize, limit: usize) -> Self {
         Self {
-            buf: Vec::new(),
+            buf: Vec::with_capacity(cap.min(limit)),
             limit,
         }
     }
@@ -269,7 +374,7 @@ impl tokio::io::AsyncWrite for BoundedWriter {
     }
 }
 
-pub async fn download_file_bytes(bot: &Bot, file_id: &str) -> Option<Vec<u8>> {
+pub async fn download_file_bytes(bot: &AppBot, file_id: &str) -> Option<Vec<u8>> {
     let file = bot
         .get_file(teloxide::types::FileId(file_id.to_owned()))
         .await
@@ -278,8 +383,11 @@ pub async fn download_file_bytes(bot: &Bot, file_id: &str) -> Option<Vec<u8>> {
         debug!(size = file.size, "skipping oversized Telegram file");
         return None;
     }
-    let mut writer = BoundedWriter::new(MAX_TELEGRAM_DOWNLOAD_BYTES);
-    bot.download_file(&file.path, &mut writer).await.ok()?;
+    let mut writer = BoundedWriter::with_capacity(file.size as usize, MAX_TELEGRAM_DOWNLOAD_BYTES);
+    bot.inner()
+        .download_file(&file.path, &mut writer)
+        .await
+        .ok()?;
     Some(writer.buf)
 }
 
@@ -417,4 +525,26 @@ pub fn extract_media_info(msg: &Message) -> (&'static str, Option<String>, Optio
         );
     }
     ("text", None, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_long_html_on_line_boundaries_within_utf16_limit() {
+        let mut big = String::from("<b>Топ-100</b>\n\n");
+        for i in 1..=100 {
+            big.push_str(&format!("{i}. Программирование 🚀 ({})\n", 1000 - i));
+        }
+        let chunks = split_telegram_html(&big, 500);
+        assert!(chunks.len() > 2);
+        for c in &chunks {
+            assert!(
+                c.encode_utf16().count() <= 500,
+                "chunk exceeded UTF-16 limit"
+            );
+        }
+        assert_eq!(chunks.join("\n"), big);
+    }
 }

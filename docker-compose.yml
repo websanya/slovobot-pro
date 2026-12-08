@@ -2,6 +2,7 @@ services:
   postgres:
     image: postgres:19-alpine@sha256:cac45fb483caee3668946088a1c0532db89d5285c28dbfeac889b4068296e06f
     restart: unless-stopped
+    read_only: true
     shm_size: 256mb
     mem_limit: 512m
     pids_limit: 128
@@ -15,6 +16,35 @@ services:
       - SETUID
     security_opt:
       - no-new-privileges:true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid,nodev
+      - /var/run/postgresql:size=16m,noexec,nosuid,nodev
+    command:
+      - postgres
+      - -c
+      - shared_buffers=128MB
+      - -c
+      - effective_cache_size=384MB
+      - -c
+      - work_mem=4MB
+      - -c
+      - maintenance_work_mem=64MB
+      - -c
+      - max_connections=32
+      - -c
+      - io_method=worker
+      - -c
+      - io_min_workers=2
+      - -c
+      - io_max_workers=4
+      - -c
+      - wal_compression=zstd
+      - -c
+      - checkpoint_timeout=15min
+      - -c
+      - max_wal_size=512MB
+      - -c
+      - random_page_cost=1.1
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-slovobot}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
@@ -42,7 +72,7 @@ services:
       dockerfile: Dockerfile
     image: slovobot-pro:local
     restart: unless-stopped
-    stop_grace_period: 15s
+    stop_grace_period: 30s
     depends_on:
       postgres:
         condition: service_healthy
@@ -54,7 +84,7 @@ services:
     security_opt:
       - no-new-privileges:true
     tmpfs:
-      - /tmp:size=64m,noexec,nosuid
+      - /tmp:size=16m,noexec,nosuid,nodev
     environment:
       DATABASE_URL: postgres://${POSTGRES_USER:-slovobot}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-slovobot}
       TELOXIDE_TOKEN: ${TELOXIDE_TOKEN:?TELOXIDE_TOKEN is required}

@@ -231,3 +231,11 @@ pub async fn remove_pack_item(
     tx.commit().await?;
     Ok(())
 }
+
+pub async fn deactivate_pack(pool: &PgPool, pack_id: i64) -> AppResult<()> {
+    sqlx::query("UPDATE sticker_packs SET is_active = FALSE WHERE id = $1")
+        .bind(pack_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}

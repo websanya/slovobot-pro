@@ -2,24 +2,30 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use moka::sync::Cache as SyncCache;
+use teloxide::adaptors::throttle::Limits as ThrottleLimits;
 use teloxide::payloads::SetMyCommandsSetters;
 use teloxide::prelude::*;
 use teloxide::types::{BotCommand as TgBotCommand, BotCommandScope};
 use tokio::sync::watch;
-use tracing::{info, warn};
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
+use tracing::{debug, info, warn};
 
-use slovobot_pro::bot::AppState;
 use slovobot_pro::bot::handlers::{handle_callback_query, handle_message};
+use slovobot_pro::bot::quote_handler::flush_all_dm_batches;
+use slovobot_pro::bot::{AppBot, AppState};
 use slovobot_pro::config::AppConfig;
-use slovobot_pro::db::Database;
+use slovobot_pro::db::{Database, media_pool, nofuck};
 use slovobot_pro::observability::{Metrics, init_tracing, run_healthcheck_probe, run_http_server};
 use slovobot_pro::render::QuoteRenderer;
 use slovobot_pro::render::assets::AssetCache;
 
-#[tokio::main]
-async fn main() -> Result<()> {
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+fn main() -> Result<()> {
     // nosemgrep: rust.lang.security.args.args -- argv[0] is skipped; only CLI flags --version/--healthcheck are inspected
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
@@ -27,6 +33,22 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    let workers = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2)
+        .clamp(2, 4);
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(workers)
+        .max_blocking_threads(8)
+        .enable_all()
+        .build()
+        .context("failed to build Tokio runtime")?;
+
+    rt.block_on(async_main(args))
+}
+
+async fn async_main(args: Vec<String>) -> Result<()> {
     if args.iter().any(|a| a == "--healthcheck") {
         let bind = std::env::var("METRICS_BIND").unwrap_or_else(|_| "127.0.0.1:9095".to_owned());
         return run_healthcheck_probe(&bind).await;
@@ -59,8 +81,12 @@ async fn main() -> Result<()> {
         None
     };
 
-    // Build reqwest client for Telegram (with optional HTTP/HTTPS/SOCKS5 proxy)
-    let mut tg_client_builder = teloxide::net::default_reqwest_settings();
+    // Build HTTP/2-capable reqwest client for Telegram (with optional HTTP/HTTPS/SOCKS5 proxy)
+    let mut tg_client_builder = teloxide::net::default_reqwest_settings()
+        .tcp_nodelay(true)
+        .connect_timeout(Duration::from_secs(5))
+        .pool_idle_timeout(Duration::from_secs(60))
+        .pool_max_idle_per_host(8);
     if let Some(proxy_url) = cfg.telegram.proxy_url.as_deref() {
         info!(proxy = %redact_proxy_url(proxy_url), "configuring proxy for Telegram Bot API");
         tg_client_builder = tg_client_builder
@@ -69,10 +95,15 @@ async fn main() -> Result<()> {
     let tg_client = tg_client_builder
         .build()
         .context("failed to build Telegram HTTP client")?;
-    let bot = Bot::with_client(cfg.telegram.token.clone(), tg_client);
+    let bot: AppBot =
+        Bot::with_client(cfg.telegram.token.clone(), tg_client).throttle(ThrottleLimits::default());
 
     // General HTTP client for anekdot.ru and Twemoji PNG fetching
-    let mut http_builder = reqwest::Client::builder();
+    let mut http_builder = reqwest::Client::builder()
+        .tcp_nodelay(true)
+        .connect_timeout(Duration::from_secs(5))
+        .pool_idle_timeout(Duration::from_secs(60))
+        .pool_max_idle_per_host(8);
     if let Some(proxy_url) = cfg.telegram.proxy_url.as_deref() {
         http_builder = http_builder
             .proxy(reqwest::Proxy::all(proxy_url).context("invalid proxy URL for HTTP client")?);
@@ -82,8 +113,12 @@ async fn main() -> Result<()> {
         .context("failed to build HTTP client")?;
 
     // Dedicated LLM client with redirects disabled so Bearer credentials are never forwarded
-    let mut llm_http_builder =
-        reqwest::Client::builder().redirect(reqwest::redirect::Policy::none());
+    let mut llm_http_builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .tcp_nodelay(true)
+        .connect_timeout(Duration::from_secs(5))
+        .pool_idle_timeout(Duration::from_secs(60))
+        .pool_max_idle_per_host(4);
     if let Some(proxy_url) = cfg.telegram.proxy_url.as_deref() {
         llm_http_builder = llm_http_builder
             .proxy(reqwest::Proxy::all(proxy_url).context("invalid proxy URL for LLM client")?);
@@ -113,16 +148,79 @@ async fn main() -> Result<()> {
     if let Err(err) = assets.ensure_dirs() {
         warn!(error = %err, "failed creating cache directories (continuing)");
     }
-    let assets_for_prune = assets.clone();
+
+    let active_nofuck = Arc::new(DashSet::new());
+    match nofuck::load_active_participants(db.pool()).await {
+        Ok(pairs) => {
+            let count = pairs.len();
+            for pair in pairs {
+                active_nofuck.insert(pair);
+            }
+            info!(
+                active_nofuck_participants = count,
+                "seeded active nofuck challenge cache"
+            );
+        }
+        Err(err) => {
+            warn!(error = %err, "failed seeding active nofuck challenge cache");
+        }
+    }
+
+    let tasks = TaskTracker::new();
+    let shutdown = CancellationToken::new();
+
+    // Periodic maintenance GC (runs once at startup, then every 24h until shutdown)
+    let gc_assets = assets.clone();
+    let gc_pool = db.pool().clone();
+    let gc_cancel = shutdown.clone();
     tokio::spawn(async move {
-        assets_for_prune
-            .prune_stale_disk_files(Duration::from_secs(30 * 86_400))
-            .await;
+        let mut interval = tokio::time::interval(Duration::from_secs(24 * 3600));
+        loop {
+            tokio::select! {
+                _ = gc_cancel.cancelled() => break,
+                _ = interval.tick() => {
+                    gc_assets.prune_stale_disk_files(Duration::from_secs(30 * 86_400)).await;
+                    match media_pool::prune_old_sent_media(&gc_pool, 14).await {
+                        Ok(n) if n > 0 => debug!(pruned_rows = n, "pruned expired bot_sent_media rows"),
+                        Ok(_) => {}
+                        Err(err) => warn!(error = %err, "failed pruning old bot_sent_media rows"),
+                    }
+                }
+            }
+        }
     });
 
     let llm_cooldowns = SyncCache::builder()
         .max_capacity(10_000)
         .time_to_live(Duration::from_secs(cfg.llm.user_cooldown_secs.max(1)))
+        .build();
+    let known_chats = SyncCache::builder()
+        .max_capacity(2_000)
+        .time_to_live(Duration::from_secs(1800))
+        .build();
+    let known_users = SyncCache::builder()
+        .max_capacity(20_000)
+        .time_to_live(Duration::from_secs(1800))
+        .build();
+    let rep_triggers = SyncCache::builder()
+        .max_capacity(1_000)
+        .time_to_live(Duration::from_secs(600))
+        .build();
+    let rating_enabled = SyncCache::builder()
+        .max_capacity(1_000)
+        .time_to_live(Duration::from_secs(600))
+        .build();
+    let gif_enabled = SyncCache::builder()
+        .max_capacity(1_000)
+        .time_to_live(Duration::from_secs(600))
+        .build();
+    let toxic_holders = SyncCache::builder()
+        .max_capacity(1_000)
+        .time_to_live(Duration::from_secs(300))
+        .build();
+    let chat_ranks = SyncCache::builder()
+        .max_capacity(1_000)
+        .time_to_live(Duration::from_secs(120))
         .build();
 
     let state = AppState {
@@ -137,7 +235,20 @@ async fn main() -> Result<()> {
         bot_user_id,
         llm_cooldowns,
         dm_forward_batches: Arc::new(DashMap::new()),
+        tasks: tasks.clone(),
+        shutdown: shutdown.clone(),
+        active_nofuck,
+        known_chats,
+        known_users,
+        rep_triggers,
+        rating_enabled,
+        gif_enabled,
+        toxic_holders,
+        chat_ranks,
+        pack_locks: Arc::new(DashMap::new()),
     };
+    let bot_for_shutdown = bot.clone();
+    let state_for_shutdown = state.clone();
 
     let handler = dptree::entry()
         .branch(Update::filter_message().endpoint(handle_message))
@@ -151,7 +262,8 @@ async fn main() -> Result<()> {
 
     tokio::spawn(async move {
         wait_for_shutdown_signal().await;
-        info!("shutdown signal received; draining Telegram dispatcher and HTTP server");
+        info!("shutdown signal received; draining Telegram dispatcher, tasks, and HTTP server");
+        shutdown.cancel();
         let _ = http_shutdown_tx.send(true);
         if let Err(err) = shutdown_token.shutdown() {
             warn!(error = ?err, "dispatcher shutdown token already triggered");
@@ -159,6 +271,20 @@ async fn main() -> Result<()> {
     });
 
     dispatcher.dispatch().await;
+
+    // Flush any pending DM forwarded quote batches and drain in-flight background commands
+    let _ = tokio::time::timeout(
+        Duration::from_secs(10),
+        flush_all_dm_batches(&bot_for_shutdown, &state_for_shutdown),
+    )
+    .await;
+    tasks.close();
+    if tokio::time::timeout(Duration::from_secs(20), tasks.wait())
+        .await
+        .is_err()
+    {
+        warn!("timed out waiting for background tasks to finish during shutdown");
+    }
 
     if let Some(task) = http_server_task {
         let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
@@ -191,7 +317,7 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
-async fn register_bot_commands(bot: &Bot, rule_enabled: bool) {
+async fn register_bot_commands(bot: &AppBot, rule_enabled: bool) {
     let group_cmds = vec![
         TgBotCommand::new("commands", "Список всех команд"),
         TgBotCommand::new("stat", "Статистика чата"),

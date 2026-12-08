@@ -1,3 +1,4 @@
+use rand::RngExt;
 use sqlx::{FromRow, PgPool};
 
 use crate::error::AppResult;
@@ -33,7 +34,7 @@ pub async fn index_media(
         r#"
         INSERT INTO media_pool (pool_kind, file_unique_id, file_id, source_chat_id, added_by_user_id)
         VALUES ($1, $2, $3, $4, $5)
-        ON CONFLICT (file_unique_id) DO UPDATE SET
+        ON CONFLICT (source_chat_id, file_unique_id) DO UPDATE SET
             file_id = EXCLUDED.file_id,
             usage_count = media_pool.usage_count + 1,
             updated_at = NOW()
@@ -60,22 +61,69 @@ pub async fn fetch_gifs(
     } else {
         "unreviewed"
     };
-    let rows = sqlx::query_as::<_, MediaPoolItem>(
-        r#"
-        SELECT id, pool_kind, file_unique_id, file_id, status, usage_count, score
-        FROM media_pool
-        WHERE pool_kind = 'gif'
-          AND status = $1
-          AND ($2::BIGINT IS NULL OR source_chat_id = $2)
-        ORDER BY RANDOM()
-        LIMIT $3
-        "#,
-    )
-    .bind(status)
-    .bind(scope_chat_id)
-    .bind(limit)
-    .fetch_all(pool)
-    .await?;
+    let pivot: f64 = rand::rng().random();
+    let rows = if let Some(chat_id) = scope_chat_id {
+        sqlx::query_as::<_, MediaPoolItem>(
+            r#"
+            SELECT id, pool_kind, file_unique_id, file_id, status, usage_count, score
+            FROM (
+                (
+                    SELECT id, pool_kind, file_unique_id, file_id, status, usage_count, score, 0 AS grp, rand_key
+                    FROM media_pool
+                    WHERE pool_kind = 'gif' AND status = $1 AND source_chat_id = $2 AND rand_key >= $3
+                    ORDER BY rand_key ASC
+                    LIMIT $4
+                )
+                UNION ALL
+                (
+                    SELECT id, pool_kind, file_unique_id, file_id, status, usage_count, score, 1 AS grp, rand_key
+                    FROM media_pool
+                    WHERE pool_kind = 'gif' AND status = $1 AND source_chat_id = $2 AND rand_key < $3
+                    ORDER BY rand_key ASC
+                    LIMIT $4
+                )
+            ) sub
+            ORDER BY grp ASC, rand_key ASC
+            LIMIT $4
+            "#,
+        )
+        .bind(status)
+        .bind(chat_id)
+        .bind(pivot)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?
+    } else {
+        sqlx::query_as::<_, MediaPoolItem>(
+            r#"
+            SELECT id, pool_kind, file_unique_id, file_id, status, usage_count, score
+            FROM (
+                (
+                    SELECT id, pool_kind, file_unique_id, file_id, status, usage_count, score, 0 AS grp, rand_key
+                    FROM media_pool
+                    WHERE pool_kind = 'gif' AND status = $1 AND rand_key >= $2
+                    ORDER BY rand_key ASC
+                    LIMIT $3
+                )
+                UNION ALL
+                (
+                    SELECT id, pool_kind, file_unique_id, file_id, status, usage_count, score, 1 AS grp, rand_key
+                    FROM media_pool
+                    WHERE pool_kind = 'gif' AND status = $1 AND rand_key < $2
+                    ORDER BY rand_key ASC
+                    LIMIT $3
+                )
+            ) sub
+            ORDER BY grp ASC, rand_key ASC
+            LIMIT $3
+            "#,
+        )
+        .bind(status)
+        .bind(pivot)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?
+    };
     Ok(rows)
 }
 
@@ -86,39 +134,112 @@ pub async fn fetch_stickers(
     limit: i64,
 ) -> AppResult<Vec<MediaPoolItem>> {
     let rows = if frequent_mode {
-        sqlx::query_as::<_, MediaPoolItem>(
-            r#"
-            SELECT id, pool_kind, file_unique_id, file_id, status, usage_count, score
-            FROM media_pool
-            WHERE pool_kind = 'sticker'
-              AND status <> 'banned'
-              AND ($1::BIGINT IS NULL OR source_chat_id = $1)
-            ORDER BY (usage_count + GREATEST(score, 0)) DESC, RANDOM()
-            LIMIT $2
-            "#,
-        )
-        .bind(scope_chat_id)
-        .bind(limit)
-        .fetch_all(pool)
-        .await?
+        if let Some(chat_id) = scope_chat_id {
+            sqlx::query_as::<_, MediaPoolItem>(
+                r#"
+                SELECT id, pool_kind, file_unique_id, file_id, status, usage_count, score
+                FROM media_pool
+                WHERE pool_kind = 'sticker'
+                  AND status <> 'banned'
+                  AND source_chat_id = $1
+                ORDER BY rank_score DESC, rand_key ASC
+                LIMIT $2
+                "#,
+            )
+            .bind(chat_id)
+            .bind(limit)
+            .fetch_all(pool)
+            .await?
+        } else {
+            sqlx::query_as::<_, MediaPoolItem>(
+                r#"
+                SELECT id, pool_kind, file_unique_id, file_id, status, usage_count, score
+                FROM media_pool
+                WHERE pool_kind = 'sticker'
+                  AND status <> 'banned'
+                ORDER BY rank_score DESC, rand_key ASC
+                LIMIT $1
+                "#,
+            )
+            .bind(limit)
+            .fetch_all(pool)
+            .await?
+        }
     } else {
-        sqlx::query_as::<_, MediaPoolItem>(
-            r#"
-            SELECT id, pool_kind, file_unique_id, file_id, status, usage_count, score
-            FROM media_pool
-            WHERE pool_kind = 'sticker'
-              AND status = 'unreviewed'
-              AND ($1::BIGINT IS NULL OR source_chat_id = $1)
-            ORDER BY RANDOM()
-            LIMIT $2
-            "#,
-        )
-        .bind(scope_chat_id)
-        .bind(limit)
-        .fetch_all(pool)
-        .await?
+        let pivot: f64 = rand::rng().random();
+        if let Some(chat_id) = scope_chat_id {
+            sqlx::query_as::<_, MediaPoolItem>(
+                r#"
+                SELECT id, pool_kind, file_unique_id, file_id, status, usage_count, score
+                FROM (
+                    (
+                        SELECT id, pool_kind, file_unique_id, file_id, status, usage_count, score, 0 AS grp, rand_key
+                        FROM media_pool
+                        WHERE pool_kind = 'sticker' AND status = 'unreviewed' AND source_chat_id = $1 AND rand_key >= $2
+                        ORDER BY rand_key ASC
+                        LIMIT $3
+                    )
+                    UNION ALL
+                    (
+                        SELECT id, pool_kind, file_unique_id, file_id, status, usage_count, score, 1 AS grp, rand_key
+                        FROM media_pool
+                        WHERE pool_kind = 'sticker' AND status = 'unreviewed' AND source_chat_id = $1 AND rand_key < $2
+                        ORDER BY rand_key ASC
+                        LIMIT $3
+                    )
+                ) sub
+                ORDER BY grp ASC, rand_key ASC
+                LIMIT $3
+                "#,
+            )
+            .bind(chat_id)
+            .bind(pivot)
+            .bind(limit)
+            .fetch_all(pool)
+            .await?
+        } else {
+            sqlx::query_as::<_, MediaPoolItem>(
+                r#"
+                SELECT id, pool_kind, file_unique_id, file_id, status, usage_count, score
+                FROM (
+                    (
+                        SELECT id, pool_kind, file_unique_id, file_id, status, usage_count, score, 0 AS grp, rand_key
+                        FROM media_pool
+                        WHERE pool_kind = 'sticker' AND status = 'unreviewed' AND rand_key >= $1
+                        ORDER BY rand_key ASC
+                        LIMIT $2
+                    )
+                    UNION ALL
+                    (
+                        SELECT id, pool_kind, file_unique_id, file_id, status, usage_count, score, 1 AS grp, rand_key
+                        FROM media_pool
+                        WHERE pool_kind = 'sticker' AND status = 'unreviewed' AND rand_key < $1
+                        ORDER BY rand_key ASC
+                        LIMIT $2
+                    )
+                ) sub
+                ORDER BY grp ASC, rand_key ASC
+                LIMIT $2
+                "#,
+            )
+            .bind(pivot)
+            .bind(limit)
+            .fetch_all(pool)
+            .await?
+        }
     };
     Ok(rows)
+}
+
+pub async fn prune_old_sent_media(pool: &PgPool, max_age_days: i64) -> AppResult<u64> {
+    let days = max_age_days.clamp(1, 3650) as i32;
+    let res = sqlx::query(
+        "DELETE FROM bot_sent_media WHERE created_at < NOW() - make_interval(days => $1)",
+    )
+    .bind(days)
+    .execute(pool)
+    .await?;
+    Ok(res.rows_affected())
 }
 
 pub async fn record_bot_sent_media(

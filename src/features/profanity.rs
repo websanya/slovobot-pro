@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use regex::RegexSet;
@@ -144,59 +145,76 @@ pub fn contains_profanity(text: &str, skip_byte_ranges: &[(usize, usize)]) -> bo
     let cleaned = mask_skipped_ranges(text, skip_byte_ranges);
     let stripped = strip_invisible_chars(&cleaned);
 
-    // Stage 1: inspect individual whitespace-separated tokens
-    let raw_words: Vec<&str> = stripped.split_whitespace().collect();
-    for raw in &raw_words {
+    let mut scratch = CandidateScratch::default();
+    let mut single_char_run = String::new();
+    let mut single_char_count = 0usize;
+
+    for raw in stripped.split_whitespace() {
+        // Track runs of 1-alphanumeric tokens inline (Stage 2: "х у й", "б л я т ь") without Vec<&str>
+        let mut alnum_iter = raw.chars().filter(|c| c.is_alphanumeric());
+        let first_alnum = alnum_iter.next();
+        let second_alnum = alnum_iter.next();
+        if let (Some(ch), None) = (first_alnum, second_alnum) {
+            single_char_run.push(ch);
+            single_char_count += 1;
+        } else {
+            if single_char_count >= 3 && check_normalized_candidate(&single_char_run, &mut scratch)
+            {
+                return true;
+            }
+            single_char_run.clear();
+            single_char_count = 0;
+        }
+
         if is_url_or_mention(raw) {
             continue;
         }
-        // Check token with internal punctuation removed (catches "х.у.й", "б_л_я", "п*и*з*д*а")
-        let compact = strip_obfuscation_punct(raw);
-        if check_normalized_candidate(&compact) {
-            return true;
-        }
-        // Also split on punctuation so "привет,блять!" checks each word separately
-        for sub in raw.split(|c: char| !c.is_alphanumeric()) {
-            if check_normalized_candidate(sub) {
-                return true;
-            }
-        }
-    }
 
-    // Stage 2: merge adjacent 1-2 character fragments ("х у й", "б л я т ь") without merging normal words
-    let mut i = 0;
-    while i < raw_words.len() {
-        let len_i = raw_words[i].chars().filter(|c| c.is_alphanumeric()).count();
-        if len_i == 1 {
-            let mut joined = String::new();
-            let mut count = 0usize;
-            while i < raw_words.len() {
-                let piece: String = raw_words[i]
-                    .chars()
-                    .filter(|c| c.is_alphanumeric())
-                    .collect();
-                if piece.chars().count() == 1 {
-                    joined.push_str(&piece);
-                    count += 1;
-                    i += 1;
-                } else {
-                    break;
+        // Check token with internal punctuation removed (catches "х.у.й", "б_л_я", "п*и*з*д*а")
+        let has_punct = !raw.chars().all(|c| c.is_alphanumeric() || c == '@');
+        if has_punct {
+            scratch.compact.clear();
+            for c in raw.chars() {
+                if c.is_alphanumeric() || c == '@' {
+                    scratch.compact.push(c);
                 }
             }
-            if count >= 3 && check_normalized_candidate(&joined) {
+            // Take compact out briefly or pass via split scratch fields
+            let compact_match = {
+                let tok = std::mem::take(&mut scratch.compact);
+                let res = check_normalized_candidate(&tok, &mut scratch);
+                scratch.compact = tok;
+                res
+            };
+            if compact_match {
                 return true;
             }
-        } else {
-            i += 1;
+            // Also split on punctuation so "привет,блять!" checks each word separately
+            for sub in raw.split(|c: char| !c.is_alphanumeric()) {
+                if check_normalized_candidate(sub, &mut scratch) {
+                    return true;
+                }
+            }
+        } else if check_normalized_candidate(raw, &mut scratch) {
+            return true;
         }
     }
 
-    false
+    single_char_count >= 3 && check_normalized_candidate(&single_char_run, &mut scratch)
 }
 
-fn mask_skipped_ranges(text: &str, ranges: &[(usize, usize)]) -> String {
+#[derive(Default)]
+struct CandidateScratch {
+    compact: String,
+    lowered: String,
+    only_cyr: String,
+    collapsed1: String,
+    collapsed2: String,
+}
+
+fn mask_skipped_ranges<'a>(text: &'a str, ranges: &[(usize, usize)]) -> Cow<'a, str> {
     if ranges.is_empty() {
-        return text.to_owned();
+        return Cow::Borrowed(text);
     }
     let mut bytes = text.as_bytes().to_vec();
     for &(start, end) in ranges {
@@ -208,122 +226,191 @@ fn mask_skipped_ranges(text: &str, ranges: &[(usize, usize)]) -> String {
             }
         }
     }
-    String::from_utf8_lossy(&bytes).into_owned()
+    Cow::Owned(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-fn strip_invisible_chars(s: &str) -> String {
-    s.chars()
-        .filter(|&c| {
-            !matches!(
-                c,
-                '\u{200B}'..='\u{200F}'
-                    | '\u{FEFF}'
-                    | '\u{00AD}'
-                    | '\u{0300}'..='\u{036F}'
-            )
-        })
-        .collect()
+#[inline]
+fn is_invisible_char(c: char) -> bool {
+    matches!(
+        c,
+        '\u{200B}'..='\u{200F}' | '\u{FEFF}' | '\u{00AD}' | '\u{0300}'..='\u{036F}'
+    )
+}
+
+fn strip_invisible_chars(s: &str) -> Cow<'_, str> {
+    if !s.bytes().any(|b| b >= 0xC2) || !s.chars().any(is_invisible_char) {
+        return Cow::Borrowed(s);
+    }
+    Cow::Owned(s.chars().filter(|&c| !is_invisible_char(c)).collect())
+}
+
+#[inline]
+fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
 fn is_url_or_mention(tok: &str) -> bool {
-    let lower = tok.to_lowercase();
-    lower.starts_with("http://")
-        || lower.starts_with("https://")
-        || lower.starts_with("www.")
-        || lower.starts_with("t.me/")
-        || lower.starts_with('@')
-        || lower.starts_with('/')
+    let b = tok.as_bytes();
+    if matches!(b.first(), Some(b'@' | b'/')) {
+        return true;
+    }
+    starts_with_ascii_ci(tok, "http://")
+        || starts_with_ascii_ci(tok, "https://")
+        || starts_with_ascii_ci(tok, "www.")
+        || starts_with_ascii_ci(tok, "t.me/")
 }
 
-fn strip_obfuscation_punct(tok: &str) -> String {
-    tok.chars()
-        .filter(|c| c.is_alphanumeric() || *c == '@')
-        .collect()
-}
-
-fn check_normalized_candidate(token: &str) -> bool {
-    if token.chars().count() < 3 {
+fn check_normalized_candidate(token: &str, scratch: &mut CandidateScratch) -> bool {
+    // Any token with < 3 bytes has < 3 chars
+    if token.len() < 3 || token.chars().take(3).count() < 3 {
         return false;
     }
 
-    let lowered = token.to_lowercase();
-    let has_cyrillic = lowered.chars().any(is_cyrillic);
-    let has_latin_or_digit = lowered
-        .chars()
-        .any(|c| c.is_ascii_alphabetic() || c.is_ascii_digit() || c == '@');
+    scratch.lowered.clear();
+    let mut has_cyrillic = false;
+    let mut has_latin_or_digit = false;
+    for c in token.chars() {
+        for lc in c.to_lowercase() {
+            if is_cyrillic(lc) {
+                has_cyrillic = true;
+            } else if lc.is_ascii_alphabetic() || lc.is_ascii_digit() || lc == '@' {
+                has_latin_or_digit = true;
+            }
+            scratch.lowered.push(lc);
+        }
+    }
 
-    // Only apply Latin/digit homoglyph mapping when token contains Cyrillic OR looks like short obfuscated translit
-    let normalized = if has_cyrillic && has_latin_or_digit {
-        map_homoglyphs(&lowered)
+    scratch.only_cyr.clear();
+    let mut cyr_count = 0usize;
+    let mut max_run = 0usize;
+    let mut cur_run = 0usize;
+    let mut prev_ch: Option<char> = None;
+
+    if has_cyrillic && has_latin_or_digit {
+        for c in scratch.lowered.chars() {
+            let mapped = map_homoglyph_char(c);
+            if is_cyrillic(mapped) {
+                scratch.only_cyr.push(mapped);
+                cyr_count += 1;
+                if Some(mapped) == prev_ch {
+                    cur_run += 1;
+                } else {
+                    prev_ch = Some(mapped);
+                    cur_run = 1;
+                }
+                if cur_run > max_run {
+                    max_run = cur_run;
+                }
+            }
+        }
     } else if has_cyrillic {
-        fold_yo(&lowered)
-    } else {
-        // Pure Latin/ASCII: map homoglyphs ONLY for exact classic lookalikes (xuy, ebat, etc. won't collide with English)
-        let mapped = map_homoglyphs(&lowered);
-        if mapped.chars().all(is_cyrillic) {
-            mapped
-        } else {
-            return false;
+        for c in scratch.lowered.chars() {
+            let folded = if c == 'ё' { 'е' } else { c };
+            if is_cyrillic(folded) {
+                scratch.only_cyr.push(folded);
+                cyr_count += 1;
+                if Some(folded) == prev_ch {
+                    cur_run += 1;
+                } else {
+                    prev_ch = Some(folded);
+                    cur_run = 1;
+                }
+                if cur_run > max_run {
+                    max_run = cur_run;
+                }
+            }
         }
-    };
+    } else {
+        // Pure Latin/ASCII: map homoglyphs ONLY when every char maps cleanly to Cyrillic
+        for c in scratch.lowered.chars() {
+            let mapped = map_homoglyph_char(c);
+            if !is_cyrillic(mapped) {
+                return false;
+            }
+            scratch.only_cyr.push(mapped);
+            cyr_count += 1;
+            if Some(mapped) == prev_ch {
+                cur_run += 1;
+            } else {
+                prev_ch = Some(mapped);
+                cur_run = 1;
+            }
+            if cur_run > max_run {
+                max_run = cur_run;
+            }
+        }
+    }
 
-    let only_cyr: String = normalized.chars().filter(|&c| is_cyrillic(c)).collect();
-    if only_cyr.chars().count() < 3 {
+    if cyr_count < 3 {
         return false;
     }
 
-    let variants = [
-        only_cyr.clone(),
-        collapse_repeats(&only_cyr, 1),
-        collapse_repeats(&only_cyr, 2),
-    ];
-    for v in &variants {
-        if is_whitelisted(v) {
+    if is_whitelisted(&scratch.only_cyr) {
+        return false;
+    }
+
+    let has_c1 = max_run >= 2;
+    if has_c1 {
+        collapse_repeats_into(&scratch.only_cyr, 1, &mut scratch.collapsed1);
+        if is_whitelisted(&scratch.collapsed1) {
             return false;
         }
     }
-    variants.iter().any(|v| MAT_REGEX_SET.is_match(v))
+
+    let has_c2 = max_run >= 3;
+    if has_c2 {
+        collapse_repeats_into(&scratch.only_cyr, 2, &mut scratch.collapsed2);
+        if is_whitelisted(&scratch.collapsed2) {
+            return false;
+        }
+    }
+
+    if MAT_REGEX_SET.is_match(&scratch.only_cyr) {
+        return true;
+    }
+    if has_c1 && MAT_REGEX_SET.is_match(&scratch.collapsed1) {
+        return true;
+    }
+    has_c2 && MAT_REGEX_SET.is_match(&scratch.collapsed2)
 }
 
 fn is_whitelisted(word: &str) -> bool {
     SAFE_STEMS.iter().any(|stem| word.contains(stem))
 }
 
+#[inline]
 fn is_cyrillic(c: char) -> bool {
     matches!(c, 'а'..='я' | 'ё')
 }
 
-fn fold_yo(s: &str) -> String {
-    s.chars().map(|c| if c == 'ё' { 'е' } else { c }).collect()
+#[inline]
+fn map_homoglyph_char(c: char) -> char {
+    match c {
+        'ё' => 'е',
+        'a' | '@' => 'а',
+        'e' => 'е',
+        'o' | '0' => 'о',
+        'p' => 'р',
+        'c' => 'с',
+        'x' => 'х',
+        'y' => 'у',
+        'k' => 'к',
+        'm' => 'м',
+        'h' => 'н',
+        't' => 'т',
+        'b' | '6' => 'б',
+        '3' => 'з',
+        'u' => 'и',
+        'n' => 'п',
+        'r' => 'г',
+        other => other,
+    }
 }
 
-fn map_homoglyphs(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            'ё' => 'е',
-            'a' | '@' => 'а',
-            'e' => 'е',
-            'o' | '0' => 'о',
-            'p' => 'р',
-            'c' => 'с',
-            'x' => 'х',
-            'y' => 'у',
-            'k' => 'к',
-            'm' => 'м',
-            'h' => 'н',
-            't' => 'т',
-            'b' | '6' => 'б',
-            '3' => 'з',
-            'u' => 'и',
-            'n' => 'п',
-            'r' => 'г',
-            other => other,
-        })
-        .collect()
-}
-
-fn collapse_repeats(s: &str, max_run: usize) -> String {
-    let mut out = String::with_capacity(s.len());
+fn collapse_repeats_into(s: &str, max_run: usize, out: &mut String) {
+    out.clear();
     let mut prev: Option<char> = None;
     let mut run = 0usize;
     for ch in s.chars() {
@@ -337,7 +424,6 @@ fn collapse_repeats(s: &str, max_run: usize) -> String {
             out.push(ch);
         }
     }
-    out
 }
 
 #[cfg(test)]

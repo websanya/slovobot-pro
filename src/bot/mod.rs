@@ -6,14 +6,39 @@ pub mod telegram;
 use std::sync::Arc;
 use std::time::Instant;
 
-use dashmap::DashMap;
+use dashmap::{DashMap, DashSet};
 use moka::sync::Cache as SyncCache;
+use teloxide::Bot;
+use teloxide::adaptors::Throttle;
+use tokio::sync::Mutex;
+use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use crate::config::AppConfig;
 use crate::db::Database;
+use crate::db::rep::ChatRepTriggers;
 use crate::observability::Metrics;
 use crate::render::QuoteRenderer;
 use crate::render::assets::AssetCache;
+
+/// Globally rate-limited Telegram Bot API handle (protects against HTTP 429 flood-wait).
+pub type AppBot = Throttle<Bot>;
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ChatMeta {
+    pub chat_type: &'static str,
+    pub title: Option<String>,
+    pub username: Option<String>,
+    pub is_forum: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct UserMeta {
+    pub username: Option<String>,
+    pub first_name: String,
+    pub last_name: Option<String>,
+    pub is_bot: bool,
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -28,4 +53,15 @@ pub struct AppState {
     pub bot_user_id: i64,
     pub llm_cooldowns: SyncCache<i64, Instant>,
     pub dm_forward_batches: Arc<DashMap<(i64, i64), quote_handler::PendingForwardBatch>>,
+    pub tasks: TaskTracker,
+    pub shutdown: CancellationToken,
+    pub active_nofuck: Arc<DashSet<(i64, i64)>>,
+    pub known_chats: SyncCache<i64, ChatMeta>,
+    pub known_users: SyncCache<i64, UserMeta>,
+    pub rep_triggers: SyncCache<i64, Arc<ChatRepTriggers>>,
+    pub rating_enabled: SyncCache<i64, bool>,
+    pub gif_enabled: SyncCache<i64, bool>,
+    pub toxic_holders: SyncCache<i64, Option<i64>>,
+    pub chat_ranks: SyncCache<i64, i64>,
+    pub pack_locks: Arc<DashMap<i64, Arc<Mutex<()>>>>,
 }

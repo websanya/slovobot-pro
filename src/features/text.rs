@@ -1,119 +1,129 @@
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use unicode_segmentation::UnicodeSegmentation;
 
+/// Strictly sorted stop-word list for O(log N) `binary_search`.
 const RU_STOP_WORDS: &[&str] = &[
-    "этот",
-    "этой",
-    "этом",
-    "этих",
-    "этим",
-    "этого",
-    "этому",
-    "быть",
-    "было",
+    "com",
+    "http",
+    "https",
+    "net",
+    "org",
+    "www",
+    "более",
+    "будем",
+    "будет",
+    "буду",
+    "будут",
     "была",
     "были",
-    "будет",
-    "будут",
-    "буду",
-    "будем",
-    "только",
-    "чтобы",
-    "чтоб",
-    "когда",
-    "тогда",
-    "очень",
-    "даже",
-    "теперь",
-    "потом",
-    "потому",
-    "здесь",
-    "тебя",
-    "тебе",
-    "себя",
-    "себе",
-    "свой",
-    "свои",
-    "своей",
-    "своих",
-    "него",
-    "нее",
-    "нему",
-    "ними",
-    "весь",
-    "всех",
-    "всем",
-    "всего",
-    "эту",
-    "такой",
-    "такая",
-    "такие",
-    "такое",
-    "котор",
-    "который",
-    "которая",
-    "которые",
-    "которое",
-    "после",
-    "перед",
-    "через",
-    "между",
-    "более",
-    "менее",
-    "около",
+    "было",
+    "быть",
     "вдруг",
-    "почти",
-    "всегда",
-    "никогда",
-    "просто",
+    "весь",
     "вообще",
-    "конечно",
     "вроде",
-    "какой",
+    "всегда",
+    "всего",
+    "всем",
+    "всех",
+    "даже",
+    "здесь",
     "какая",
     "какие",
     "какое",
-    "https",
-    "http",
-    "www",
-    "com",
-    "org",
-    "net",
+    "какой",
+    "когда",
+    "конечно",
+    "котор",
+    "которая",
+    "которое",
+    "которые",
+    "который",
+    "между",
+    "менее",
+    "него",
+    "нее",
+    "нему",
+    "никогда",
+    "ними",
+    "около",
+    "очень",
+    "перед",
+    "после",
+    "потом",
+    "потому",
+    "почти",
+    "просто",
+    "своей",
+    "свои",
+    "своих",
+    "свой",
+    "себе",
+    "себя",
+    "такая",
+    "такие",
+    "такое",
+    "такой",
+    "тебе",
+    "тебя",
+    "теперь",
+    "тогда",
+    "только",
+    "через",
+    "чтоб",
+    "чтобы",
+    "этим",
+    "этих",
+    "этого",
+    "этой",
+    "этом",
+    "этому",
+    "этот",
+    "эту",
 ];
 
 /// Tokenize text into normalized word counts (sorted BTreeMap for deadlock-free Postgres upserts).
 pub fn tokenize_words(text: &str, min_word_len: usize) -> (BTreeMap<String, i64>, i64) {
     let mut counts: BTreeMap<String, i64> = BTreeMap::new();
     let mut total_words = 0i64;
+    let mut normalized = String::with_capacity(48);
 
     for raw_part in text.split_whitespace() {
-        let trimmed = raw_part.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with('/')
-            || trimmed.starts_with('@')
-            || trimmed.starts_with("http://")
-            || trimmed.starts_with("https://")
-            || trimmed.starts_with("t.me/")
+        if raw_part.is_empty()
+            || raw_part.starts_with('/')
+            || raw_part.starts_with('@')
+            || raw_part.starts_with("http://")
+            || raw_part.starts_with("https://")
+            || raw_part.starts_with("t.me/")
         {
             continue;
         }
 
         // Split on non-alphabetic characters while preserving internal hyphens
-        for piece in trimmed.split(|c: char| !c.is_alphabetic() && c != '-') {
+        for piece in raw_part.split(|c: char| !c.is_alphabetic() && c != '-') {
             let clean = piece.trim_matches('-');
             if clean.is_empty() {
                 continue;
             }
-            let normalized: String = clean
-                .chars()
-                .map(|c| match c {
-                    'Ё' | 'ё' => 'е',
-                    other => other.to_lowercase().next().unwrap_or(other),
-                })
-                .collect();
+            normalized.clear();
+            let mut char_len = 0usize;
+            for c in clean.chars() {
+                match c {
+                    'Ё' | 'ё' => {
+                        normalized.push('е');
+                        char_len += 1;
+                    }
+                    other => {
+                        for lc in other.to_lowercase() {
+                            normalized.push(lc);
+                            char_len += 1;
+                        }
+                    }
+                }
+            }
 
-            let char_len = normalized.chars().count();
             if char_len == 0 {
                 continue;
             }
@@ -122,10 +132,14 @@ pub fn tokenize_words(text: &str, min_word_len: usize) -> (BTreeMap<String, i64>
             if char_len < min_word_len || char_len > 48 {
                 continue;
             }
-            if RU_STOP_WORDS.contains(&normalized.as_str()) {
+            if RU_STOP_WORDS.binary_search(&normalized.as_str()).is_ok() {
                 continue;
             }
-            *counts.entry(normalized).or_insert(0) += 1;
+            if let Some(cnt) = counts.get_mut(normalized.as_str()) {
+                *cnt += 1;
+            } else {
+                counts.insert(normalized.clone(), 1);
+            }
         }
     }
 
@@ -134,6 +148,10 @@ pub fn tokenize_words(text: &str, min_word_len: usize) -> (BTreeMap<String, i64>
 
 /// Count Unicode emoji graphemes in a message.
 pub fn count_emojis(text: &str) -> i64 {
+    // Fast byte scan: ASCII (<= 0x7F) and Cyrillic (0xD0..=0xD1) never contain emoji codepoints (>= U+2000, lead byte >= 0xE2).
+    if !text.bytes().any(|b| b >= 0xE2) {
+        return 0;
+    }
     text.graphemes(true)
         .filter(|g| is_emoji_grapheme(g))
         .count() as i64
@@ -262,8 +280,11 @@ pub fn capitalize_first(s: &str) -> String {
     }
 }
 
-pub fn escape_html(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+pub fn escape_html(s: &str) -> Cow<'_, str> {
+    if !s.bytes().any(|b| matches!(b, b'&' | b'<' | b'>' | b'"')) {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len() + 8);
     for ch in s.chars() {
         match ch {
             '&' => out.push_str("&amp;"),
@@ -273,12 +294,20 @@ pub fn escape_html(s: &str) -> String {
             _ => out.push(ch),
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_words_are_strictly_sorted() {
+        assert!(
+            RU_STOP_WORDS.windows(2).all(|w| w[0] < w[1]),
+            "RU_STOP_WORDS must stay sorted for binary_search"
+        );
+    }
 
     #[test]
     fn tokenizes_russian_and_skips_urls_commands() {

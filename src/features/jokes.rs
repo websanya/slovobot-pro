@@ -1,8 +1,10 @@
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use moka::ops::compute::Op;
 use moka::sync::Cache as SyncCache;
-use scraper::{Html, Selector};
+use scraper::{Html, Node, Selector};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tracing::warn;
@@ -18,36 +20,50 @@ const MAX_ANEKDOT_HTML_BYTES: usize = 2 * 1024 * 1024;
 const MAX_LLM_RESPONSE_BYTES: usize = 512 * 1024;
 const MAX_LLM_TOPIC_CHARS: usize = 200;
 
+static BOX_SEL: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("div.topicbox[data-id]").expect("valid css selector"));
+static TEXT_SEL: LazyLock<Selector> =
+    LazyLock::new(|| Selector::parse("div.text").expect("valid css selector"));
+static ANEK_PREFETCH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+
+struct PrefetchResetGuard;
+
+impl Drop for PrefetchResetGuard {
+    fn drop(&mut self) {
+        ANEK_PREFETCH_IN_FLIGHT.store(false, Ordering::Release);
+    }
+}
+
 pub fn parse_anekdot_html(html: &str) -> Vec<(String, Option<String>)> {
     let document = Html::parse_document(html);
-    let box_sel = Selector::parse("div.topicbox[data-id]").expect("valid css selector");
-    let text_sel = Selector::parse("div.text").expect("valid css selector");
 
     let mut out = Vec::new();
-    for topic in document.select(&box_sel) {
+    let mut body = String::with_capacity(256);
+    for topic in document.select(&BOX_SEL) {
         let data_id = topic.value().attr("data-id").unwrap_or("").trim();
-        let Some(text_el) = topic.select(&text_sel).next() else {
+        let Some(text_el) = topic.select(&TEXT_SEL).next() else {
             continue;
         };
 
-        // Preserve <br> line breaks cleanly
-        let raw_html = text_el.inner_html();
-        let normalized = raw_html
-            .replace("<br>", "\n")
-            .replace("<br/>", "\n")
-            .replace("<br />", "\n");
-        let frag = Html::parse_fragment(&normalized);
-        let body: String = frag.root_element().text().collect();
-        let clean = body.trim().to_owned();
+        // Traverse DOM nodes directly to preserve <br> newlines without inner_html + re-parse
+        body.clear();
+        for node in text_el.descendants() {
+            match node.value() {
+                Node::Text(t) => body.push_str(t),
+                Node::Element(el) if el.name().eq_ignore_ascii_case("br") => body.push('\n'),
+                _ => {}
+            }
+        }
+        let clean = body.trim();
         if clean.len() < 12 || clean.len() > 3500 {
             continue;
         }
-        let url = if !data_id.is_empty() && data_id.chars().all(|c| c.is_ascii_digit()) {
+        let url = if !data_id.is_empty() && data_id.bytes().all(|b| b.is_ascii_digit()) {
             Some(format!("https://www.anekdot.ru/id/{data_id}/"))
         } else {
             None
         };
-        out.push((clean, url));
+        out.push((clean.to_owned(), url));
     }
     out
 }
@@ -57,7 +73,8 @@ pub async fn get_random_anekdot(
     http: &reqwest::Client,
 ) -> AppResult<Option<CachedJoke>> {
     let unserved = anek::count_unserved_jokes(pool).await.unwrap_or(0);
-    if unserved < 5 {
+    if unserved == 0 {
+        // Cold or exhausted unserved cache: fetch once synchronously, falling back to cached jokes on failure
         match fetch_and_cache_anekdots(pool, http).await {
             Ok(n) => {
                 if n == 0 {
@@ -68,6 +85,22 @@ pub async fn get_random_anekdot(
                 warn!(error = %err, "failed to fetch fresh jokes from anekdot.ru; falling back to cache");
             }
         }
+    } else if unserved < 5
+        && ANEK_PREFETCH_IN_FLIGHT
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    {
+        // Non-blocking background refill while serving immediately from the remaining unserved buffer
+        let pool_bg = pool.clone();
+        let http_bg = http.clone();
+        tokio::spawn(async move {
+            let _guard = PrefetchResetGuard;
+            match fetch_and_cache_anekdots(&pool_bg, &http_bg).await {
+                Ok(0) => warn!("background anekdot.ru prefetch returned 0 new jokes"),
+                Ok(_) => {}
+                Err(err) => warn!(error = %err, "background anekdot.ru prefetch failed"),
+            }
+        });
     }
     anek::pop_lru_joke(pool).await
 }
@@ -88,8 +121,14 @@ async fn fetch_and_cache_anekdots(pool: &PgPool, http: &reqwest::Client) -> AppR
         .ok_or_else(|| {
             crate::error::AppError::Other(anyhow::anyhow!("anekdot.ru response too large"))
         })?;
-    let html = String::from_utf8_lossy(&bytes);
-    let parsed = parse_anekdot_html(&html);
+    let parsed = tokio::task::spawn_blocking(move || {
+        let html = String::from_utf8_lossy(&bytes);
+        parse_anekdot_html(&html)
+    })
+    .await
+    .map_err(|err| {
+        crate::error::AppError::Other(anyhow::anyhow!("anek parse task failed: {err}"))
+    })?;
     anek::store_jokes(pool, &parsed).await
 }
 
@@ -101,7 +140,7 @@ pub fn format_anekdot_html(joke: &CachedJoke) -> String {
         .filter(|u| u.starts_with("https://"))
     {
         Some(url) => format!("{escaped} <a href=\"{}\">.</a>", escape_html(url)),
-        None => escaped,
+        None => escaped.into_owned(),
     }
 }
 

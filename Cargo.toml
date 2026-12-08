@@ -7,16 +7,19 @@ license = "MIT"
 rust-version = "1.94"
 
 [dependencies]
-teloxide = { version = "0.17.0", default-features = false, features = ["macros", "rustls"] }
+teloxide = { version = "0.17.0", default-features = false, features = ["macros", "rustls", "throttle"] }
 
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "signal", "fs", "net", "io-util"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+futures-util = "0.3"
 dashmap = "6"
 moka = { version = "0.12", features = ["future", "sync"] }
+mimalloc = "0.1"
 
 sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "tls-rustls-aws-lc-rs", "postgres", "chrono", "json", "macros", "migrate"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs"] }
 
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks", "gzip"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "socks", "gzip", "http2"] }
 scraper = "0.29"
 url = "2"
 
@@ -34,6 +37,7 @@ hex = "0.4"
 tiny-skia = "0.12"
 cosmic-text = "0.19"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
+fast_image_resize = { version = "6", features = ["image"] }
 webp = "0.3"
 
 tracing = "0.1"

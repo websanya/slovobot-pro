@@ -1,11 +1,13 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use cosmic_text::{
     Attrs, Buffer, Color as CtColor, Family, FontSystem, Metrics, Shaping, Style, SwashCache,
     SwashContent, Weight, Wrap,
 };
-use image::{RgbaImage, imageops};
+use fast_image_resize::{FilterType as FirFilterType, ResizeAlg};
+use image::RgbaImage;
 use tiny_skia::{
     Color, FillRule, GradientStop, LinearGradient, Mask, Paint, Path, PathBuilder, Pixmap,
     PixmapPaint, Point, SpreadMode, Stroke, Transform,
@@ -14,8 +16,10 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::error::{AppError, AppResult};
 use crate::features::text::is_emoji_grapheme;
-use crate::render::encode::{pixmap_to_straight_rgba, straight_rgba_to_pixmap};
-use crate::render::smart_crop::focal_crop;
+use crate::render::encode::{
+    div_255, pixmap_to_straight_rgba, resize_rgba, straight_rgba_to_pixmap,
+};
+use crate::render::smart_crop::focal_crop_rect;
 use crate::render::{QuoteBubbleInput, QuoteEntity, QuoteEntityKind, QuoteRenderJob};
 
 type Rgb = (u8, u8, u8);
@@ -69,7 +73,86 @@ pub fn author_color_rgb(sender_id: i64) -> (u8, u8, u8) {
     AUTHOR_PALETTE[idx]
 }
 
-static FONT_SYSTEM: OnceLock<Mutex<FontSystem>> = OnceLock::new();
+struct RenderWorker {
+    font_system: FontSystem,
+    swash_cache: SwashCache,
+    renders: u32,
+}
+
+static CURATED_FONT_BYTES: OnceLock<Option<Vec<Vec<u8>>>> = OnceLock::new();
+static WORKER_POOL: OnceLock<Mutex<Vec<RenderWorker>>> = OnceLock::new();
+
+fn create_font_system() -> FontSystem {
+    let curated = CURATED_FONT_BYTES.get_or_init(|| {
+        let dir = std::env::var_os("FONT_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/usr/share/fonts/slovobot"));
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            return None;
+        };
+        let mut blobs = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("ttf") || e.eq_ignore_ascii_case("otf"))
+                && let Ok(bytes) = std::fs::read(&path)
+            {
+                blobs.push(bytes);
+            }
+        }
+        if blobs.is_empty() { None } else { Some(blobs) }
+    });
+
+    if let Some(blobs) = curated {
+        let mut db = cosmic_text::fontdb::Database::new();
+        for blob in blobs {
+            db.load_font_data(blob.clone());
+        }
+        db.set_sans_serif_family("Noto Sans");
+        db.set_monospace_family("DejaVu Sans Mono");
+        FontSystem::new_with_locale_and_db("ru-RU".to_owned(), db)
+    } else {
+        FontSystem::new()
+    }
+}
+
+struct WorkerLease(Option<RenderWorker>);
+
+impl WorkerLease {
+    fn acquire() -> Self {
+        let pool = WORKER_POOL.get_or_init(|| Mutex::new(Vec::new()));
+        let existing = pool.lock().unwrap_or_else(|p| p.into_inner()).pop();
+        let mut worker = existing.unwrap_or_else(|| RenderWorker {
+            font_system: create_font_system(),
+            swash_cache: SwashCache::new(),
+            renders: 0,
+        });
+        worker.renders = worker.renders.saturating_add(1);
+        if worker.renders > 500 {
+            worker.swash_cache = SwashCache::new();
+            worker.renders = 1;
+        }
+        Self(Some(worker))
+    }
+
+    fn parts_mut(&mut self) -> (&mut FontSystem, &mut SwashCache) {
+        let w = self.0.as_mut().expect("worker present while leased");
+        (&mut w.font_system, &mut w.swash_cache)
+    }
+}
+
+impl Drop for WorkerLease {
+    fn drop(&mut self) {
+        if let Some(worker) = self.0.take() {
+            let pool = WORKER_POOL.get_or_init(|| Mutex::new(Vec::new()));
+            let mut guard = pool.lock().unwrap_or_else(|p| p.into_inner());
+            if guard.len() < 8 {
+                guard.push(worker);
+            }
+        }
+    }
+}
 
 struct PreparedBubble<'a> {
     input: &'a QuoteBubbleInput,
@@ -92,11 +175,8 @@ struct PreparedBubble<'a> {
 
 pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
     let s = job.scale.clamp(1.0, 4.0);
-    let mut font_system = FONT_SYSTEM
-        .get_or_init(|| Mutex::new(FontSystem::new()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut swash_cache = SwashCache::new();
+    let mut lease = WorkerLease::acquire();
+    let (font_system, swash_cache) = lease.parts_mut();
 
     // Logical layout dimensions scaled cleanly up-front
     let canvas_pad = (14.0 * s).round();
@@ -143,10 +223,8 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
         let (header_buf, badge_buf, badge_w) = if is_first {
             let (badge_buf, bw) = if job.show_role_badge {
                 if let Some(badge) = msg.role_badge.as_deref().filter(|b| !b.trim().is_empty()) {
-                    let mut b = Buffer::new(
-                        &mut font_system,
-                        Metrics::new(badge_font_size, badge_line_h),
-                    );
+                    let mut b =
+                        Buffer::new(font_system, Metrics::new(badge_font_size, badge_line_h));
                     b.set_wrap(Wrap::None);
                     b.set_size(Some(max_content_w * 0.45), Some(badge_line_h));
                     let attrs = Attrs::new()
@@ -154,7 +232,7 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
                         .weight(Weight::MEDIUM)
                         .color(CtColor::rgba(202, 194, 224, 235));
                     b.set_text(badge.trim(), &attrs, Shaping::Advanced, None);
-                    b.shape_until_scroll(&mut font_system, false);
+                    b.shape_until_scroll(font_system, false);
                     let w = measure_buffer_width(&b) + 12.0 * s;
                     (Some(b), w)
                 } else {
@@ -165,10 +243,7 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
             };
 
             let (ar, ag, ab) = author_color_rgb(msg.sender_id);
-            let mut hb = Buffer::new(
-                &mut font_system,
-                Metrics::new(header_font_size, header_line_h),
-            );
+            let mut hb = Buffer::new(font_system, Metrics::new(header_font_size, header_line_h));
             hb.set_wrap(Wrap::None);
             let max_name_w =
                 (max_content_w - bw - if bw > 0.0 { 10.0 * s } else { 0.0 }).max(40.0 * s);
@@ -191,7 +266,7 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
                 .weight(Weight::SEMIBOLD)
                 .color(CtColor::rgba(ar, ag, ab, 255));
             hb.set_rich_text(rich_refs, &default_attrs, Shaping::Advanced, None);
-            hb.shape_until_scroll(&mut font_system, false);
+            hb.shape_until_scroll(font_system, false);
             let nw = measure_buffer_width(&hb);
             let row_w = nw + if bw > 0.0 { 10.0 * s + bw } else { 0.0 };
             content_w = content_w.max(row_w);
@@ -206,10 +281,7 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
             let (rr, rg, rb) = author_color_rgb(rep.author_id);
             let avail_w = (max_content_w - 16.0 * s).max(60.0 * s);
 
-            let mut ra = Buffer::new(
-                &mut font_system,
-                Metrics::new(reply_font_size, reply_line_h),
-            );
+            let mut ra = Buffer::new(font_system, Metrics::new(reply_font_size, reply_line_h));
             ra.set_wrap(Wrap::None);
             ra.set_size(Some(avail_w), Some(reply_line_h));
             let ra_attrs = Attrs::new()
@@ -217,13 +289,10 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
                 .weight(Weight::SEMIBOLD)
                 .color(CtColor::rgba(rr, rg, rb, 255));
             ra.set_text(&rep.author_name, &ra_attrs, Shaping::Advanced, None);
-            ra.shape_until_scroll(&mut font_system, false);
+            ra.shape_until_scroll(font_system, false);
 
             let snippet = truncate_single_line(&rep.snippet, 48);
-            let mut rt = Buffer::new(
-                &mut font_system,
-                Metrics::new(reply_font_size, reply_line_h),
-            );
+            let mut rt = Buffer::new(font_system, Metrics::new(reply_font_size, reply_line_h));
             rt.set_wrap(Wrap::None);
             rt.set_size(Some(avail_w), Some(reply_line_h * 1.2));
             let rt_color = CtColor::rgba(196, 192, 212, 235);
@@ -244,7 +313,7 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
                 .family(Family::Name("Noto Sans"))
                 .color(rt_color);
             rt.set_rich_text(rt_refs, &rt_attrs, Shaping::Advanced, None);
-            rt.shape_until_scroll(&mut font_system, false);
+            rt.shape_until_scroll(font_system, false);
 
             let rw = measure_buffer_width(&ra).max(measure_buffer_width(&rt)) + 20.0 * s;
             let rh = reply_line_h * 2.0 + 10.0 * s;
@@ -255,23 +324,31 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
             (None, None, 0.0)
         };
 
-        // 3. Embedded media (/q m) + optional smart focal crop (/q c)
+        // 3. Embedded media (/q m) + optional zero-copy smart focal crop (/q c) via SIMD resize
         let (media_img, _media_w, media_h) = if let Some(ref raw_media) = msg.media_rgba {
-            let cropped_owned;
-            let processed: &RgbaImage = if job.smart_crop {
-                cropped_owned = focal_crop(raw_media, 2.2);
-                &cropped_owned
+            let crop_rect = if job.smart_crop {
+                Some(focal_crop_rect(raw_media, 2.2))
             } else {
-                raw_media.as_ref()
+                None
+            };
+            let (src_w, src_h) = match crop_rect {
+                Some((_, _, cw, ch)) => (cw, ch),
+                None => (raw_media.width(), raw_media.height()),
             };
             let max_mw = max_content_w;
             let max_mh = if job.smart_crop { 150.0 * s } else { 240.0 * s };
-            let scale_f = (max_mw / processed.width().max(1) as f32)
-                .min(max_mh / processed.height().max(1) as f32)
+            let scale_f = (max_mw / src_w.max(1) as f32)
+                .min(max_mh / src_h.max(1) as f32)
                 .min(1.0);
-            let mw = ((processed.width() as f32 * scale_f).round() as u32).max(1);
-            let mh = ((processed.height() as f32 * scale_f).round() as u32).max(1);
-            let resized = imageops::resize(processed, mw, mh, imageops::FilterType::Lanczos3);
+            let mw = ((src_w as f32 * scale_f).round() as u32).max(1);
+            let mh = ((src_h as f32 * scale_f).round() as u32).max(1);
+            let resized = resize_rgba(
+                raw_media,
+                crop_rect,
+                mw,
+                mh,
+                ResizeAlg::Convolution(FirFilterType::CatmullRom),
+            )?;
             content_w = content_w.max(mw as f32);
             content_h += mh as f32
                 + if !msg.text.is_empty() {
@@ -293,7 +370,7 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
                 &msg.custom_emojis,
                 &mut inline_assets,
             );
-            let mut bb = Buffer::new(&mut font_system, Metrics::new(body_font_size, body_line_h));
+            let mut bb = Buffer::new(font_system, Metrics::new(body_font_size, body_line_h));
             bb.set_wrap(Wrap::WordOrGlyph);
             bb.set_size(Some(max_content_w), None);
             let default_attrs = Attrs::new()
@@ -306,7 +383,7 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
                 })
                 .collect();
             bb.set_rich_text(rich_refs, &default_attrs, Shaping::Advanced, None);
-            bb.shape_until_scroll(&mut font_system, false);
+            bb.shape_until_scroll(font_system, false);
 
             let bw = measure_buffer_width(&bb);
             let lines = bb.layout_runs().count().max(1);
@@ -362,6 +439,7 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
         .ok_or_else(|| AppError::Render(format!("invalid pixmap size {total_w}x{total_h}")))?;
 
     let bubble_x = canvas_pad + avatar_size + avatar_gap;
+    let mut emoji_pixmap_cache: HashMap<(usize, u32), Option<Pixmap>> = HashMap::new();
 
     for pb in &prepared {
         let bx = bubble_x;
@@ -443,8 +521,9 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
             let ay = by + bh - avatar_size;
             draw_avatar(
                 &mut pixmap,
-                &mut font_system,
-                &mut swash_cache,
+                font_system,
+                swash_cache,
+                &mut emoji_pixmap_cache,
                 ax,
                 ay,
                 avatar_size,
@@ -462,13 +541,14 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
         if let Some(ref hb) = pb.header_buf {
             draw_text_buffer(
                 &mut pixmap,
-                &mut font_system,
-                &mut swash_cache,
+                font_system,
+                swash_cache,
                 hb,
                 cx,
                 cy,
                 s,
                 &pb.inline_assets,
+                &mut emoji_pixmap_cache,
             );
 
             if let Some(ref badge_b) = pb.badge_buf {
@@ -499,13 +579,14 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
                 }
                 draw_text_buffer(
                     &mut pixmap,
-                    &mut font_system,
-                    &mut swash_cache,
+                    font_system,
+                    swash_cache,
                     badge_b,
                     pill_x + 6.0 * s,
                     pill_y + 2.0 * s,
                     s,
                     &[],
+                    &mut emoji_pixmap_cache,
                 );
             }
 
@@ -537,23 +618,25 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
             }
             draw_text_buffer(
                 &mut pixmap,
-                &mut font_system,
-                &mut swash_cache,
+                font_system,
+                swash_cache,
                 ra,
                 cx + 10.0 * s,
                 cy + 4.0 * s,
                 s,
                 &[],
+                &mut emoji_pixmap_cache,
             );
             draw_text_buffer(
                 &mut pixmap,
-                &mut font_system,
-                &mut swash_cache,
+                font_system,
+                swash_cache,
                 rt,
                 cx + 10.0 * s,
                 cy + 4.0 * s + reply_line_h,
                 s,
                 &pb.inline_assets,
+                &mut emoji_pixmap_cache,
             );
             cy += box_h + 6.0 * s;
         }
@@ -601,18 +684,19 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
             let _ = pb.body_h;
             draw_text_buffer(
                 &mut pixmap,
-                &mut font_system,
-                &mut swash_cache,
+                font_system,
+                swash_cache,
                 bb,
                 cx,
                 cy,
                 s,
                 &pb.inline_assets,
+                &mut emoji_pixmap_cache,
             );
         }
     }
 
-    drop(font_system);
+    drop(lease);
 
     Ok(pixmap_to_straight_rgba(&pixmap))
 }
@@ -622,6 +706,7 @@ fn draw_avatar(
     pixmap: &mut Pixmap,
     font_system: &mut FontSystem,
     swash_cache: &mut SwashCache,
+    emoji_pixmap_cache: &mut HashMap<(usize, u32), Option<Pixmap>>,
     x: f32,
     y: f32,
     size: f32,
@@ -637,42 +722,48 @@ fn draw_avatar(
     };
 
     if let Some(img) = avatar_rgba {
-        // Center-crop square then resize cleanly
+        // Zero-copy center-square crop + SIMD resize
         let min_side = img.width().min(img.height()).max(1);
         let ox = (img.width() - min_side) / 2;
         let oy = (img.height() - min_side) / 2;
-        let sq = imageops::crop_imm(img, ox, oy, min_side, min_side).to_image();
         let sz = size.round().max(1.0) as u32;
-        let resized = imageops::resize(&sq, sz, sz, imageops::FilterType::Lanczos3);
-        let local_r = (sz as f32) * 0.5;
-        if let Some(av_pm) = straight_rgba_to_pixmap(&resized)
-            && let Some(local_circle) = PathBuilder::from_circle(local_r, local_r, local_r)
-            && let Some(mut local_pm) = Pixmap::new(sz, sz)
-            && let Some(mut mask) = Mask::new(sz, sz)
-        {
-            mask.fill_path(
-                &local_circle,
-                FillRule::Winding,
-                true,
-                Transform::identity(),
-            );
-            local_pm.draw_pixmap(
-                0,
-                0,
-                av_pm.as_ref(),
-                &PixmapPaint::default(),
-                Transform::identity(),
-                Some(&mask),
-            );
-            pixmap.draw_pixmap(
-                x.round() as i32,
-                y.round() as i32,
-                local_pm.as_ref(),
-                &PixmapPaint::default(),
-                Transform::identity(),
-                None,
-            );
-            return;
+        if let Ok(resized) = resize_rgba(
+            img,
+            Some((ox, oy, min_side, min_side)),
+            sz,
+            sz,
+            ResizeAlg::Convolution(FirFilterType::CatmullRom),
+        ) {
+            let local_r = (sz as f32) * 0.5;
+            if let Some(av_pm) = straight_rgba_to_pixmap(&resized)
+                && let Some(local_circle) = PathBuilder::from_circle(local_r, local_r, local_r)
+                && let Some(mut local_pm) = Pixmap::new(sz, sz)
+                && let Some(mut mask) = Mask::new(sz, sz)
+            {
+                mask.fill_path(
+                    &local_circle,
+                    FillRule::Winding,
+                    true,
+                    Transform::identity(),
+                );
+                local_pm.draw_pixmap(
+                    0,
+                    0,
+                    av_pm.as_ref(),
+                    &PixmapPaint::default(),
+                    Transform::identity(),
+                    Some(&mask),
+                );
+                pixmap.draw_pixmap(
+                    x.round() as i32,
+                    y.round() as i32,
+                    local_pm.as_ref(),
+                    &PixmapPaint::default(),
+                    Transform::identity(),
+                    None,
+                );
+                return;
+            }
         }
     }
 
@@ -720,7 +811,17 @@ fn draw_avatar(
     let iw = measure_buffer_width(&ib);
     let ix = x + (size - iw) * 0.5;
     let iy = y + (size - lh) * 0.5;
-    draw_text_buffer(pixmap, font_system, swash_cache, &ib, ix, iy, 1.0, &[]);
+    draw_text_buffer(
+        pixmap,
+        font_system,
+        swash_cache,
+        &ib,
+        ix,
+        iy,
+        1.0,
+        &[],
+        emoji_pixmap_cache,
+    );
 }
 
 fn extract_initials(name: &str) -> String {
@@ -754,6 +855,7 @@ fn draw_text_buffer(
     origin_y: f32,
     scale: f32,
     inline_assets: &[Arc<RgbaImage>],
+    emoji_pixmap_cache: &mut HashMap<(usize, u32), Option<Pixmap>>,
 ) {
     // Merge contiguous code/pre/spoiler glyph boxes per line so pills have seamless rounded edges
     let mut code_spans: Vec<(f32, f32, f32, f32)> = Vec::new();
@@ -849,7 +951,6 @@ fn draw_text_buffer(
     }
 
     // Pass 2: glyphs, inline emojis, underline & strikethrough
-    let mut emoji_pixmap_cache: HashMap<(usize, u32), Option<Pixmap>> = HashMap::new();
     for run in buffer.layout_runs() {
         let baseline_y = origin_y + run.line_y;
         let line_top = origin_y + run.line_top;
@@ -863,15 +964,18 @@ fn draw_text_buffer(
                 && let Some(emoji_img) = inline_assets.get(inline_idx - 1)
             {
                 let target_sz = (glyph.font_size * 1.12).round().max(8.0) as u32;
+                let asset_ptr = Arc::as_ptr(emoji_img) as usize;
                 let cached_pm = emoji_pixmap_cache
-                    .entry((inline_idx, target_sz))
+                    .entry((asset_ptr, target_sz))
                     .or_insert_with(|| {
-                        let resized = imageops::resize(
+                        let resized = resize_rgba(
                             emoji_img.as_ref(),
+                            None,
                             target_sz,
                             target_sz,
-                            imageops::FilterType::Lanczos3,
-                        );
+                            ResizeAlg::Convolution(FirFilterType::CatmullRom),
+                        )
+                        .ok()?;
                         straight_rgba_to_pixmap(&resized)
                     });
                 if let Some(epm) = cached_pm.as_ref() {
@@ -1013,36 +1117,42 @@ fn blend_mask_glyph(
     let pw = pixmap.width() as i32;
     let ph = pixmap.height() as i32;
     let data = pixmap.data_mut();
+    let a_u32 = u32::from(a);
+    let r_u32 = u32::from(r);
+    let g_u32 = u32::from(g);
+    let b_u32 = u32::from(b);
 
-    for sy in 0..gh {
+    let y_start = (-dst_y).max(0);
+    let y_end = gh.min(ph - dst_y);
+    let x_start = (-dst_x).max(0);
+    let x_end = gw.min(pw - dst_x);
+    if y_start >= y_end || x_start >= x_end {
+        return;
+    }
+
+    for sy in y_start..y_end {
         let py = dst_y + sy;
-        if py < 0 || py >= ph {
-            continue;
-        }
-        for sx in 0..gw {
-            let px = dst_x + sx;
-            if px < 0 || px >= pw {
-                continue;
-            }
-            let cov = u32::from(mask[(sy * gw + sx) as usize]);
+        let mask_row = (sy * gw) as usize;
+        let pix_row = (py * pw) as usize;
+        for sx in x_start..x_end {
+            let cov = u32::from(mask[mask_row + sx as usize]);
             if cov == 0 {
                 continue;
             }
-            let sa = (u32::from(a) * cov + 127) / 255;
+            let sa = div_255(a_u32 * cov);
             if sa == 0 {
                 continue;
             }
-            // Premultiply source
-            let sr = (u32::from(r) * sa + 127) / 255;
-            let sg = (u32::from(g) * sa + 127) / 255;
-            let sb = (u32::from(b) * sa + 127) / 255;
+            let sr = div_255(r_u32 * sa);
+            let sg = div_255(g_u32 * sa);
+            let sb = div_255(b_u32 * sa);
             let inv_sa = 255 - sa;
 
-            let off = ((py * pw + px) * 4) as usize;
-            data[off] = (sr + (u32::from(data[off]) * inv_sa + 127) / 255).min(255) as u8;
-            data[off + 1] = (sg + (u32::from(data[off + 1]) * inv_sa + 127) / 255).min(255) as u8;
-            data[off + 2] = (sb + (u32::from(data[off + 2]) * inv_sa + 127) / 255).min(255) as u8;
-            data[off + 3] = (sa + (u32::from(data[off + 3]) * inv_sa + 127) / 255).min(255) as u8;
+            let off = (pix_row + (dst_x + sx) as usize) * 4;
+            data[off] = (sr + div_255(u32::from(data[off]) * inv_sa)).min(255) as u8;
+            data[off + 1] = (sg + div_255(u32::from(data[off + 1]) * inv_sa)).min(255) as u8;
+            data[off + 2] = (sb + div_255(u32::from(data[off + 2]) * inv_sa)).min(255) as u8;
+            data[off + 3] = (sa + div_255(u32::from(data[off + 3]) * inv_sa)).min(255) as u8;
         }
     }
 }
@@ -1052,31 +1162,34 @@ fn blend_color_glyph(pixmap: &mut Pixmap, rgba: &[u8], dst_x: i32, dst_y: i32, g
     let ph = pixmap.height() as i32;
     let data = pixmap.data_mut();
 
-    for sy in 0..gh {
+    let y_start = (-dst_y).max(0);
+    let y_end = gh.min(ph - dst_y);
+    let x_start = (-dst_x).max(0);
+    let x_end = gw.min(pw - dst_x);
+    if y_start >= y_end || x_start >= x_end {
+        return;
+    }
+
+    for sy in y_start..y_end {
         let py = dst_y + sy;
-        if py < 0 || py >= ph {
-            continue;
-        }
-        for sx in 0..gw {
-            let px = dst_x + sx;
-            if px < 0 || px >= pw {
-                continue;
-            }
-            let soff = ((sy * gw + sx) * 4) as usize;
+        let src_row = (sy * gw) as usize;
+        let pix_row = (py * pw) as usize;
+        for sx in x_start..x_end {
+            let soff = (src_row + sx as usize) * 4;
             let sa = u32::from(rgba[soff + 3]);
             if sa == 0 {
                 continue;
             }
-            let sr = (u32::from(rgba[soff]) * sa + 127) / 255;
-            let sg = (u32::from(rgba[soff + 1]) * sa + 127) / 255;
-            let sb = (u32::from(rgba[soff + 2]) * sa + 127) / 255;
+            let sr = div_255(u32::from(rgba[soff]) * sa);
+            let sg = div_255(u32::from(rgba[soff + 1]) * sa);
+            let sb = div_255(u32::from(rgba[soff + 2]) * sa);
             let inv_sa = 255 - sa;
 
-            let off = ((py * pw + px) * 4) as usize;
-            data[off] = (sr + (u32::from(data[off]) * inv_sa + 127) / 255).min(255) as u8;
-            data[off + 1] = (sg + (u32::from(data[off + 1]) * inv_sa + 127) / 255).min(255) as u8;
-            data[off + 2] = (sb + (u32::from(data[off + 2]) * inv_sa + 127) / 255).min(255) as u8;
-            data[off + 3] = (sa + (u32::from(data[off + 3]) * inv_sa + 127) / 255).min(255) as u8;
+            let off = (pix_row + (dst_x + sx) as usize) * 4;
+            data[off] = (sr + div_255(u32::from(data[off]) * inv_sa)).min(255) as u8;
+            data[off + 1] = (sg + div_255(u32::from(data[off + 1]) * inv_sa)).min(255) as u8;
+            data[off + 2] = (sb + div_255(u32::from(data[off + 2]) * inv_sa)).min(255) as u8;
+            data[off + 3] = (sa + div_255(u32::from(data[off + 3]) * inv_sa)).min(255) as u8;
         }
     }
 }

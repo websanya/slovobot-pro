@@ -261,6 +261,7 @@ pub async fn get_messages_forward(
     pool: &PgPool,
     chat_id: i64,
     start_message_id: i32,
+    filter_by_thread: bool,
     thread_id: Option<i32>,
     limit: i64,
 ) -> AppResult<Vec<ArchivedMessage>> {
@@ -272,13 +273,14 @@ pub async fn get_messages_forward(
         FROM messages
         WHERE chat_id = $1
           AND message_id >= $2
-          AND ($3::INTEGER IS NULL OR message_thread_id IS NOT DISTINCT FROM $3)
+          AND (NOT $3::BOOLEAN OR message_thread_id IS NOT DISTINCT FROM $4)
         ORDER BY message_id ASC
-        LIMIT $4
+        LIMIT $5
         "#,
     )
     .bind(chat_id)
     .bind(start_message_id)
+    .bind(filter_by_thread)
     .bind(thread_id)
     .bind(limit)
     .fetch_all(pool)
@@ -290,6 +292,7 @@ pub async fn get_messages_backward(
     pool: &PgPool,
     chat_id: i64,
     end_message_id: i32,
+    filter_by_thread: bool,
     thread_id: Option<i32>,
     limit: i64,
 ) -> AppResult<Vec<ArchivedMessage>> {
@@ -301,18 +304,116 @@ pub async fn get_messages_backward(
         FROM messages
         WHERE chat_id = $1
           AND message_id <= $2
-          AND ($3::INTEGER IS NULL OR message_thread_id IS NOT DISTINCT FROM $3)
+          AND (NOT $3::BOOLEAN OR message_thread_id IS NOT DISTINCT FROM $4)
         ORDER BY message_id DESC
-        LIMIT $4
+        LIMIT $5
         "#,
     )
     .bind(chat_id)
     .bind(end_message_id)
+    .bind(filter_by_thread)
     .bind(thread_id)
     .bind(limit)
     .fetch_all(pool)
     .await?;
     rows.reverse();
+    Ok(rows)
+}
+
+#[derive(Debug, Clone, FromRow)]
+pub struct HotThreadRow {
+    pub root_message_id: i32,
+    pub thread_id: Option<i32>,
+    pub root_text: Option<String>,
+    pub reply_count: i64,
+    pub unique_authors: i64,
+    pub created_at: DateTime<Utc>,
+    pub latest_at: DateTime<Utc>,
+}
+
+/// Resolve top discussed reply threads over `[since, now]` directly inside PostgreSQL
+/// using `WITH RECURSIVE` over the covering index `idx_messages_chat_created`.
+pub async fn get_hot_threads_24h(
+    pool: &PgPool,
+    chat_id: i64,
+    since: DateTime<Utc>,
+    limit: i64,
+) -> AppResult<Vec<HotThreadRow>> {
+    let rows = sqlx::query_as::<_, HotThreadRow>(
+        r#"
+        WITH RECURSIVE recent AS (
+            SELECT message_id, reply_to_message_id, message_thread_id, user_id, is_topic_message, created_at
+            FROM messages
+            WHERE chat_id = $1 AND created_at >= $2
+            ORDER BY created_at DESC
+            LIMIT 10000
+        ),
+        walk AS (
+            SELECT
+                r.message_id AS leaf_msg_id,
+                r.user_id AS leaf_user_id,
+                r.created_at AS leaf_created_at,
+                r.reply_to_message_id AS curr_id,
+                1 AS depth,
+                ARRAY[r.message_id, r.reply_to_message_id] AS path
+            FROM recent r
+            WHERE r.reply_to_message_id IS NOT NULL
+              AND NOT (r.is_topic_message AND r.reply_to_message_id = r.message_thread_id)
+            UNION ALL
+            SELECT
+                w.leaf_msg_id,
+                w.leaf_user_id,
+                w.leaf_created_at,
+                p.reply_to_message_id AS curr_id,
+                w.depth + 1 AS depth,
+                w.path || p.reply_to_message_id AS path
+            FROM walk w
+            JOIN messages p
+              ON p.chat_id = $1 AND p.message_id = w.curr_id
+            WHERE w.depth < 50
+              AND p.reply_to_message_id IS NOT NULL
+              AND NOT (p.is_topic_message AND p.reply_to_message_id = p.message_thread_id)
+              AND NOT (p.reply_to_message_id = ANY(w.path))
+        ),
+        roots AS (
+            SELECT DISTINCT ON (leaf_msg_id)
+                leaf_msg_id,
+                leaf_user_id,
+                leaf_created_at,
+                curr_id AS root_message_id
+            FROM walk
+            ORDER BY leaf_msg_id, depth DESC
+        ),
+        agg AS (
+            SELECT
+                root_message_id,
+                COUNT(*)::BIGINT AS reply_count,
+                COUNT(DISTINCT leaf_user_id)::BIGINT AS unique_authors,
+                MAX(leaf_created_at) AS latest_at
+            FROM roots
+            GROUP BY root_message_id
+            ORDER BY reply_count DESC, unique_authors DESC, latest_at DESC
+            LIMIT $3
+        )
+        SELECT
+            a.root_message_id,
+            root.message_thread_id AS thread_id,
+            LEFT(root.text, 160) AS root_text,
+            a.reply_count,
+            a.unique_authors,
+            COALESCE(root.created_at, a.latest_at) AS created_at,
+            a.latest_at
+        FROM agg a
+        LEFT JOIN messages root
+          ON root.chat_id = $1 AND root.message_id = a.root_message_id
+        ORDER BY a.reply_count DESC, a.unique_authors DESC, a.latest_at DESC
+        "#,
+    )
+    .bind(chat_id)
+    .bind(since)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
     Ok(rows)
 }
 

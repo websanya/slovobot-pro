@@ -30,6 +30,10 @@ allow = [
     "BSL-1.0",
     "CDLA-Permissive-2.0",
 ]
+exceptions = [
+    # Required transitively by teloxide-core's `throttle` adaptor (FSF Free/Libre permissive license)
+    { allow = ["WTFPL"], crate = "vecrem" },
+]
 
 [[licenses.clarify]]
 name = "ring"

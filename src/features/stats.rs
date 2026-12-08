@@ -1,5 +1,3 @@
-use std::collections::{HashMap, HashSet};
-
 use chrono::{DateTime, Duration, Utc};
 use sqlx::PgPool;
 
@@ -174,7 +172,7 @@ pub struct HotThread {
     pub latest_at: DateTime<Utc>,
 }
 
-/// Resolve top 10 most-discussed reply threads over the last 24 hours.
+/// Resolve top N most-discussed reply threads over the last 24 hours directly in PostgreSQL.
 /// Correctly ignores Telegram Forum's implicit `reply_to_message_id == message_thread_id` pointer.
 pub async fn compute_hot_threads_24h(
     pool: &PgPool,
@@ -183,109 +181,27 @@ pub async fn compute_hot_threads_24h(
     limit: usize,
 ) -> AppResult<Vec<HotThread>> {
     let since = now - Duration::hours(24);
-    let recent = archive::get_recent_messages(pool, chat_id, since, 10_000).await?;
-    if recent.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut by_id: HashMap<i32, ArchivedMessage> =
-        recent.iter().cloned().map(|m| (m.message_id, m)).collect();
-
-    // Fetch missing parent ancestors referenced by recent replies (up to 3 hops)
-    for _ in 0..3 {
-        let missing: Vec<i32> = by_id
-            .values()
-            .filter_map(effective_reply_parent)
-            .filter(|pid| !by_id.contains_key(pid))
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-        if missing.is_empty() {
-            break;
-        }
-        let fetched = archive::get_messages_by_ids(pool, chat_id, &missing).await?;
-        if fetched.is_empty() {
-            break;
-        }
-        for m in fetched {
-            by_id.insert(m.message_id, m);
-        }
-    }
-
-    struct Agg {
-        reply_count: usize,
-        authors: HashSet<i64>,
-        latest_at: DateTime<Utc>,
-    }
-
-    let mut threads: HashMap<i32, Agg> = HashMap::new();
-
-    for msg in &recent {
-        let Some(first_parent) = effective_reply_parent(msg) else {
-            continue;
-        };
-        // Walk up reply chain with cycle protection
-        let mut curr = first_parent;
-        let mut visited = HashSet::new();
-        visited.insert(msg.message_id);
-        for _ in 0..50 {
-            if !visited.insert(curr) {
-                break;
-            }
-            if let Some(parent_msg) = by_id.get(&curr)
-                && let Some(next_parent) = effective_reply_parent(parent_msg)
-            {
-                curr = next_parent;
-                continue;
-            }
-            break;
-        }
-
-        let entry = threads.entry(curr).or_insert_with(|| Agg {
-            reply_count: 0,
-            authors: HashSet::new(),
-            latest_at: msg.created_at,
-        });
-        entry.reply_count += 1;
-        if let Some(uid) = msg.user_id {
-            entry.authors.insert(uid);
-        }
-        if msg.created_at > entry.latest_at {
-            entry.latest_at = msg.created_at;
-        }
-    }
-
-    let mut result: Vec<HotThread> = threads
+    let rows = archive::get_hot_threads_24h(pool, chat_id, since, limit as i64).await?;
+    Ok(rows
         .into_iter()
-        .map(|(root_id, agg)| {
-            let root = by_id.get(&root_id);
-            let snippet = root
-                .and_then(|m| m.text.as_deref())
+        .map(|r| {
+            let snippet = r
+                .root_text
+                .as_deref()
                 .map(truncate_snippet)
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| "Сообщение".to_owned());
-            let created_at = root.map(|m| m.created_at).unwrap_or(agg.latest_at);
-            let thread_id = root.and_then(|m| m.message_thread_id);
             HotThread {
-                root_message_id: root_id,
-                thread_id,
+                root_message_id: r.root_message_id,
+                thread_id: r.thread_id,
                 snippet,
-                reply_count: agg.reply_count,
-                unique_authors: agg.authors.len(),
-                created_at,
-                latest_at: agg.latest_at,
+                reply_count: r.reply_count.max(0) as usize,
+                unique_authors: r.unique_authors.max(0) as usize,
+                created_at: r.created_at,
+                latest_at: r.latest_at,
             }
         })
-        .collect();
-
-    result.sort_by(|a, b| {
-        b.reply_count
-            .cmp(&a.reply_count)
-            .then_with(|| b.unique_authors.cmp(&a.unique_authors))
-            .then_with(|| b.latest_at.cmp(&a.latest_at))
-    });
-    result.truncate(limit);
-    Ok(result)
+        .collect())
 }
 
 pub fn format_hot_threads(chat_id: i64, threads: &[HotThread], now: DateTime<Utc>) -> String {

@@ -3,6 +3,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
+use dashmap::mapref::entry::Entry;
+use futures_util::stream::{self, StreamExt};
 use image::RgbaImage;
 use teloxide::payloads::{AnswerCallbackQuerySetters, EditMessageTextSetters, SendMessageSetters};
 use teloxide::prelude::*;
@@ -10,29 +12,32 @@ use teloxide::types::{
     CustomEmojiId, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, InputSticker,
     MessageOrigin, ParseMode, StickerFormat, ThreadId,
 };
+use tokio::sync::Mutex;
 use tokio::task::AbortHandle;
 use tracing::{debug, warn};
 
-use crate::bot::AppState;
 use crate::bot::commands::parse_quote_flags;
 use crate::bot::telegram::{
-    download_file_bytes, extract_media_info, extract_quote_entities, is_chat_admin,
+    download_file_bytes, extract_media_info, extract_quote_entities, is_chat_admin, is_forum_chat,
     is_message_from_chat_admin, resolve_role_badge, send_html, send_png_document,
     send_webp_sticker,
 };
-use crate::db::archive::{self, ArchivedMessage};
+use crate::bot::{AppBot, AppState};
+use crate::db::archive::{self, ArchivedMessage, UserRow};
 use crate::db::quotes::{self, QuoteSettings};
 use crate::error::AppResult;
 use crate::features::stats::effective_reply_parent;
 use crate::features::text::escape_html;
-use crate::render::assets::decode_rgba_bounded_async;
+use crate::render::assets::{
+    AVATAR_CACHE_MAX_EDGE, CEMOJI_CACHE_MAX_EDGE, CachedImageLookup, decode_rgba_bounded_async,
+};
 use crate::render::{
     QuoteBubbleInput, QuoteEntity, QuoteEntityKind, QuoteOutputFormat, QuoteRenderJob,
     QuoteReplyPreview,
 };
 
 pub struct PendingForwardBatch {
-    pub items: Vec<QuoteBubbleInput>,
+    pub items: Vec<ArchivedMessage>,
     pub first_seen: Instant,
     pub timer: AbortHandle,
     pub last_msg_id: teloxide::types::MessageId,
@@ -40,7 +45,7 @@ pub struct PendingForwardBatch {
 
 /// Handle `/q` command in group or DM.
 pub async fn handle_quote_command(
-    bot: &Bot,
+    bot: &AppBot,
     state: &AppState,
     msg: &Message,
     args: &str,
@@ -63,15 +68,20 @@ pub async fn handle_quote_command(
         quotes::get_or_default_settings(state.db.pool(), chat_id.0, state.cfg.quotes.default_scale)
             .await?;
     let flags = parse_quote_flags(args, &settings, state.cfg.quotes.max_messages);
+    let filter_by_thread = is_forum_chat(&msg.chat);
 
-    // Collect target messages: for |count| > 1 fetch from PostgreSQL indefinite archive
+    // Collect target messages from PostgreSQL archive (including single-message /q r lookup so nested reply_to is preserved!)
     let archived_list = if flags.count == 1 || flags.count == -1 {
-        vec![message_to_archived(replied)]
+        match archive::get_message(state.db.pool(), chat_id.0, replied.id.0).await? {
+            Some(row) => vec![row],
+            None => vec![message_to_archived(replied)],
+        }
     } else if flags.count > 1 {
         let rows = archive::get_messages_forward(
             state.db.pool(),
             chat_id.0,
             replied.id.0,
+            filter_by_thread,
             replied.thread_id.map(|t| t.0.0),
             i64::from(flags.count),
         )
@@ -86,6 +96,7 @@ pub async fn handle_quote_command(
             state.db.pool(),
             chat_id.0,
             replied.id.0,
+            filter_by_thread,
             replied.thread_id.map(|t| t.0.0),
             i64::from(flags.count.unsigned_abs()),
         )
@@ -97,19 +108,15 @@ pub async fn handle_quote_command(
         }
     };
 
-    let mut bubbles = Vec::with_capacity(archived_list.len());
-    for item in &archived_list {
-        let bubble = build_bubble_from_archived(
-            bot,
-            state,
-            item,
-            flags.include_reply,
-            flags.include_media,
-            settings.show_role_badge,
-        )
-        .await;
-        bubbles.push(bubble);
-    }
+    let bubbles = hydrate_bubbles(
+        bot,
+        state,
+        &archived_list,
+        flags.include_reply,
+        flags.include_media,
+        settings.show_role_badge,
+    )
+    .await;
 
     let output_format = if flags.as_png {
         QuoteOutputFormat::PngImage
@@ -135,84 +142,124 @@ pub async fn handle_quote_command(
 }
 
 /// Queue a DM forwarded message into a short debounce window so consecutive forwards
-/// merge into a single multi-bubble quote sticker!
-pub async fn enqueue_dm_forwarded_quote(bot: Bot, state: AppState, msg: &Message) -> AppResult<()> {
+/// merge into a single multi-bubble quote sticker with zero pre-debounce network delay!
+pub async fn enqueue_dm_forwarded_quote(
+    bot: AppBot,
+    state: AppState,
+    msg: &Message,
+) -> AppResult<()> {
     let chat_id = msg.chat.id;
     let user_id = msg
         .from
         .as_ref()
         .map(|u| u.id.0 as i64)
         .unwrap_or(chat_id.0);
-    let settings =
-        quotes::get_or_default_settings(state.db.pool(), chat_id.0, state.cfg.quotes.default_scale)
-            .await?;
 
     let archived = message_to_archived(msg);
-    let bubble = build_bubble_from_archived(
-        &bot,
-        &state,
-        &archived,
-        settings.include_reply,
-        true, // in DM forwarding, include media automatically if present
-        false,
-    )
-    .await;
-
     let key = (chat_id.0, user_id);
     let max_msgs = state.cfg.quotes.max_messages;
     let debounce_ms = state.cfg.quotes.dm_forward_debounce_ms;
 
-    let should_flush_now = {
-        if let Some(mut entry) = state.dm_forward_batches.get_mut(&key) {
+    let flush_now_batch: Option<PendingForwardBatch> = match state.dm_forward_batches.entry(key) {
+        Entry::Occupied(mut occ) => {
+            let entry = occ.get_mut();
             entry.timer.abort();
-            entry.items.push(bubble);
+            entry.items.push(archived);
             entry.last_msg_id = msg.id;
-            entry.items.len() >= max_msgs || entry.first_seen.elapsed() >= Duration::from_secs(3)
-        } else {
-            let bot_c = bot.clone();
-            let state_c = state.clone();
-            let handle = spawn_dm_flush_timer(bot_c, state_c, key, chat_id, debounce_ms);
-            state.dm_forward_batches.insert(
-                key,
-                PendingForwardBatch {
-                    items: vec![bubble],
+            let should_flush = entry.items.len() >= max_msgs
+                || entry.first_seen.elapsed() >= Duration::from_secs(3);
+            if should_flush {
+                Some(occ.remove())
+            } else {
+                entry.timer =
+                    spawn_dm_flush_timer(bot.clone(), state.clone(), key, chat_id, debounce_ms);
+                None
+            }
+        }
+        Entry::Vacant(vac) => {
+            if max_msgs <= 1 {
+                // Edge case: max_messages == 1 -> flush immediately without timer
+                let dummy = state.tasks.spawn(async {}).abort_handle();
+                Some(PendingForwardBatch {
+                    items: vec![archived],
+                    first_seen: Instant::now(),
+                    timer: dummy,
+                    last_msg_id: msg.id,
+                })
+            } else {
+                let handle =
+                    spawn_dm_flush_timer(bot.clone(), state.clone(), key, chat_id, debounce_ms);
+                vac.insert(PendingForwardBatch {
+                    items: vec![archived],
                     first_seen: Instant::now(),
                     timer: handle,
                     last_msg_id: msg.id,
-                },
-            );
-            false
+                });
+                None
+            }
         }
     };
 
-    if should_flush_now {
-        flush_dm_batch(&bot, &state, key, chat_id).await;
-    } else if let Some(mut entry) = state.dm_forward_batches.get_mut(&key) {
-        entry.timer.abort();
-        entry.timer = spawn_dm_flush_timer(bot, state.clone(), key, chat_id, debounce_ms);
+    if let Some(batch) = flush_now_batch {
+        let bot_c = bot;
+        let state_c = state.clone();
+        state.tasks.spawn(async move {
+            render_dm_batch(&bot_c, &state_c, chat_id, batch).await;
+        });
     }
 
     Ok(())
 }
 
 fn spawn_dm_flush_timer(
-    bot: Bot,
+    bot: AppBot,
     state: AppState,
     key: (i64, i64),
     chat_id: ChatId,
     debounce_ms: u64,
 ) -> AbortHandle {
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(debounce_ms)).await;
-        flush_dm_batch(&bot, &state, key, chat_id).await;
-    })
-    .abort_handle()
+    let tasks = state.tasks.clone();
+    tasks
+        .spawn(async move {
+            tokio::time::sleep(Duration::from_millis(debounce_ms)).await;
+            flush_dm_batch(&bot, &state, key, chat_id).await;
+        })
+        .abort_handle()
 }
 
-async fn flush_dm_batch(bot: &Bot, state: &AppState, key: (i64, i64), chat_id: ChatId) {
+async fn flush_dm_batch(bot: &AppBot, state: &AppState, key: (i64, i64), chat_id: ChatId) {
     let Some((_, batch)) = state.dm_forward_batches.remove(&key) else {
         return;
     };
+    render_dm_batch(bot, state, chat_id, batch).await;
+}
+
+/// Flush every pending DM forwarded quote batch during graceful shutdown before closing PostgreSQL.
+pub async fn flush_all_dm_batches(bot: &AppBot, state: &AppState) {
+    let keys: Vec<(i64, i64)> = state
+        .dm_forward_batches
+        .iter()
+        .map(|entry| *entry.key())
+        .collect();
+    if keys.is_empty() {
+        return;
+    }
+    stream::iter(keys)
+        .for_each_concurrent(4, |key| async move {
+            if let Some((_, batch)) = state.dm_forward_batches.remove(&key) {
+                batch.timer.abort();
+                render_dm_batch(bot, state, ChatId(key.0), batch).await;
+            }
+        })
+        .await;
+}
+
+async fn render_dm_batch(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: ChatId,
+    batch: PendingForwardBatch,
+) {
     if batch.items.is_empty() {
         return;
     }
@@ -222,6 +269,17 @@ async fn flush_dm_batch(bot: &Bot, state: &AppState, key: (i64, i64), chat_id: C
             .unwrap_or_else(|_| {
                 QuoteSettings::default_for(chat_id.0, state.cfg.quotes.default_scale)
             });
+
+    // In DM forwarding, include media automatically if present
+    let bubbles = hydrate_bubbles(
+        bot,
+        state,
+        &batch.items,
+        settings.include_reply,
+        true,
+        false,
+    )
+    .await;
 
     let output_format = if settings.output_format.eq_ignore_ascii_case("png") {
         QuoteOutputFormat::PngImage
@@ -237,7 +295,7 @@ async fn flush_dm_batch(bot: &Bot, state: &AppState, key: (i64, i64), chat_id: C
         chat_id,
         None,
         Some(batch.last_msg_id),
-        batch.items,
+        bubbles,
         settings.scale,
         output_format,
         false,
@@ -251,7 +309,7 @@ async fn flush_dm_batch(bot: &Bot, state: &AppState, key: (i64, i64), chat_id: C
 
 #[allow(clippy::too_many_arguments)]
 async fn render_and_send_quote(
-    bot: &Bot,
+    bot: &AppBot,
     state: &AppState,
     chat_id: ChatId,
     thread_id: Option<ThreadId>,
@@ -325,7 +383,7 @@ async fn render_and_send_quote(
 
 /// Handle `/qs [emoji]` — save a quote sticker or replied message into the group's sticker pack!
 pub async fn handle_quote_save(
-    bot: &Bot,
+    bot: &AppBot,
     state: &AppState,
     msg: &Message,
     args: &str,
@@ -407,25 +465,42 @@ pub async fn handle_quote_save(
             .await?;
             return Ok(());
         };
-        crate::render::encode::encode_webp_sticker(&img, true)?.0
+        tokio::task::spawn_blocking(move || {
+            crate::render::encode::encode_webp_sticker(&img, true, false)
+        })
+        .await
+        .map_err(|err| crate::error::AppError::Render(format!("webp encode task failed: {err}")))??
+        .0
     } else {
-        // Render the replied message directly at strict 512px max edge
-        let archived = message_to_archived(replied);
-        let bubble = build_bubble_from_archived(
+        // Render the replied message directly at strict 512px max edge (preserving archived reply_to if present)
+        let archived = match archive::get_message(state.db.pool(), chat_id.0, replied.id.0).await? {
+            Some(row) => row,
+            None => message_to_archived(replied),
+        };
+        let bubbles = hydrate_bubbles(
             bot,
             state,
-            &archived,
+            &[archived],
             settings.include_reply,
             settings.include_media,
             settings.show_role_badge,
         )
         .await;
-        let texts = [bubble.sender_name.as_str(), bubble.text.as_str()];
+        let texts: Vec<&str> = bubbles
+            .iter()
+            .flat_map(|b| {
+                let mut v = vec![b.sender_name.as_str(), b.text.as_str()];
+                if let Some(ref rep) = b.reply {
+                    v.push(rep.snippet.as_str());
+                }
+                v
+            })
+            .collect();
         let twemoji_map = state.assets.prefetch_twemojis_for_texts(texts).await;
         let rendered = state
             .renderer
             .render(QuoteRenderJob {
-                messages: vec![bubble],
+                messages: bubbles,
                 scale: settings.scale,
                 output_format: QuoteOutputFormat::WebpSticker {
                     exact_512_edge: true,
@@ -438,24 +513,86 @@ pub async fn handle_quote_save(
         rendered.bytes
     };
 
+    // Serialize sticker pack mutations per chat to prevent duplicate pack creation races
+    let chat_lock = state
+        .pack_locks
+        .entry(chat_id.0)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone();
+    let _pack_guard = chat_lock.lock().await;
+
     let active_pack = quotes::get_active_pack(state.db.pool(), chat_id.0).await?;
-    let need_new_pack = match &active_pack {
+    let mut need_new_pack = match &active_pack {
         None => true,
         Some(p) => p.sticker_count >= 120,
     };
 
-    let allow_owner_fallback = state.cfg.telegram.owner_user_id == Some(caller.id.0 as i64)
-        || is_message_from_chat_admin(bot, msg).await;
-    let owner_candidates = build_owner_candidates(
-        caller.id.0 as i64,
-        if allow_owner_fallback {
-            state.cfg.telegram.owner_user_id
-        } else {
-            None
-        },
-    );
+    let mut pack_name_result: Option<Result<String, String>> = None;
 
-    let pack_name_result = if need_new_pack {
+    if !need_new_pack {
+        let pack = active_pack.expect("checked Some");
+        let sticker = InputSticker {
+            sticker: InputFile::memory(webp_bytes.clone()).file_name("quote.webp"),
+            format: StickerFormat::Static,
+            emoji_list: vec![emoji.clone()],
+            mask_position: None,
+            keywords: vec![],
+        };
+        match bot
+            .add_sticker_to_set(UserId(pack.owner_user_id as u64), &pack.pack_name, sticker)
+            .await
+        {
+            Ok(_) => {
+                if let Ok(set) = bot.get_sticker_set(&pack.pack_name).await
+                    && let Some(last) = set.stickers.last()
+                {
+                    let _ = quotes::record_pack_item(
+                        state.db.pool(),
+                        pack.id,
+                        &last.file.id.0,
+                        &last.file.unique_id.0,
+                        chat_id.0,
+                        Some(replied.id.0),
+                        caller.id.0 as i64,
+                        true,
+                    )
+                    .await;
+                }
+                pack_name_result = Some(Ok(pack.pack_name));
+            }
+            Err(err) => {
+                let err_str = err.to_string();
+                let upper = err_str.to_uppercase();
+                if upper.contains("STICKERSET_INVALID") || upper.contains("STICKERS_TOO_MUCH") {
+                    warn!(
+                        error = %err_str,
+                        chat_id = chat_id.0,
+                        pack_name = %pack.pack_name,
+                        "active sticker pack invalid or full; deactivating and rotating to a new pack"
+                    );
+                    let _ = quotes::deactivate_pack(state.db.pool(), pack.id).await;
+                    need_new_pack = true;
+                } else {
+                    pack_name_result = Some(Err(err_str));
+                }
+            }
+        }
+    }
+
+    let pack_name_result = if let Some(res) = pack_name_result {
+        res
+    } else if need_new_pack {
+        let allow_owner_fallback = state.cfg.telegram.owner_user_id == Some(caller.id.0 as i64)
+            || is_message_from_chat_admin(bot, msg).await;
+        let owner_candidates = build_owner_candidates(
+            caller.id.0 as i64,
+            if allow_owner_fallback {
+                state.cfg.telegram.owner_user_id
+            } else {
+                None
+            },
+        );
+
         let pack_index = quotes::count_chat_packs(state.db.pool(), chat_id.0).await? + 1;
         let pack_name = make_pack_name(chat_id.0, pack_index, &state.bot_username);
         let chat_title = msg
@@ -526,39 +663,10 @@ pub async fn handle_quote_save(
                 .unwrap_or_else(|| "unknown stickerpack error".to_owned())),
         }
     } else {
-        let pack = active_pack.expect("checked Some");
-        let sticker = InputSticker {
-            sticker: InputFile::memory(webp_bytes.clone()).file_name("quote.webp"),
-            format: StickerFormat::Static,
-            emoji_list: vec![emoji.clone()],
-            mask_position: None,
-            keywords: vec![],
-        };
-        match bot
-            .add_sticker_to_set(UserId(pack.owner_user_id as u64), &pack.pack_name, sticker)
-            .await
-        {
-            Ok(_) => {
-                if let Ok(set) = bot.get_sticker_set(&pack.pack_name).await
-                    && let Some(last) = set.stickers.last()
-                {
-                    let _ = quotes::record_pack_item(
-                        state.db.pool(),
-                        pack.id,
-                        &last.file.id.0,
-                        &last.file.unique_id.0,
-                        chat_id.0,
-                        Some(replied.id.0),
-                        caller.id.0 as i64,
-                        true,
-                    )
-                    .await;
-                }
-                Ok(pack.pack_name)
-            }
-            Err(err) => Err(err.to_string()),
-        }
+        Err("unexpected stickerpack state".to_owned())
     };
+
+    drop(_pack_guard);
 
     match pack_name_result {
         Ok(pack_name) => {
@@ -595,7 +703,7 @@ pub async fn handle_quote_save(
 }
 
 /// Handle `/qd` — delete replied sticker from this chat's stickerpack (admin only in groups).
-pub async fn handle_quote_delete(bot: &Bot, state: &AppState, msg: &Message) -> AppResult<()> {
+pub async fn handle_quote_delete(bot: &AppBot, state: &AppState, msg: &Message) -> AppResult<()> {
     let chat_id = msg.chat.id;
     let thread_id = msg.thread_id;
 
@@ -664,7 +772,11 @@ pub async fn handle_quote_delete(bot: &Bot, state: &AppState, msg: &Message) -> 
 }
 
 /// Interactive `/qsettings` inline keyboard menu.
-pub async fn handle_qsettings_command(bot: &Bot, state: &AppState, msg: &Message) -> AppResult<()> {
+pub async fn handle_qsettings_command(
+    bot: &AppBot,
+    state: &AppState,
+    msg: &Message,
+) -> AppResult<()> {
     let chat_id = msg.chat.id;
     let thread_id = msg.thread_id;
 
@@ -707,7 +819,7 @@ pub async fn handle_qsettings_command(bot: &Bot, state: &AppState, msg: &Message
 }
 
 pub async fn handle_qsettings_callback(
-    bot: &Bot,
+    bot: &AppBot,
     state: &AppState,
     q: &CallbackQuery,
 ) -> AppResult<()> {
@@ -866,103 +978,257 @@ fn render_qsettings_ui(s: &QuoteSettings) -> (String, InlineKeyboardMarkup) {
     (text, kb)
 }
 
-async fn build_bubble_from_archived(
-    bot: &Bot,
+/// Batch DB queries and concurrently hydrate avatars, custom emojis, role badges, and media
+/// across all bubbles in a single parallel wave instead of sequential per-bubble I/O.
+async fn hydrate_bubbles(
+    bot: &AppBot,
     state: &AppState,
-    msg: &ArchivedMessage,
+    items: &[ArchivedMessage],
     include_reply: bool,
     include_media: bool,
     show_role_badge: bool,
-) -> QuoteBubbleInput {
-    // Resolve sender identity (respecting forward_origin if forwarded)
-    let (sender_id, sender_name, lookup_avatar_uid) = resolve_sender_identity(state, msg).await;
+) -> Vec<QuoteBubbleInput> {
+    if items.is_empty() {
+        return Vec::new();
+    }
 
-    let role_badge = if show_role_badge && msg.chat_id < 0 && msg.forward_origin.is_none() {
-        if let Some(uid) = msg.user_id {
-            resolve_role_badge(bot, state.db.pool(), msg.chat_id, uid).await
-        } else {
-            None
+    let pool = state.db.pool();
+
+    // 1. Parse entities once per message
+    let parsed_entities: Vec<Vec<QuoteEntity>> = items
+        .iter()
+        .map(|msg| {
+            msg.entities
+                .as_ref()
+                .and_then(|v| serde_json::from_value::<Vec<QuoteEntity>>(v.clone()).ok())
+                .unwrap_or_default()
+        })
+        .collect();
+
+    // 2. Batch-fetch reply parent messages (1 DB round-trip per chat)
+    let mut reply_parents: HashMap<(i64, i32), ArchivedMessage> = HashMap::new();
+    if include_reply {
+        let mut by_chat: HashMap<i64, Vec<i32>> = HashMap::new();
+        for msg in items {
+            if let Some(pid) = effective_reply_parent(msg) {
+                by_chat.entry(msg.chat_id).or_default().push(pid);
+            }
         }
-    } else {
-        None
-    };
+        for (cid, mut pids) in by_chat {
+            pids.sort_unstable();
+            pids.dedup();
+            if let Ok(rows) = archive::get_messages_by_ids(pool, cid, &pids).await {
+                for r in rows {
+                    reply_parents.insert((r.chat_id, r.message_id), r);
+                }
+            }
+        }
+    }
 
-    let avatar_rgba = if let Some(uid) = lookup_avatar_uid {
-        fetch_user_avatar(bot, state, uid).await
-    } else {
-        None
-    };
-
-    let entities: Vec<QuoteEntity> = msg
-        .entities
-        .as_ref()
-        .and_then(|v| serde_json::from_value::<Vec<QuoteEntity>>(v.clone()).ok())
+    // 3. Batch-fetch all referenced users (items + reply parents) in 1 DB query
+    let mut user_ids: Vec<i64> = Vec::new();
+    for msg in items {
+        if msg.forward_origin.is_none()
+            && let Some(uid) = msg.user_id
+        {
+            user_ids.push(uid);
+        }
+    }
+    for parent in reply_parents.values() {
+        if parent.forward_origin.is_none()
+            && let Some(uid) = parent.user_id
+        {
+            user_ids.push(uid);
+        }
+    }
+    user_ids.sort_unstable();
+    user_ids.dedup();
+    let users_map = archive::get_users_map(pool, &user_ids)
+        .await
         .unwrap_or_default();
 
-    // Fetch Telegram custom emoji stickers referenced in entities
-    let custom_emojis = fetch_custom_emojis(bot, state, &entities).await;
+    // Resolve sender identity for every bubble up front using the batched users map
+    let identities: Vec<(i64, String, Option<i64>)> = items
+        .iter()
+        .map(|m| resolve_sender_identity_cached(&users_map, m))
+        .collect();
 
-    // Optional reply preview (/q r), ignoring Telegram Forum's implicit topic pointer
-    let reply = if include_reply {
-        if let Some(parent_id) = effective_reply_parent(msg) {
-            match archive::get_message(state.db.pool(), msg.chat_id, parent_id).await {
-                Ok(Some(parent)) => {
-                    let (pid, pname, _) = resolve_sender_identity(state, &parent).await;
+    // Collect deduplicated concurrent fetch targets
+    let avatar_uids: Vec<i64> = identities
+        .iter()
+        .filter_map(|(_, _, uid)| *uid)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+
+    let role_targets: Vec<(i64, i64)> = if show_role_badge {
+        items
+            .iter()
+            .filter(|m| m.chat_id < 0 && m.forward_origin.is_none())
+            .filter_map(|m| m.user_id.map(|uid| (m.chat_id, uid)))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let all_cemoji_ids: HashSet<String> = parsed_entities
+        .iter()
+        .flat_map(|list| list.iter())
+        .filter_map(|ent| match &ent.kind {
+            QuoteEntityKind::CustomEmoji(id) => Some(id.clone()),
+            _ => None,
+        })
+        .collect();
+
+    let media_file_ids: Vec<String> = if include_media {
+        items
+            .iter()
+            .filter(|m| m.media_type != "text")
+            .filter_map(|m| m.file_id.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    // 4. Run all 4 network/cache hydration waves concurrently
+    let avatars_fut = async {
+        let fetched: Vec<(i64, Option<Arc<RgbaImage>>)> = stream::iter(avatar_uids)
+            .map(|uid| async move { (uid, fetch_user_avatar(bot, state, uid).await) })
+            .buffer_unordered(8)
+            .collect()
+            .await;
+        let mut map = HashMap::with_capacity(fetched.len());
+        for (uid, img) in fetched {
+            if let Some(img) = img {
+                map.insert(uid, img);
+            }
+        }
+        map
+    };
+
+    let roles_fut = async {
+        let fetched: Vec<((i64, i64), Option<String>)> =
+            stream::iter(role_targets)
+                .map(|(cid, uid)| async move {
+                    ((cid, uid), resolve_role_badge(bot, pool, cid, uid).await)
+                })
+                .buffer_unordered(8)
+                .collect()
+                .await;
+        let mut map = HashMap::with_capacity(fetched.len());
+        for (k, badge) in fetched {
+            if let Some(badge) = badge {
+                map.insert(k, badge);
+            }
+        }
+        map
+    };
+
+    let cemojis_fut = fetch_custom_emojis_batch(bot, state, all_cemoji_ids);
+
+    let media_fut = async {
+        let fetched: Vec<(String, Option<Arc<RgbaImage>>)> = stream::iter(media_file_ids)
+            .map(|fid| async move {
+                let img = match download_file_bytes(bot, &fid).await {
+                    Some(b) => decode_rgba_bounded_async(b).await.map(Arc::new),
+                    None => None,
+                };
+                (fid, img)
+            })
+            .buffer_unordered(6)
+            .collect()
+            .await;
+        let mut map = HashMap::with_capacity(fetched.len());
+        for (fid, img) in fetched {
+            if let Some(img) = img {
+                map.insert(fid, img);
+            }
+        }
+        map
+    };
+
+    let (avatars_map, roles_map, cemojis_map, media_map) =
+        tokio::join!(avatars_fut, roles_fut, cemojis_fut, media_fut);
+
+    // 5. Assemble bubbles in original message order
+    let mut bubbles = Vec::with_capacity(items.len());
+    for ((msg, entities), (sender_id, sender_name, avatar_uid)) in
+        items.iter().zip(parsed_entities).zip(identities)
+    {
+        let role_badge = if show_role_badge && msg.chat_id < 0 && msg.forward_origin.is_none() {
+            msg.user_id
+                .and_then(|uid| roles_map.get(&(msg.chat_id, uid)).cloned())
+        } else {
+            None
+        };
+
+        let avatar_rgba = avatar_uid.and_then(|uid| avatars_map.get(&uid).cloned());
+
+        let mut custom_emojis = HashMap::new();
+        for ent in &entities {
+            if let QuoteEntityKind::CustomEmoji(id) = &ent.kind
+                && let Some(img) = cemojis_map.get(id)
+            {
+                custom_emojis.insert(id.clone(), Arc::clone(img));
+            }
+        }
+
+        let reply = if include_reply {
+            effective_reply_parent(msg)
+                .and_then(|pid| reply_parents.get(&(msg.chat_id, pid)))
+                .map(|parent| {
+                    let (pid, pname, _) = resolve_sender_identity_cached(&users_map, parent);
                     let snippet = parent
                         .text
                         .clone()
                         .filter(|s| !s.trim().is_empty())
                         .unwrap_or_else(|| media_placeholder_label(&parent.media_type).to_owned());
-                    Some(QuoteReplyPreview {
+                    QuoteReplyPreview {
                         author_id: pid,
                         author_name: pname,
                         snippet,
-                    })
-                }
-                _ => None,
-            }
+                    }
+                })
         } else {
             None
-        }
-    } else {
-        None
-    };
+        };
 
-    // Optional embedded media (/q m)
-    let media_rgba = if include_media && msg.media_type != "text" {
-        if let Some(ref fid) = msg.file_id {
-            match download_file_bytes(bot, fid).await {
-                Some(b) => decode_rgba_bounded_async(b).await.map(Arc::new),
-                None => None,
-            }
+        let media_rgba = if include_media && msg.media_type != "text" {
+            msg.file_id
+                .as_deref()
+                .and_then(|fid| media_map.get(fid).cloned())
         } else {
             None
-        }
-    } else {
-        None
-    };
+        };
 
-    let text = match msg.text.as_deref() {
-        Some(t) if !t.trim().is_empty() => t.to_owned(),
-        _ if media_rgba.is_some() => String::new(),
-        _ => media_placeholder_label(&msg.media_type).to_owned(),
-    };
+        let text = match msg.text.as_deref() {
+            Some(t) if !t.trim().is_empty() => t.to_owned(),
+            _ if media_rgba.is_some() => String::new(),
+            _ => media_placeholder_label(&msg.media_type).to_owned(),
+        };
 
-    QuoteBubbleInput {
-        sender_id,
-        sender_name,
-        role_badge,
-        avatar_rgba,
-        text,
-        entities,
-        reply,
-        media_rgba,
-        custom_emojis,
+        bubbles.push(QuoteBubbleInput {
+            sender_id,
+            sender_name,
+            role_badge,
+            avatar_rgba,
+            text,
+            entities,
+            reply,
+            media_rgba,
+            custom_emojis,
+        });
     }
+
+    bubbles
 }
 
-async fn resolve_sender_identity(
-    state: &AppState,
+fn resolve_sender_identity_cached(
+    users_map: &HashMap<i64, UserRow>,
     msg: &ArchivedMessage,
 ) -> (i64, String, Option<i64>) {
     if let Some(fwd) = msg.forward_origin.as_ref()
@@ -972,7 +1238,6 @@ async fn resolve_sender_identity(
             .get("sender_id")
             .and_then(|v| v.as_i64())
             .unwrap_or_else(|| {
-                // Deterministic hash of hidden sender name
                 name.bytes().fold(17i64, |acc, b| {
                     acc.wrapping_mul(31).wrapping_add(i64::from(b))
                 })
@@ -982,7 +1247,7 @@ async fn resolve_sender_identity(
     }
 
     if let Some(uid) = msg.user_id {
-        if let Ok(Some(u)) = archive::get_user(state.db.pool(), uid).await {
+        if let Some(u) = users_map.get(&uid) {
             return (uid, u.display_name(), Some(uid));
         }
         let fallback = msg
@@ -1000,84 +1265,116 @@ async fn resolve_sender_identity(
     (cid, name, None)
 }
 
-async fn fetch_user_avatar(bot: &Bot, state: &AppState, user_id: i64) -> Option<Arc<RgbaImage>> {
+async fn fetch_user_avatar(bot: &AppBot, state: &AppState, user_id: i64) -> Option<Arc<RgbaImage>> {
     let key = user_id.to_string();
-    if let Some(cached) = state.assets.get_cached_disk_image("avatars", &key).await {
-        return Some(cached);
-    }
-    let uid = u64::try_from(user_id).ok()?;
-    let photos = bot
-        .get_user_profile_photos(UserId(uid))
-        .limit(1)
+    match state
+        .assets
+        .lookup_cached_image("avatars", &key, Some(AVATAR_CACHE_MAX_EDGE))
         .await
-        .ok()?;
-    let sizes = photos.photos.first()?;
-    // Choose a small-medium avatar (160px..320px) for speed
-    let chosen = sizes
+    {
+        CachedImageLookup::Hit(img) => return Some(img),
+        CachedImageLookup::NegativeHit => return None,
+        CachedImageLookup::Miss => {}
+    }
+
+    let uid = u64::try_from(user_id).ok()?;
+    let Ok(photos) = bot.get_user_profile_photos(UserId(uid)).limit(1).await else {
+        return None;
+    };
+    let Some(sizes) = photos.photos.first() else {
+        // User has no profile photo: negative-cache in RAM so we skip repeated Telegram calls
+        state.assets.put_negative_ram("avatars", &key).await;
+        return None;
+    };
+    let Some(chosen) = sizes
         .iter()
         .find(|p| p.width >= 160)
-        .or_else(|| sizes.last())?;
+        .or_else(|| sizes.last())
+    else {
+        state.assets.put_negative_ram("avatars", &key).await;
+        return None;
+    };
     let bytes = download_file_bytes(bot, &chosen.file.id.0).await?;
-    let img = decode_rgba_bounded_async(bytes).await?;
-    Some(
-        state
-            .assets
-            .put_cached_disk_image("avatars", &key, img)
-            .await,
-    )
+    state
+        .assets
+        .put_cached_raw_image("avatars", &key, bytes, Some(AVATAR_CACHE_MAX_EDGE))
+        .await
 }
 
-async fn fetch_custom_emojis(
-    bot: &Bot,
+async fn fetch_custom_emojis_batch(
+    bot: &AppBot,
     state: &AppState,
-    entities: &[QuoteEntity],
+    ids: HashSet<String>,
 ) -> HashMap<String, Arc<RgbaImage>> {
-    let mut ids = HashSet::new();
-    for ent in entities {
-        if let QuoteEntityKind::CustomEmoji(id) = &ent.kind {
-            ids.insert(id.clone());
-        }
-    }
     if ids.is_empty() {
         return HashMap::new();
     }
 
-    let mut out = HashMap::new();
+    let mut out = HashMap::with_capacity(ids.len());
     let mut missing = Vec::new();
     for id in ids {
-        if let Some(img) = state.assets.get_cached_disk_image("cemoji", &id).await {
-            out.insert(id, img);
-        } else {
-            missing.push(CustomEmojiId(id));
+        match state
+            .assets
+            .lookup_cached_image("cemoji", &id, Some(CEMOJI_CACHE_MAX_EDGE))
+            .await
+        {
+            CachedImageLookup::Hit(img) => {
+                out.insert(id, img);
+            }
+            CachedImageLookup::NegativeHit => {}
+            CachedImageLookup::Miss => missing.push(CustomEmojiId(id)),
         }
     }
 
     if !missing.is_empty() {
-        match bot.get_custom_emoji_stickers(missing).await {
-            Ok(stickers) => {
-                for st in stickers {
-                    let Some(cid) = st.custom_emoji_id().map(|c| c.0.clone()) else {
-                        continue;
-                    };
-                    let fid = if st.is_animated() || st.is_video() {
-                        st.thumbnail.as_ref().map(|t| t.file.id.0.clone())
-                    } else {
-                        Some(st.file.id.0.clone())
-                    };
-                    if let Some(fid) = fid
-                        && let Some(bytes) = download_file_bytes(bot, &fid).await
-                        && let Some(rgba) = decode_rgba_bounded_async(bytes).await
-                    {
-                        let arc = state
-                            .assets
-                            .put_cached_disk_image("cemoji", &cid, rgba)
-                            .await;
-                        out.insert(cid, arc);
+        // Telegram limits getCustomEmojiStickers to 200 IDs per call
+        for chunk in missing.chunks(200) {
+            match bot.get_custom_emoji_stickers(chunk.to_vec()).await {
+                Ok(stickers) => {
+                    let targets: Vec<(String, String)> = stickers
+                        .into_iter()
+                        .filter_map(|st| {
+                            let cid = st.custom_emoji_id()?.0.clone();
+                            let fid = if st.is_animated() || st.is_video() {
+                                st.thumbnail.as_ref().map(|t| t.file.id.0.clone())
+                            } else {
+                                Some(st.file.id.0.clone())
+                            }?;
+                            Some((cid, fid))
+                        })
+                        .collect();
+
+                    let downloaded: Vec<(String, Option<Arc<RgbaImage>>)> = stream::iter(targets)
+                        .map(|(cid, fid)| async move {
+                            let img = match download_file_bytes(bot, &fid).await {
+                                Some(bytes) => {
+                                    state
+                                        .assets
+                                        .put_cached_raw_image(
+                                            "cemoji",
+                                            &cid,
+                                            bytes,
+                                            Some(CEMOJI_CACHE_MAX_EDGE),
+                                        )
+                                        .await
+                                }
+                                None => None,
+                            };
+                            (cid, img)
+                        })
+                        .buffer_unordered(8)
+                        .collect()
+                        .await;
+
+                    for (cid, img) in downloaded {
+                        if let Some(img) = img {
+                            out.insert(cid, img);
+                        }
                     }
                 }
-            }
-            Err(err) => {
-                debug!(error = %err, "failed to fetch custom emoji stickers");
+                Err(err) => {
+                    debug!(error = %err, "failed to fetch custom emoji stickers");
+                }
             }
         }
     }

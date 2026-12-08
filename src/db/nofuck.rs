@@ -226,3 +226,12 @@ pub async fn get_leaderboard(
 
     Ok(rows)
 }
+
+pub async fn load_active_participants(pool: &PgPool) -> AppResult<Vec<(i64, i64)>> {
+    let rows = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT chat_id, user_id FROM nofuck_challenges WHERE active = TRUE",
+    )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}

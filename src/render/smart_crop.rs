@@ -1,49 +1,51 @@
+use fast_image_resize::{FilterType as FirFilterType, ResizeAlg};
 use image::{RgbaImage, imageops};
 
-/// Focal-energy smart crop (/q c):
-/// Downsamples to a 64x64 luma grid, computes Sobel gradient + 3x3 local variance + gentle
-/// center-prior Gaussian, then finds the maximum-energy window via a 2D summed-area table.
-pub fn focal_crop(img: &RgbaImage, target_aspect: f32) -> RgbaImage {
+use crate::render::encode::resize_rgba;
+
+/// Compute the focal-energy smart crop rectangle `(x, y, crop_w, crop_h)` without copying pixels.
+/// Downsamples to a 64x64 luma grid via SIMD `Box` filter, computes Sobel gradient + 3x3 local
+/// variance + gentle upper-center prior, then finds the maximum-energy window via a 2D SAT.
+pub fn focal_crop_rect(img: &RgbaImage, target_aspect: f32) -> (u32, u32, u32, u32) {
     let (w, h) = (img.width(), img.height());
     if w == 0 || h == 0 {
-        return img.clone();
+        return (0, 0, w, h);
     }
     let current_aspect = w as f32 / h as f32;
-    // Already close to or wider than target strip
     if (current_aspect - target_aspect).abs() < 0.08 {
-        return img.clone();
+        return (0, 0, w, h);
     }
 
     let (crop_w, crop_h) = if current_aspect < target_aspect {
-        // Tall image: keep full width, crop vertical band
         let ch = ((w as f32 / target_aspect).round() as u32).clamp(1, h);
         (w, ch)
     } else {
-        // Ultra-wide image: keep full height, crop horizontal band
         let cw = ((h as f32 * target_aspect).round() as u32).clamp(1, w);
         (cw, h)
     };
 
     const GRID: usize = 64;
-    let small = imageops::resize(
+    let Ok(small) = resize_rgba(
         img,
+        None,
         GRID as u32,
         GRID as u32,
-        imageops::FilterType::Triangle,
-    );
+        ResizeAlg::Convolution(FirFilterType::Box),
+    ) else {
+        let x0 = (w.saturating_sub(crop_w)) / 2;
+        let y0 = (h.saturating_sub(crop_h)) / 2;
+        return (x0, y0, crop_w, crop_h);
+    };
 
-    let mut luma = vec![0.0f32; GRID * GRID];
-    for y in 0..GRID {
-        for x in 0..GRID {
-            let p = small.get_pixel(x as u32, y as u32).0;
-            luma[y * GRID + x] =
-                (0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2]))
-                    / 255.0;
-        }
+    let mut luma = [0.0f32; GRID * GRID];
+    let raw = small.as_raw();
+    for (idx, p) in raw.as_chunks::<4>().0.iter().enumerate() {
+        luma[idx] =
+            (0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2])) / 255.0;
     }
 
     // Energy grid = Sobel edge magnitude + local variance, weighted by gentle center prior
-    let mut energy = vec![0.0f32; GRID * GRID];
+    let mut energy = [0.0f32; GRID * GRID];
     for y in 0..GRID {
         for x in 0..GRID {
             let xm = x.saturating_sub(1);
@@ -61,7 +63,6 @@ pub fn focal_crop(img: &RgbaImage, target_aspect: f32) -> RgbaImage {
                 + luma[yp * GRID + xp];
             let grad = gx.abs() + gy.abs();
 
-            // 3x3 local variance
             let mut sum = 0.0f32;
             let mut sum_sq = 0.0f32;
             for ny in ym..=yp {
@@ -75,7 +76,6 @@ pub fn focal_crop(img: &RgbaImage, target_aspect: f32) -> RgbaImage {
             let mean = sum / count;
             let var = (sum_sq / count - mean * mean).max(0.0);
 
-            // Slight upper-center preference (faces/subjects tend to sit slightly above vertical center)
             let dx = (x as f32 / (GRID - 1) as f32) - 0.5;
             let dy = (y as f32 / (GRID - 1) as f32) - 0.42;
             let prior = (-(dx * dx + dy * dy) / 0.75).exp();
@@ -84,14 +84,13 @@ pub fn focal_crop(img: &RgbaImage, target_aspect: f32) -> RgbaImage {
         }
     }
 
-    // 2D summed-area prefix table (GRID+1) x (GRID+1)
-    let stride = GRID + 1;
-    let mut sat = vec![0.0f32; stride * stride];
+    const STRIDE: usize = GRID + 1;
+    let mut sat = [0.0f32; STRIDE * STRIDE];
     for y in 0..GRID {
         let mut row_acc = 0.0f32;
         for x in 0..GRID {
             row_acc += energy[y * GRID + x];
-            sat[(y + 1) * stride + (x + 1)] = sat[y * stride + (x + 1)] + row_acc;
+            sat[(y + 1) * STRIDE + (x + 1)] = sat[y * STRIDE + (x + 1)] + row_acc;
         }
     }
 
@@ -104,10 +103,10 @@ pub fn focal_crop(img: &RgbaImage, target_aspect: f32) -> RgbaImage {
 
     for gy in 0..=(GRID - win_h) {
         for gx in 0..=(GRID - win_w) {
-            let score = sat[(gy + win_h) * stride + (gx + win_w)]
-                - sat[gy * stride + (gx + win_w)]
-                - sat[(gy + win_h) * stride + gx]
-                + sat[gy * stride + gx];
+            let score = sat[(gy + win_h) * STRIDE + (gx + win_w)]
+                - sat[gy * STRIDE + (gx + win_w)]
+                - sat[(gy + win_h) * STRIDE + gx]
+                + sat[gy * STRIDE + gx];
             if score > best_score {
                 best_score = score;
                 best_gx = gx;
@@ -121,7 +120,20 @@ pub fn focal_crop(img: &RgbaImage, target_aspect: f32) -> RgbaImage {
     let x0 = x0.min(w.saturating_sub(crop_w));
     let y0 = y0.min(h.saturating_sub(crop_h));
 
-    imageops::crop_imm(img, x0, y0, crop_w, crop_h).to_image()
+    (x0, y0, crop_w, crop_h)
+}
+
+/// Focal-energy smart crop (/q c), returning a cropped `RgbaImage`.
+pub fn focal_crop(img: &RgbaImage, target_aspect: f32) -> RgbaImage {
+    let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 {
+        return img.clone();
+    }
+    let (x0, y0, cw, ch) = focal_crop_rect(img, target_aspect);
+    if x0 == 0 && y0 == 0 && cw == w && ch == h {
+        return img.clone();
+    }
+    imageops::crop_imm(img, x0, y0, cw, ch).to_image()
 }
 
 #[cfg(test)]

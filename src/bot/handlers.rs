@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
@@ -5,10 +6,9 @@ use chrono::Utc;
 use rand::RngExt;
 use teloxide::payloads::{SendAnimationSetters, SendAudioSetters, SendStickerSetters};
 use teloxide::prelude::*;
-use teloxide::types::{InputFile, ReplyParameters};
+use teloxide::types::{ChatAction, InputFile, ReplyParameters};
 use tracing::{debug, warn};
 
-use crate::bot::AppState;
 use crate::bot::commands::{
     BotCommand, dm_commands_text, group_commands_text, parse_batch_count, parse_command,
 };
@@ -18,12 +18,14 @@ use crate::bot::quote_handler::{
 };
 use crate::bot::telegram::{
     chat_type_str, extract_media_info, extract_profanity_skip_ranges, extract_quote_entities,
-    is_forum_chat, is_group_chat, is_message_from_chat_admin, is_thread_not_found, send_html,
+    is_forum_chat, is_group_chat, is_message_from_chat_admin, is_thread_not_found,
+    send_chat_action, send_html,
 };
+use crate::bot::{AppBot, AppState, ChatMeta, UserMeta};
 use crate::db::archive::{self, NewMessage};
 use crate::db::media_pool;
 use crate::db::nofuck::{self, ChallengeStartOutcome};
-use crate::db::rep;
+use crate::db::rep::{self, ChatRepTriggers};
 use crate::db::stats::{self as db_stats, CounterIncrement};
 use crate::db::toxic;
 use crate::error::AppResult;
@@ -41,8 +43,9 @@ use crate::features::text::{count_emojis, escape_html, format_ru_duration, token
 use crate::features::toxic::{
     format_nomination_outcome, format_passive_outcome, is_toxic_reply_trigger,
 };
+use crate::render::QuoteEntity;
 
-pub async fn handle_message(bot: Bot, msg: Message, state: AppState) -> ResponseResult<()> {
+pub async fn handle_message(bot: AppBot, msg: Message, state: AppState) -> ResponseResult<()> {
     state.metrics.updates_total.fetch_add(1, Ordering::Relaxed);
     if let Err(err) = process_message(&bot, &msg, &state).await {
         warn!(
@@ -56,7 +59,7 @@ pub async fn handle_message(bot: Bot, msg: Message, state: AppState) -> Response
 }
 
 pub async fn handle_callback_query(
-    bot: Bot,
+    bot: AppBot,
     q: CallbackQuery,
     state: AppState,
 ) -> ResponseResult<()> {
@@ -67,47 +70,94 @@ pub async fn handle_callback_query(
     Ok(())
 }
 
-async fn process_message(bot: &Bot, msg: &Message, state: &AppState) -> AppResult<()> {
+fn spawn_heavy_command<F>(state: &AppState, chat_id: i64, msg_id: i32, fut: F)
+where
+    F: std::future::Future<Output = AppResult<()>> + Send + 'static,
+{
+    state.tasks.spawn(async move {
+        if let Err(err) = fut.await {
+            warn!(error = %err, chat_id, msg_id, "error handling offloaded command");
+        }
+    });
+}
+
+async fn get_cached_rep_triggers(
+    state: &AppState,
+    chat_id: i64,
+) -> AppResult<Arc<ChatRepTriggers>> {
+    if let Some(cached) = state.rep_triggers.get(&chat_id) {
+        return Ok(cached);
+    }
+    let loaded = Arc::new(rep::get_chat_triggers(state.db.pool(), chat_id).await?);
+    state.rep_triggers.insert(chat_id, Arc::clone(&loaded));
+    Ok(loaded)
+}
+
+async fn get_cached_rating_enabled(state: &AppState, chat_id: i64) -> AppResult<bool> {
+    if let Some(cached) = state.rating_enabled.get(&chat_id) {
+        return Ok(cached);
+    }
+    let enabled = rep::is_rating_enabled(state.db.pool(), chat_id).await?;
+    state.rating_enabled.insert(chat_id, enabled);
+    Ok(enabled)
+}
+
+async fn get_cached_gif_enabled(state: &AppState, chat_id: i64) -> AppResult<bool> {
+    if let Some(cached) = state.gif_enabled.get(&chat_id) {
+        return Ok(cached);
+    }
+    let enabled = media_pool::is_gif_enabled(state.db.pool(), chat_id).await?;
+    state.gif_enabled.insert(chat_id, enabled);
+    Ok(enabled)
+}
+
+async fn process_message(bot: &AppBot, msg: &Message, state: &AppState) -> AppResult<()> {
     let chat_id = msg.chat.id;
     let thread_id = msg.thread_id;
     let is_group = is_group_chat(&msg.chat);
     let text_opt = msg.text().or_else(|| msg.caption());
+    let entities = extract_quote_entities(msg);
 
-    // 1. Always ingest message metadata & analytics into PostgreSQL 17
-    ingest_message(msg, state).await?;
+    // 1. Always ingest message metadata & analytics idempotently in 1 DB round-trip
+    ingest_message(msg, &entities, state).await?;
 
-    // 2. Check /nofuck_challenge profanity in groups (STRICTLY in-group alert, ZERO DMs!)
+    // 2. Check /nofuck_challenge profanity in groups ONLY for active participants (STRICTLY in-group, ZERO DMs!)
     if is_group
         && let (Some(user), Some(text)) = (msg.from.as_ref(), text_opt)
         && !user.is_bot
         && !text.trim_start().starts_with('/')
+        && state.active_nofuck.contains(&(chat_id.0, user.id.0 as i64))
     {
-        let entities = extract_quote_entities(msg);
         let skip = extract_profanity_skip_ranges(text, &entities);
-        if contains_profanity(text, &skip)
-            && let Some(violation) =
-                nofuck::record_violation(state.db.pool(), chat_id.0, user.id.0 as i64, Utc::now())
-                    .await?
-        {
-            state
-                .metrics
-                .nofuck_violations_total
-                .fetch_add(1, Ordering::Relaxed);
-            let label = format_user_label(user);
-            let dur = format_ru_duration(violation.streak_secs);
-            let record_note = if violation.is_new_record && violation.streak_secs >= 60 {
-                "\nНовый личный рекорд! 🏆"
-            } else {
-                ""
-            };
-            let alert = format!(
-                "{} нарушил условия вызова «Без матов» ⚡️\n\
-                 Результат: {} без нецензурной лексики.{record_note}\n\n\
-                 Рейтинги /nofuck_challenge обновлены ✨",
-                escape_html(&label),
-                dur,
-            );
-            let _ = send_html(bot, chat_id, thread_id, Some(msg.id), &alert).await;
+        if contains_profanity(text, &skip) {
+            let uid = user.id.0 as i64;
+            match nofuck::record_violation(state.db.pool(), chat_id.0, uid, Utc::now()).await? {
+                Some(violation) => {
+                    state.active_nofuck.remove(&(chat_id.0, uid));
+                    state
+                        .metrics
+                        .nofuck_violations_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    let label = format_user_label(user);
+                    let dur = format_ru_duration(violation.streak_secs);
+                    let record_note = if violation.is_new_record && violation.streak_secs >= 60 {
+                        "\nНовый личный рекорд! 🏆"
+                    } else {
+                        ""
+                    };
+                    let alert = format!(
+                        "{} нарушил условия вызова «Без матов» ⚡️\n\
+                         Результат: {} без нецензурной лексики.{record_note}\n\n\
+                         Рейтинги /nofuck_challenge обновлены ✨",
+                        escape_html(&label),
+                        dur,
+                    );
+                    let _ = send_html(bot, chat_id, thread_id, Some(msg.id), &alert).await;
+                }
+                None => {
+                    state.active_nofuck.remove(&(chat_id.0, uid));
+                }
+            }
         }
     }
 
@@ -191,7 +241,7 @@ async fn process_message(bot: &Bot, msg: &Message, state: &AppState) -> AppResul
                 && !target.is_bot
                 && target.id != actor.id
             {
-                let triggers = rep::get_chat_triggers(state.db.pool(), chat_id.0).await?;
+                let triggers = get_cached_rep_triggers(state, chat_id.0).await?;
                 if let Some((delta, matched_trigger)) =
                     match_rep_trigger(text, &triggers, state.cfg.reputation.max_delta)
                 {
@@ -212,7 +262,7 @@ async fn process_message(bot: &Bot, msg: &Message, state: &AppState) -> AppResul
                         .rep_changes_total
                         .fetch_add(1, Ordering::Relaxed);
 
-                    let notify_chat = rep::is_rating_enabled(state.db.pool(), chat_id.0).await?;
+                    let notify_chat = get_cached_rating_enabled(state, chat_id.0).await?;
                     if notify_chat {
                         let muted =
                             rep::is_rating_muted(state.db.pool(), chat_id.0, target.id.0 as i64)
@@ -239,6 +289,16 @@ async fn process_message(bot: &Bot, msg: &Message, state: &AppState) -> AppResul
         if let Some(target) = replied.from.as_ref()
             && !target.is_bot
         {
+            let actor_id = actor.id.0 as i64;
+            let target_id = target.id.0 as i64;
+
+            // Fast RAM short-circuit: skip DB when cached toxic holder is None or someone else
+            if let Some(cached_holder) = state.toxic_holders.get(&chat_id.0)
+                && cached_holder != Some(target_id)
+            {
+                return Ok(());
+            }
+
             let (roll_knockoff, roll_contagion) = {
                 let mut rng = rand::rng();
                 (
@@ -246,17 +306,36 @@ async fn process_message(bot: &Bot, msg: &Message, state: &AppState) -> AppResul
                     rng.random_range(0u16..10_000),
                 )
             };
+
+            // Roll RNG before hitting PostgreSQL on cache miss (skips ~89% of replies outright)
+            let could_knockoff = roll_knockoff < state.cfg.toxic.knockoff_bps;
+            let could_contagion =
+                actor_id != target_id && roll_contagion < state.cfg.toxic.contagion_bps;
+            if !could_knockoff && !could_contagion {
+                return Ok(());
+            }
+
             let passive = toxic::try_passive_toxic_interaction(
                 state.db.pool(),
                 chat_id.0,
-                actor.id.0 as i64,
-                target.id.0 as i64,
+                actor_id,
+                target_id,
                 roll_knockoff,
                 roll_contagion,
                 &state.cfg.toxic,
                 Utc::now(),
             )
             .await?;
+
+            match &passive {
+                toxic::PassiveToxicOutcome::KnockedOff { .. } => {
+                    state.toxic_holders.insert(chat_id.0, None);
+                }
+                toxic::PassiveToxicOutcome::Contagion { new_toxic_id, .. } => {
+                    state.toxic_holders.insert(chat_id.0, Some(*new_toxic_id));
+                }
+                toxic::PassiveToxicOutcome::None => {}
+            }
 
             if let Some(text) = format_passive_outcome(
                 &user_mention(actor),
@@ -276,32 +355,63 @@ async fn process_message(bot: &Bot, msg: &Message, state: &AppState) -> AppResul
     Ok(())
 }
 
-async fn ingest_message(msg: &Message, state: &AppState) -> AppResult<()> {
+async fn ingest_message(
+    msg: &Message,
+    entities: &[QuoteEntity],
+    state: &AppState,
+) -> AppResult<()> {
     let pool = state.db.pool();
     let chat_id = msg.chat.id.0;
 
-    archive::upsert_chat(
-        pool,
-        chat_id,
-        chat_type_str(&msg.chat),
-        msg.chat.title(),
-        msg.chat.username(),
-        is_forum_chat(&msg.chat),
-    )
-    .await?;
+    // Dirty-checked chat metadata upsert (skips steady-state redundant writes)
+    let chat_meta = ChatMeta {
+        chat_type: chat_type_str(&msg.chat),
+        title: msg.chat.title().map(str::to_owned),
+        username: msg.chat.username().map(str::to_owned),
+        is_forum: is_forum_chat(&msg.chat),
+    };
+    let chat_dirty = state
+        .known_chats
+        .get(&chat_id)
+        .is_none_or(|prev| prev != chat_meta);
+    if chat_dirty {
+        archive::upsert_chat(
+            pool,
+            chat_id,
+            chat_meta.chat_type,
+            chat_meta.title.as_deref(),
+            chat_meta.username.as_deref(),
+            chat_meta.is_forum,
+        )
+        .await?;
+        state.known_chats.insert(chat_id, chat_meta);
+    }
 
     let mut sender_name_cache = None;
     if let Some(user) = msg.from.as_ref() {
-        archive::upsert_user(
-            pool,
-            user.id.0 as i64,
-            user.username.as_deref(),
-            &user.first_name,
-            user.last_name.as_deref(),
-            user.is_bot,
-        )
-        .await?;
-        archive::touch_chat_member(pool, chat_id, user.id.0 as i64).await?;
+        let uid = user.id.0 as i64;
+        let user_meta = UserMeta {
+            username: user.username.clone(),
+            first_name: user.first_name.clone(),
+            last_name: user.last_name.clone(),
+            is_bot: user.is_bot,
+        };
+        let user_dirty = state
+            .known_users
+            .get(&uid)
+            .is_none_or(|prev| prev != user_meta);
+        if user_dirty {
+            archive::upsert_user(
+                pool,
+                uid,
+                user_meta.username.as_deref(),
+                &user_meta.first_name,
+                user_meta.last_name.as_deref(),
+                user_meta.is_bot,
+            )
+            .await?;
+            state.known_users.insert(uid, user_meta);
+        }
         sender_name_cache = Some(user_display_name(user));
     } else if let Some(sc) = msg.sender_chat.as_ref() {
         sender_name_cache = sc.title().map(str::to_owned);
@@ -309,11 +419,10 @@ async fn ingest_message(msg: &Message, state: &AppState) -> AppResult<()> {
 
     let (media_type, file_id, file_unique_id) = extract_media_info(msg);
     let text = msg.text().or_else(|| msg.caption());
-    let entities = extract_quote_entities(msg);
     let entities_json = if entities.is_empty() {
         None
     } else {
-        serde_json::to_value(&entities).ok()
+        serde_json::to_value(entities).ok()
     };
     let forward_origin = extract_forward_json(msg);
 
@@ -334,16 +443,15 @@ async fn ingest_message(msg: &Message, state: &AppState) -> AppResult<()> {
         is_topic_message: msg.is_topic_message,
         created_at: msg.date,
     };
-    archive::insert_message(pool, &new_msg).await?;
-    state
-        .metrics
-        .messages_archived_total
-        .fetch_add(1, Ordering::Relaxed);
 
-    // Analytics & media pool indexing for non-bot users
-    if let Some(user) = msg.from.as_ref()
-        && !user.is_bot
-    {
+    // Prepare analytics for non-bot users and commit atomically with message insert (1 round-trip, idempotent)
+    let user_id_for_stats = msg
+        .from
+        .as_ref()
+        .filter(|u| !u.is_bot)
+        .map(|u| u.id.0 as i64);
+
+    let (tokens, inc) = if user_id_for_stats.is_some() {
         let (tokens, word_count, char_count, emoji_count, is_command) = match text {
             Some(t) => {
                 let is_cmd = t.trim_start().starts_with('/');
@@ -356,7 +464,6 @@ async fn ingest_message(msg: &Message, state: &AppState) -> AppResult<()> {
             }
             None => (std::collections::BTreeMap::new(), 0, 0, 0, false),
         };
-
         let inc = CounterIncrement {
             word_count,
             char_count,
@@ -366,18 +473,28 @@ async fn ingest_message(msg: &Message, state: &AppState) -> AppResult<()> {
             is_reply: msg.reply_to_message().is_some(),
             is_forward: msg.forward_origin().is_some(),
         };
-        db_stats::record_message_analytics(
-            pool,
-            chat_id,
-            user.id.0 as i64,
-            &inc,
-            &tokens,
-            msg.date,
+        (tokens, inc)
+    } else {
+        (
+            std::collections::BTreeMap::new(),
+            CounterIncrement::default(),
         )
-        .await?;
+    };
 
-        // Index GIFs & stickers from groups into the shared media pool
-        if is_group_chat(&msg.chat) {
+    let inserted =
+        db_stats::ingest_message_and_analytics(pool, &new_msg, user_id_for_stats, &inc, &tokens)
+            .await?;
+
+    if inserted {
+        state
+            .metrics
+            .messages_archived_total
+            .fetch_add(1, Ordering::Relaxed);
+
+        // Index GIFs & stickers from groups into the per-chat/shared media pool (only on first insert)
+        if let Some(uid) = user_id_for_stats
+            && is_group_chat(&msg.chat)
+        {
             if let Some(anim) = msg.animation() {
                 let _ = media_pool::index_media(
                     pool,
@@ -385,7 +502,7 @@ async fn ingest_message(msg: &Message, state: &AppState) -> AppResult<()> {
                     &anim.file.unique_id.0,
                     &anim.file.id.0,
                     chat_id,
-                    Some(user.id.0 as i64),
+                    Some(uid),
                 )
                 .await;
             } else if let Some(st) = msg.sticker() {
@@ -395,7 +512,7 @@ async fn ingest_message(msg: &Message, state: &AppState) -> AppResult<()> {
                     &st.file.unique_id.0,
                     &st.file.id.0,
                     chat_id,
-                    Some(user.id.0 as i64),
+                    Some(uid),
                 )
                 .await;
             }
@@ -406,7 +523,7 @@ async fn ingest_message(msg: &Message, state: &AppState) -> AppResult<()> {
 }
 
 async fn dispatch_command(
-    bot: &Bot,
+    bot: &AppBot,
     state: &AppState,
     msg: &Message,
     cmd: BotCommand,
@@ -461,15 +578,32 @@ async fn dispatch_command(
                 .await?;
                 return Ok(());
             }
-            let summary = db_stats::get_chat_stats(state.db.pool(), chat_id.0).await?;
-            send_html(
-                bot,
-                chat_id,
-                thread_id,
-                Some(msg.id),
-                &format_chat_stat(&summary),
-            )
-            .await?;
+            let bot_c = bot.clone();
+            let state_c = state.clone();
+            let msg_id = msg.id;
+            spawn_heavy_command(state, chat_id.0, msg_id.0, async move {
+                let rank = match state_c.chat_ranks.get(&chat_id.0) {
+                    Some(r) => r,
+                    None => {
+                        let r =
+                            db_stats::get_chat_activity_rank(state_c.db.pool(), chat_id.0).await?;
+                        state_c.chat_ranks.insert(chat_id.0, r);
+                        r
+                    }
+                };
+                let summary =
+                    db_stats::get_chat_stats_with_rank(state_c.db.pool(), chat_id.0, Some(rank))
+                        .await?;
+                send_html(
+                    &bot_c,
+                    chat_id,
+                    thread_id,
+                    Some(msg_id),
+                    &format_chat_stat(&summary),
+                )
+                .await?;
+                Ok(())
+            });
         }
         BotCommand::Me => {
             handle_me_command(bot, state, msg).await?;
@@ -511,10 +645,18 @@ async fn dispatch_command(
                 .await?;
                 return Ok(());
             }
-            let now = Utc::now();
-            let threads = compute_hot_threads_24h(state.db.pool(), chat_id.0, now, 10).await?;
-            let html = format_hot_threads(chat_id.0, &threads, now);
-            send_html(bot, chat_id, thread_id, Some(msg.id), &html).await?;
+            let bot_c = bot.clone();
+            let state_c = state.clone();
+            let msg_id = msg.id;
+            spawn_heavy_command(state, chat_id.0, msg_id.0, async move {
+                send_chat_action(&bot_c, chat_id, thread_id, ChatAction::Typing).await;
+                let now = Utc::now();
+                let threads =
+                    compute_hot_threads_24h(state_c.db.pool(), chat_id.0, now, 10).await?;
+                let html = format_hot_threads(chat_id.0, &threads, now);
+                send_html(&bot_c, chat_id, thread_id, Some(msg_id), &html).await?;
+                Ok(())
+            });
         }
         BotCommand::Toxic => {
             if !is_group {
@@ -537,7 +679,9 @@ async fn dispatch_command(
                 return handle_toxic_nomination(bot, state, msg, actor, target).await;
             }
             let curr = toxic::get_toxic_state(state.db.pool(), chat_id.0).await?;
-            let reply = match curr.and_then(|s| s.current_user_id) {
+            let holder = curr.and_then(|s| s.current_user_id);
+            state.toxic_holders.insert(chat_id.0, holder);
+            let reply = match holder {
                 Some(uid) => {
                     let mention = match archive::get_user(state.db.pool(), uid).await? {
                         Some(u) => u.mention_label(),
@@ -567,9 +711,10 @@ async fn dispatch_command(
             let Some(user) = msg.from.as_ref() else {
                 return Ok(());
             };
+            let uid = user.id.0 as i64;
             let now = Utc::now();
-            let outcome =
-                nofuck::start_or_status(state.db.pool(), chat_id.0, user.id.0 as i64, now).await?;
+            let outcome = nofuck::start_or_status(state.db.pool(), chat_id.0, uid, now).await?;
+            state.active_nofuck.insert((chat_id.0, uid));
             let board = nofuck::get_leaderboard(state.db.pool(), chat_id.0, 15).await?;
 
             let mut text = match outcome {
@@ -654,6 +799,7 @@ async fn dispatch_command(
                 return Ok(());
             }
             let enabled = rep::toggle_rating_switch(state.db.pool(), chat_id.0).await?;
+            state.rating_enabled.insert(chat_id.0, enabled);
             let reply = if enabled {
                 "Уведомления об изменении репутации включены 🔔"
             } else {
@@ -683,7 +829,7 @@ async fn dispatch_command(
             let action = parse_rating_commands_args(args);
             match action {
                 RatingCommandsAction::Show => {
-                    let triggers = rep::get_chat_triggers(state.db.pool(), chat_id.0).await?;
+                    let triggers = get_cached_rep_triggers(state, chat_id.0).await?;
                     send_html(
                         bot,
                         chat_id,
@@ -694,7 +840,7 @@ async fn dispatch_command(
                     .await?;
                 }
                 RatingCommandsAction::InvalidUsage => {
-                    let triggers = rep::get_chat_triggers(state.db.pool(), chat_id.0).await?;
+                    let triggers = get_cached_rep_triggers(state, chat_id.0).await?;
                     send_html(
                         bot,
                         chat_id,
@@ -733,6 +879,9 @@ async fn dispatch_command(
                         &items,
                     )
                     .await?;
+                    state
+                        .rep_triggers
+                        .insert(chat_id.0, Arc::new(updated.clone()));
                     send_html(
                         bot,
                         chat_id,
@@ -756,6 +905,9 @@ async fn dispatch_command(
                     }
                     let updated =
                         rep::reset_chat_triggers(state.db.pool(), chat_id.0, delta).await?;
+                    state
+                        .rep_triggers
+                        .insert(chat_id.0, Arc::new(updated.clone()));
                     send_html(
                         bot,
                         chat_id,
@@ -767,28 +919,37 @@ async fn dispatch_command(
                 }
             }
         }
-        BotCommand::Anek => match jokes::get_random_anekdot(state.db.pool(), &state.http).await? {
-            Some(joke) => {
-                send_html(
-                    bot,
-                    chat_id,
-                    thread_id,
-                    Some(msg.id),
-                    &jokes::format_anekdot_html(&joke),
-                )
-                .await?;
-            }
-            None => {
-                send_html(
-                    bot,
-                    chat_id,
-                    thread_id,
-                    Some(msg.id),
-                    "Не удалось загрузить анекдот с anekdot.ru — попробуйте чуть позже.",
-                )
-                .await?;
-            }
-        },
+        BotCommand::Anek => {
+            let bot_c = bot.clone();
+            let state_c = state.clone();
+            let msg_id = msg.id;
+            spawn_heavy_command(state, chat_id.0, msg_id.0, async move {
+                send_chat_action(&bot_c, chat_id, thread_id, ChatAction::Typing).await;
+                match jokes::get_random_anekdot(state_c.db.pool(), &state_c.http).await? {
+                    Some(joke) => {
+                        send_html(
+                            &bot_c,
+                            chat_id,
+                            thread_id,
+                            Some(msg_id),
+                            &jokes::format_anekdot_html(&joke),
+                        )
+                        .await?;
+                    }
+                    None => {
+                        send_html(
+                            &bot_c,
+                            chat_id,
+                            thread_id,
+                            Some(msg_id),
+                            "Не удалось загрузить анекдот с anekdot.ru — попробуйте чуть позже.",
+                        )
+                        .await?;
+                    }
+                }
+                Ok(())
+            });
+        }
         BotCommand::AiAnek => {
             let uid = msg
                 .from
@@ -799,60 +960,69 @@ async fn dispatch_command(
                 .metrics
                 .llm_requests_total
                 .fetch_add(1, Ordering::Relaxed);
-            match jokes::generate_ai_joke(
-                &state.llm_http,
-                &state.cfg.llm,
-                &state.llm_cooldowns,
-                uid,
-                Some(args),
-            )
-            .await
-            {
-                AiJokeOutcome::Joke(j) => {
-                    send_html(bot, chat_id, thread_id, Some(msg.id), &escape_html(&j)).await?;
+            let bot_c = bot.clone();
+            let state_c = state.clone();
+            let msg_id = msg.id;
+            let topic = args.to_owned();
+            spawn_heavy_command(state, chat_id.0, msg_id.0, async move {
+                send_chat_action(&bot_c, chat_id, thread_id, ChatAction::Typing).await;
+                match jokes::generate_ai_joke(
+                    &state_c.llm_http,
+                    &state_c.cfg.llm,
+                    &state_c.llm_cooldowns,
+                    uid,
+                    Some(&topic),
+                )
+                .await
+                {
+                    AiJokeOutcome::Joke(j) => {
+                        send_html(&bot_c, chat_id, thread_id, Some(msg_id), &escape_html(&j))
+                            .await?;
+                    }
+                    AiJokeOutcome::NotConfigured => {
+                        send_html(
+                            &bot_c,
+                            chat_id,
+                            thread_id,
+                            Some(msg_id),
+                            "ИИ-анекдоты пока не настроены (не задан LLM_API_KEY).",
+                        )
+                        .await?;
+                    }
+                    AiJokeOutcome::Cooldown(secs) => {
+                        send_html(
+                            &bot_c,
+                            chat_id,
+                            thread_id,
+                            Some(msg_id),
+                            &format!("Подождите {secs} сек. перед следующим ИИ-анекдотом ⏳"),
+                        )
+                        .await?;
+                    }
+                    AiJokeOutcome::UpstreamError(err) => {
+                        state_c
+                            .metrics
+                            .llm_errors_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        warn!(error = %err, "LLM joke request failed");
+                        send_html(
+                            &bot_c,
+                            chat_id,
+                            thread_id,
+                            Some(msg_id),
+                            "Нейросеть временно не ответила, попробуйте еще раз позже.",
+                        )
+                        .await?;
+                    }
                 }
-                AiJokeOutcome::NotConfigured => {
-                    send_html(
-                        bot,
-                        chat_id,
-                        thread_id,
-                        Some(msg.id),
-                        "ИИ-анекдоты пока не настроены (не задан LLM_API_KEY).",
-                    )
-                    .await?;
-                }
-                AiJokeOutcome::Cooldown(secs) => {
-                    send_html(
-                        bot,
-                        chat_id,
-                        thread_id,
-                        Some(msg.id),
-                        &format!("Подождите {secs} сек. перед следующим ИИ-анекдотом ⏳"),
-                    )
-                    .await?;
-                }
-                AiJokeOutcome::UpstreamError(err) => {
-                    state
-                        .metrics
-                        .llm_errors_total
-                        .fetch_add(1, Ordering::Relaxed);
-                    warn!(error = %err, "LLM joke request failed");
-                    send_html(
-                        bot,
-                        chat_id,
-                        thread_id,
-                        Some(msg.id),
-                        "Нейросеть временно не ответила, попробуйте еще раз позже.",
-                    )
-                    .await?;
-                }
-            }
+                Ok(())
+            });
         }
         BotCommand::Gif | BotCommand::Gfi => {
             if !is_group {
                 return Ok(());
             }
-            if !media_pool::is_gif_enabled(state.db.pool(), chat_id.0).await? {
+            if !get_cached_gif_enabled(state, chat_id.0).await? {
                 send_html(
                     bot,
                     chat_id,
@@ -865,59 +1035,66 @@ async fn dispatch_command(
             }
             let approved_only = matches!(cmd, BotCommand::Gif);
             let count = parse_batch_count(args);
-            let pool_scope = (!state.cfg.storage.is_global_media_pool()).then_some(chat_id.0);
-            let items =
-                media_pool::fetch_gifs(state.db.pool(), pool_scope, approved_only, count).await?;
-            if items.is_empty() {
-                let empty_msg = if approved_only {
-                    "Одобренных гифок пока нет. Используйте /gfi и оцените понравившиеся ответом «+»."
-                } else {
-                    "Непросмотренных гифок пока нет — отправьте пару GIF в чат, и пул начнет наполняться!"
-                };
-                send_html(bot, chat_id, thread_id, Some(msg.id), empty_msg).await?;
-                return Ok(());
-            }
-            // Send sequentially (Telegram Bot API forbids animations in sendMediaGroup) with gentle pacing
-            for (idx, item) in items.iter().enumerate() {
-                if idx > 0 {
-                    tokio::time::sleep(Duration::from_millis(220)).await;
+            let bot_c = bot.clone();
+            let state_c = state.clone();
+            let msg_id = msg.id;
+            spawn_heavy_command(state, chat_id.0, msg_id.0, async move {
+                let pool_scope = (!state_c.cfg.storage.is_global_media_pool()).then_some(chat_id.0);
+                let items =
+                    media_pool::fetch_gifs(state_c.db.pool(), pool_scope, approved_only, count)
+                        .await?;
+                if items.is_empty() {
+                    let empty_msg = if approved_only {
+                        "Одобренных гифок пока нет. Используйте /gfi и оцените понравившиеся ответом «+»."
+                    } else {
+                        "Непросмотренных гифок пока нет — отправьте пару GIF в чат, и пул начнет наполняться!"
+                    };
+                    send_html(&bot_c, chat_id, thread_id, Some(msg_id), empty_msg).await?;
+                    return Ok(());
                 }
-                let mut req = bot.send_animation(
-                    chat_id,
-                    InputFile::file_id(teloxide::types::FileId(item.file_id.clone())),
-                );
-                if let Some(tid) = thread_id {
-                    req = req.message_thread_id(tid);
-                }
-                if idx == 0 {
-                    req = req.reply_parameters(
-                        ReplyParameters::new(msg.id).allow_sending_without_reply(),
-                    );
-                }
-                let sent = match req.await {
-                    Ok(m) => Some(m),
-                    Err(err) if thread_id.is_some() && is_thread_not_found(&err) => bot
-                        .send_animation(
-                            chat_id,
-                            InputFile::file_id(teloxide::types::FileId(item.file_id.clone())),
-                        )
-                        .await
-                        .ok(),
-                    Err(err) => {
-                        debug!(error = %err, media_id = item.id, "failed to send gif from pool");
-                        None
+                // Send sequentially (Telegram Bot API forbids animations in sendMediaGroup) with gentle pacing
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        tokio::time::sleep(Duration::from_millis(220)).await;
                     }
-                };
-                if let Some(m) = sent {
-                    let _ = media_pool::record_bot_sent_media(
-                        state.db.pool(),
-                        chat_id.0,
-                        m.id.0,
-                        item.id,
-                    )
-                    .await;
+                    let mut req = bot_c.send_animation(
+                        chat_id,
+                        InputFile::file_id(teloxide::types::FileId(item.file_id.clone())),
+                    );
+                    if let Some(tid) = thread_id {
+                        req = req.message_thread_id(tid);
+                    }
+                    if idx == 0 {
+                        req = req.reply_parameters(
+                            ReplyParameters::new(msg_id).allow_sending_without_reply(),
+                        );
+                    }
+                    let sent = match req.await {
+                        Ok(m) => Some(m),
+                        Err(err) if thread_id.is_some() && is_thread_not_found(&err) => bot_c
+                            .send_animation(
+                                chat_id,
+                                InputFile::file_id(teloxide::types::FileId(item.file_id.clone())),
+                            )
+                            .await
+                            .ok(),
+                        Err(err) => {
+                            debug!(error = %err, media_id = item.id, "failed to send gif from pool");
+                            None
+                        }
+                    };
+                    if let Some(m) = sent {
+                        let _ = media_pool::record_bot_sent_media(
+                            state_c.db.pool(),
+                            chat_id.0,
+                            m.id.0,
+                            item.id,
+                        )
+                        .await;
+                    }
                 }
-            }
+                Ok(())
+            });
         }
         BotCommand::GifOff => {
             if !is_group {
@@ -935,6 +1112,7 @@ async fn dispatch_command(
                 return Ok(());
             }
             let enabled = media_pool::toggle_gif_enabled(state.db.pool(), chat_id.0).await?;
+            state.gif_enabled.insert(chat_id.0, enabled);
             let reply = if enabled {
                 "Гифки в этом чате снова включены 🎬"
             } else {
@@ -948,58 +1126,76 @@ async fn dispatch_command(
             }
             let frequent = matches!(cmd, BotCommand::Sif);
             let count = parse_batch_count(args);
-            let pool_scope = (!state.cfg.storage.is_global_media_pool()).then_some(chat_id.0);
-            let items =
-                media_pool::fetch_stickers(state.db.pool(), pool_scope, frequent, count).await?;
-            if items.is_empty() {
+            let bot_c = bot.clone();
+            let state_c = state.clone();
+            let msg_id = msg.id;
+            spawn_heavy_command(state, chat_id.0, msg_id.0, async move {
+                let pool_scope = (!state_c.cfg.storage.is_global_media_pool()).then_some(chat_id.0);
+                let items =
+                    media_pool::fetch_stickers(state_c.db.pool(), pool_scope, frequent, count)
+                        .await?;
+                if items.is_empty() {
+                    send_html(
+                        &bot_c,
+                        chat_id,
+                        thread_id,
+                        Some(msg_id),
+                        "Подходящих стикеров в пуле пока нет — отправляйте стикеры в чат!",
+                    )
+                    .await?;
+                    return Ok(());
+                }
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        tokio::time::sleep(Duration::from_millis(220)).await;
+                    }
+                    let mut req = bot_c.send_sticker(
+                        chat_id,
+                        InputFile::file_id(teloxide::types::FileId(item.file_id.clone())),
+                    );
+                    if let Some(tid) = thread_id {
+                        req = req.message_thread_id(tid);
+                    }
+                    let sent = match req.await {
+                        Ok(m) => Some(m),
+                        Err(err) if thread_id.is_some() && is_thread_not_found(&err) => bot_c
+                            .send_sticker(
+                                chat_id,
+                                InputFile::file_id(teloxide::types::FileId(item.file_id.clone())),
+                            )
+                            .await
+                            .ok(),
+                        Err(err) => {
+                            debug!(error = %err, media_id = item.id, "failed to send sticker from pool");
+                            None
+                        }
+                    };
+                    if let Some(m) = sent {
+                        let _ = media_pool::record_bot_sent_media(
+                            state_c.db.pool(),
+                            chat_id.0,
+                            m.id.0,
+                            item.id,
+                        )
+                        .await;
+                    }
+                }
+                Ok(())
+            });
+        }
+        BotCommand::Rule => {
+            if is_group {
                 send_html(
                     bot,
                     chat_id,
                     thread_id,
                     Some(msg.id),
-                    "Подходящих стикеров в пуле пока нет — отправляйте стикеры в чат!",
+                    "Команда /rule работает только в личном чате с ботом.",
                 )
                 .await?;
                 return Ok(());
             }
-            for (idx, item) in items.iter().enumerate() {
-                if idx > 0 {
-                    tokio::time::sleep(Duration::from_millis(220)).await;
-                }
-                let mut req = bot.send_sticker(
-                    chat_id,
-                    InputFile::file_id(teloxide::types::FileId(item.file_id.clone())),
-                );
-                if let Some(tid) = thread_id {
-                    req = req.message_thread_id(tid);
-                }
-                let sent = match req.await {
-                    Ok(m) => Some(m),
-                    Err(err) if thread_id.is_some() && is_thread_not_found(&err) => bot
-                        .send_sticker(
-                            chat_id,
-                            InputFile::file_id(teloxide::types::FileId(item.file_id.clone())),
-                        )
-                        .await
-                        .ok(),
-                    Err(err) => {
-                        debug!(error = %err, media_id = item.id, "failed to send sticker from pool");
-                        None
-                    }
-                };
-                if let Some(m) = sent {
-                    let _ = media_pool::record_bot_sent_media(
-                        state.db.pool(),
-                        chat_id.0,
-                        m.id.0,
-                        item.id,
-                    )
-                    .await;
-                }
-            }
-        }
-        BotCommand::Rule => {
-            let Some(dir) = state.cfg.storage.rule_audio_dir.as_ref() else {
+            let Some(dir) = state.cfg.storage.rule_audio_dir.clone() else {
                 send_html(
                     bot,
                     chat_id,
@@ -1013,75 +1209,100 @@ async fn dispatch_command(
             let Some(user) = msg.from.as_ref() else {
                 return Ok(());
             };
-            let mut files = Vec::new();
-            if let Ok(mut rd) = tokio::fs::read_dir(dir).await {
-                while let Ok(Some(entry)) = rd.next_entry().await {
-                    // Reject symlinks and subdirectories so RULE_AUDIO_DIR cannot escape its root
-                    let Ok(ft) = entry.file_type().await else {
-                        continue;
-                    };
-                    if !ft.is_file() {
-                        continue;
-                    }
-                    if let Some(name) = entry.file_name().to_str() {
-                        let lower = name.to_lowercase();
-                        if lower.ends_with(".mp3")
-                            || lower.ends_with(".ogg")
-                            || lower.ends_with(".m4a")
-                        {
-                            files.push(name.to_owned());
+            let uid = user.id.0 as i64;
+            let bot_c = bot.clone();
+            let state_c = state.clone();
+            let msg_id = msg.id;
+            spawn_heavy_command(state, chat_id.0, msg_id.0, async move {
+                send_chat_action(&bot_c, chat_id, thread_id, ChatAction::UploadVoice).await;
+                let mut files = Vec::new();
+                if let Ok(mut rd) = tokio::fs::read_dir(&dir).await {
+                    while let Ok(Some(entry)) = rd.next_entry().await {
+                        // Reject symlinks and subdirectories so RULE_AUDIO_DIR cannot escape its root
+                        let Ok(ft) = entry.file_type().await else {
+                            continue;
+                        };
+                        if !ft.is_file() {
+                            continue;
+                        }
+                        if let Some(name) = entry.file_name().to_str() {
+                            let lower = name.to_lowercase();
+                            if lower.ends_with(".mp3")
+                                || lower.ends_with(".ogg")
+                                || lower.ends_with(".m4a")
+                            {
+                                files.push(name.to_owned());
+                            }
                         }
                     }
                 }
-            }
-            files.sort();
-            match media_pool::find_next_unseen_rule_episode(
-                state.db.pool(),
-                user.id.0 as i64,
-                &files,
-            )
-            .await?
-            {
-                Some(filename) => {
-                    let full_path = dir.join(&filename);
-                    let mut req = bot.send_audio(chat_id, InputFile::file(full_path.clone()));
-                    if let Some(tid) = thread_id {
-                        req = req.message_thread_id(tid);
-                    }
-                    match req.await {
-                        Ok(_) => {}
-                        Err(err) if thread_id.is_some() && is_thread_not_found(&err) => {
-                            bot.send_audio(chat_id, InputFile::file(full_path)).await?;
+                files.sort();
+                match media_pool::find_next_unseen_rule_episode(state_c.db.pool(), uid, &files)
+                    .await?
+                {
+                    Some(filename) => {
+                        let full_path = dir.join(&filename);
+                        let mut req = bot_c.send_audio(chat_id, InputFile::file(full_path.clone()));
+                        if let Some(tid) = thread_id {
+                            req = req.message_thread_id(tid);
                         }
-                        Err(err) => return Err(err.into()),
+                        match req.await {
+                            Ok(_) => {}
+                            Err(err) if thread_id.is_some() && is_thread_not_found(&err) => {
+                                bot_c
+                                    .send_audio(chat_id, InputFile::file(full_path))
+                                    .await?;
+                            }
+                            Err(err) => return Err(err.into()),
+                        }
+                        media_pool::mark_rule_episode_sent(state_c.db.pool(), uid, &filename)
+                            .await?;
                     }
-                    media_pool::mark_rule_episode_sent(
-                        state.db.pool(),
-                        user.id.0 as i64,
-                        &filename,
-                    )
-                    .await?;
+                    None => {
+                        send_html(
+                            &bot_c,
+                            chat_id,
+                            thread_id,
+                            Some(msg_id),
+                            "Вы уже прослушали все доступные выпуски «Говорим по-русски» (или каталог пуст).",
+                        )
+                        .await?;
+                    }
                 }
-                None => {
-                    send_html(
-                        bot,
-                        chat_id,
-                        thread_id,
-                        Some(msg.id),
-                        "Вы уже прослушали все доступные выпуски «Говорим по-русски» (или каталог пуст).",
-                    )
-                    .await?;
-                }
-            }
+                Ok(())
+            });
         }
         BotCommand::Quote => {
-            handle_quote_command(bot, state, msg, args).await?;
+            let bot_c = bot.clone();
+            let state_c = state.clone();
+            let msg_c = msg.clone();
+            let args_c = args.to_owned();
+            spawn_heavy_command(state, chat_id.0, msg.id.0, async move {
+                if msg_c.reply_to_message().is_some() {
+                    send_chat_action(&bot_c, chat_id, thread_id, ChatAction::UploadPhoto).await;
+                }
+                handle_quote_command(&bot_c, &state_c, &msg_c, &args_c).await
+            });
         }
         BotCommand::QuoteSave => {
-            handle_quote_save(bot, state, msg, args).await?;
+            let bot_c = bot.clone();
+            let state_c = state.clone();
+            let msg_c = msg.clone();
+            let args_c = args.to_owned();
+            spawn_heavy_command(state, chat_id.0, msg.id.0, async move {
+                if msg_c.reply_to_message().is_some() {
+                    send_chat_action(&bot_c, chat_id, thread_id, ChatAction::UploadPhoto).await;
+                }
+                handle_quote_save(&bot_c, &state_c, &msg_c, &args_c).await
+            });
         }
         BotCommand::QuoteDelete => {
-            handle_quote_delete(bot, state, msg).await?;
+            let bot_c = bot.clone();
+            let state_c = state.clone();
+            let msg_c = msg.clone();
+            spawn_heavy_command(state, chat_id.0, msg.id.0, async move {
+                handle_quote_delete(&bot_c, &state_c, &msg_c).await
+            });
         }
         BotCommand::QuoteSettings => {
             handle_qsettings_command(bot, state, msg).await?;
@@ -1091,7 +1312,7 @@ async fn dispatch_command(
     Ok(())
 }
 
-async fn handle_me_command(bot: &Bot, state: &AppState, msg: &Message) -> AppResult<()> {
+async fn handle_me_command(bot: &AppBot, state: &AppState, msg: &Message) -> AppResult<()> {
     let chat_id = msg.chat.id;
     let thread_id = msg.thread_id;
     let Some(user) = msg.from.as_ref() else {
@@ -1124,7 +1345,7 @@ async fn handle_me_command(bot: &Bot, state: &AppState, msg: &Message) -> AppRes
 }
 
 async fn handle_toxic_nomination(
-    bot: &Bot,
+    bot: &AppBot,
     state: &AppState,
     msg: &Message,
     actor: &teloxide::types::User,
@@ -1148,6 +1369,26 @@ async fn handle_toxic_nomination(
         .metrics
         .toxic_events_total
         .fetch_add(1, Ordering::Relaxed);
+
+    match &outcome {
+        toxic::ToxicNominationOutcome::SelfNominated { .. }
+        | toxic::ToxicNominationOutcome::Backfired { .. } => {
+            state
+                .toxic_holders
+                .insert(msg.chat.id.0, Some(actor.id.0 as i64));
+        }
+        toxic::ToxicNominationOutcome::Assigned { target_id }
+        | toxic::ToxicNominationOutcome::Stolen { target_id, .. }
+        | toxic::ToxicNominationOutcome::TargetIsAlreadyToxic { target_id } => {
+            state.toxic_holders.insert(msg.chat.id.0, Some(*target_id));
+        }
+        toxic::ToxicNominationOutcome::ActorIsAlreadyToxic => {
+            state
+                .toxic_holders
+                .insert(msg.chat.id.0, Some(actor.id.0 as i64));
+        }
+        toxic::ToxicNominationOutcome::Cooldown { .. } => {}
+    }
 
     let prev_mention = match &outcome {
         toxic::ToxicNominationOutcome::Stolen { prev_toxic_id, .. } => {

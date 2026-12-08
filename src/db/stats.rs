@@ -3,6 +3,7 @@ use std::collections::BTreeMap;
 use chrono::{DateTime, Utc};
 use sqlx::{FromRow, PgPool};
 
+use crate::db::archive::NewMessage;
 use crate::error::AppResult;
 
 #[derive(Debug, Clone, Default)]
@@ -66,6 +67,145 @@ pub struct UserGlobalStatSummary {
     pub lexicon_size: i64,
     pub common_chats: i64,
     pub top_words: Vec<WordCount>,
+}
+
+/// Atomically archives a message and updates analytics counters + word stats in a single
+/// round-trip multi-CTE under `SET LOCAL synchronous_commit = off`.
+/// Returns `true` if the message was newly inserted, `false` on redelivery duplicate.
+pub async fn ingest_message_and_analytics(
+    pool: &PgPool,
+    msg: &NewMessage<'_>,
+    user_id_for_stats: Option<i64>,
+    inc: &CounterIncrement,
+    tokens: &BTreeMap<String, i64>,
+) -> AppResult<bool> {
+    let photo = i64::from(inc.media_type == "photo");
+    let video = i64::from(inc.media_type == "video");
+    let voice = i64::from(inc.media_type == "voice");
+    let video_note = i64::from(inc.media_type == "video_note");
+    let sticker = i64::from(inc.media_type == "sticker");
+    let gif = i64::from(inc.media_type == "animation");
+    let doc = i64::from(inc.media_type == "document" || inc.media_type == "audio");
+    let cmd = i64::from(inc.is_command);
+    let reply = i64::from(inc.is_reply);
+    let forward = i64::from(inc.is_forward);
+
+    // BTreeMap guarantees sorted key order across all concurrent transactions -> prevents PG 40P01 deadlocks.
+    let words: Vec<&str> = tokens.keys().map(String::as_str).collect();
+    let counts: Vec<i64> = tokens.values().copied().collect();
+
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL synchronous_commit = off")
+        .execute(&mut *tx)
+        .await?;
+
+    let inserted = sqlx::query_scalar::<_, bool>(
+        r#"
+        WITH ins AS (
+            INSERT INTO messages (
+                chat_id, message_id, message_thread_id, user_id, sender_chat_id,
+                sender_name_cache, reply_to_message_id, forward_origin, text,
+                entities, media_type, file_id, file_unique_id, is_topic_message, created_at
+            )
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+            ON CONFLICT (chat_id, message_id) DO NOTHING
+            RETURNING 1
+        ),
+        ucc AS (
+            INSERT INTO user_chat_counters (
+                chat_id, user_id, msg_count, word_count, char_count, emoji_count, command_count,
+                photo_count, video_count, voice_count, video_note_count, sticker_count, gif_count,
+                doc_count, reply_count, forward_count, last_msg_at
+            )
+            SELECT
+                $1, $16, 1, $17, $18, $19, $20,
+                $21, $22, $23, $24, $25, $26,
+                $27, $28, $29, $15
+            WHERE EXISTS (SELECT 1 FROM ins) AND $16::BIGINT IS NOT NULL
+            ON CONFLICT (chat_id, user_id) DO UPDATE SET
+                msg_count = user_chat_counters.msg_count + 1,
+                word_count = user_chat_counters.word_count + EXCLUDED.word_count,
+                char_count = user_chat_counters.char_count + EXCLUDED.char_count,
+                emoji_count = user_chat_counters.emoji_count + EXCLUDED.emoji_count,
+                command_count = user_chat_counters.command_count + EXCLUDED.command_count,
+                photo_count = user_chat_counters.photo_count + EXCLUDED.photo_count,
+                video_count = user_chat_counters.video_count + EXCLUDED.video_count,
+                voice_count = user_chat_counters.voice_count + EXCLUDED.voice_count,
+                video_note_count = user_chat_counters.video_note_count + EXCLUDED.video_note_count,
+                sticker_count = user_chat_counters.sticker_count + EXCLUDED.sticker_count,
+                gif_count = user_chat_counters.gif_count + EXCLUDED.gif_count,
+                doc_count = user_chat_counters.doc_count + EXCLUDED.doc_count,
+                reply_count = user_chat_counters.reply_count + EXCLUDED.reply_count,
+                forward_count = user_chat_counters.forward_count + EXCLUDED.forward_count,
+                last_msg_at = GREATEST(user_chat_counters.last_msg_at, EXCLUDED.last_msg_at)
+        ),
+        ws AS (
+            INSERT INTO word_stats (chat_id, user_id, word, cnt, last_used_at)
+            SELECT $1, $16, t.w, t.c, $15
+            FROM UNNEST($30::text[], $31::bigint[]) AS t(w, c)
+            WHERE EXISTS (SELECT 1 FROM ins) AND $16::BIGINT IS NOT NULL
+            ORDER BY t.w
+            ON CONFLICT (chat_id, user_id, word) DO UPDATE SET
+                cnt = word_stats.cnt + EXCLUDED.cnt,
+                last_used_at = GREATEST(word_stats.last_used_at, EXCLUDED.last_used_at)
+        ),
+        cws AS (
+            INSERT INTO chat_word_stats (chat_id, word, cnt)
+            SELECT $1, t.w, t.c
+            FROM UNNEST($30::text[], $31::bigint[]) AS t(w, c)
+            WHERE EXISTS (SELECT 1 FROM ins) AND $16::BIGINT IS NOT NULL
+            ORDER BY t.w
+            ON CONFLICT (chat_id, word) DO UPDATE SET
+                cnt = chat_word_stats.cnt + EXCLUDED.cnt
+        ),
+        uws AS (
+            INSERT INTO user_word_stats (user_id, word, cnt)
+            SELECT $16, t.w, t.c
+            FROM UNNEST($30::text[], $31::bigint[]) AS t(w, c)
+            WHERE EXISTS (SELECT 1 FROM ins) AND $16::BIGINT IS NOT NULL
+            ORDER BY t.w
+            ON CONFLICT (user_id, word) DO UPDATE SET
+                cnt = user_word_stats.cnt + EXCLUDED.cnt
+        )
+        SELECT EXISTS (SELECT 1 FROM ins)
+        "#,
+    )
+    .bind(msg.chat_id)
+    .bind(msg.message_id)
+    .bind(msg.message_thread_id)
+    .bind(msg.user_id)
+    .bind(msg.sender_chat_id)
+    .bind(msg.sender_name_cache)
+    .bind(msg.reply_to_message_id)
+    .bind(&msg.forward_origin)
+    .bind(msg.text)
+    .bind(&msg.entities)
+    .bind(msg.media_type)
+    .bind(msg.file_id)
+    .bind(msg.file_unique_id)
+    .bind(msg.is_topic_message)
+    .bind(msg.created_at)
+    .bind(user_id_for_stats)
+    .bind(inc.word_count)
+    .bind(inc.char_count)
+    .bind(inc.emoji_count)
+    .bind(cmd)
+    .bind(photo)
+    .bind(video)
+    .bind(voice)
+    .bind(video_note)
+    .bind(sticker)
+    .bind(gif)
+    .bind(doc)
+    .bind(reply)
+    .bind(forward)
+    .bind(&words)
+    .bind(&counts)
+    .fetch_one(&mut *tx)
+    .await?;
+
+    tx.commit().await?;
+    Ok(inserted)
 }
 
 pub async fn record_message_analytics(
@@ -135,19 +275,37 @@ pub async fn record_message_analytics(
     .await?;
 
     if !tokens.is_empty() {
-        // BTreeMap guarantees sorted key order across all concurrent transactions -> prevents PG 40P01 deadlocks.
-        let words: Vec<String> = tokens.keys().cloned().collect();
+        let words: Vec<&str> = tokens.keys().map(String::as_str).collect();
         let counts: Vec<i64> = tokens.values().copied().collect();
 
         sqlx::query(
             r#"
-            INSERT INTO word_stats (chat_id, user_id, word, cnt, last_used_at)
-            SELECT $1, $2, t.w, t.c, $5
-            FROM UNNEST($3::text[], $4::bigint[]) AS t(w, c)
-            ORDER BY t.w
-            ON CONFLICT (chat_id, user_id, word) DO UPDATE SET
-                cnt = word_stats.cnt + EXCLUDED.cnt,
-                last_used_at = GREATEST(word_stats.last_used_at, EXCLUDED.last_used_at)
+            WITH ws AS (
+                INSERT INTO word_stats (chat_id, user_id, word, cnt, last_used_at)
+                SELECT $1, $2, t.w, t.c, $5
+                FROM UNNEST($3::text[], $4::bigint[]) AS t(w, c)
+                ORDER BY t.w
+                ON CONFLICT (chat_id, user_id, word) DO UPDATE SET
+                    cnt = word_stats.cnt + EXCLUDED.cnt,
+                    last_used_at = GREATEST(word_stats.last_used_at, EXCLUDED.last_used_at)
+            ),
+            cws AS (
+                INSERT INTO chat_word_stats (chat_id, word, cnt)
+                SELECT $1, t.w, t.c
+                FROM UNNEST($3::text[], $4::bigint[]) AS t(w, c)
+                ORDER BY t.w
+                ON CONFLICT (chat_id, word) DO UPDATE SET
+                    cnt = chat_word_stats.cnt + EXCLUDED.cnt
+            ),
+            uws AS (
+                INSERT INTO user_word_stats (user_id, word, cnt)
+                SELECT $2, t.w, t.c
+                FROM UNNEST($3::text[], $4::bigint[]) AS t(w, c)
+                ORDER BY t.w
+                ON CONFLICT (user_id, word) DO UPDATE SET
+                    cnt = user_word_stats.cnt + EXCLUDED.cnt
+            )
+            SELECT 1
             "#,
         )
         .bind(chat_id)
@@ -157,53 +315,6 @@ pub async fn record_message_analytics(
         .bind(msg_time)
         .execute(&mut *tx)
         .await?;
-
-        sqlx::query(
-            r#"
-            INSERT INTO chat_word_stats (chat_id, word, cnt)
-            SELECT $1, t.w, t.c
-            FROM UNNEST($2::text[], $3::bigint[]) AS t(w, c)
-            ORDER BY t.w
-            ON CONFLICT (chat_id, word) DO UPDATE SET
-                cnt = chat_word_stats.cnt + EXCLUDED.cnt
-            "#,
-        )
-        .bind(chat_id)
-        .bind(&words)
-        .bind(&counts)
-        .execute(&mut *tx)
-        .await?;
-
-        sqlx::query(
-            r#"
-            INSERT INTO user_word_stats (user_id, word, cnt)
-            SELECT $1, t.w, t.c
-            FROM UNNEST($2::text[], $3::bigint[]) AS t(w, c)
-            ORDER BY t.w
-            ON CONFLICT (user_id, word) DO UPDATE SET
-                cnt = user_word_stats.cnt + EXCLUDED.cnt
-            "#,
-        )
-        .bind(user_id)
-        .bind(&words)
-        .bind(&counts)
-        .execute(&mut *tx)
-        .await?;
-
-        sqlx::query(
-            r#"
-            INSERT INTO global_word_stats (word, cnt)
-            SELECT t.w, t.c
-            FROM UNNEST($1::text[], $2::bigint[]) AS t(w, c)
-            ORDER BY t.w
-            ON CONFLICT (word) DO UPDATE SET
-                cnt = global_word_stats.cnt + EXCLUDED.cnt
-            "#,
-        )
-        .bind(&words)
-        .bind(&counts)
-        .execute(&mut *tx)
-        .await?;
     }
 
     tx.commit().await?;
@@ -211,7 +322,8 @@ pub async fn record_message_analytics(
 }
 
 #[derive(FromRow)]
-struct ChatTotalsRow {
+struct ChatCombinedRow {
+    title: String,
     msgs: i64,
     stickers: i64,
     gifs: i64,
@@ -219,37 +331,10 @@ struct ChatTotalsRow {
     photos: i64,
     voices: i64,
     files: i64,
-    commands: i64,
+    first_seen: Option<DateTime<Utc>>,
 }
 
-pub async fn get_chat_stats(pool: &PgPool, chat_id: i64) -> AppResult<ChatStatSummary> {
-    let title =
-        sqlx::query_scalar::<_, Option<String>>("SELECT title FROM chats WHERE chat_id = $1")
-            .bind(chat_id)
-            .fetch_optional(pool)
-            .await?
-            .flatten()
-            .unwrap_or_else(|| "Этот чат".to_owned());
-
-    let totals = sqlx::query_as::<_, ChatTotalsRow>(
-        r#"
-        SELECT
-            COALESCE(SUM(msg_count), 0)::BIGINT AS msgs,
-            COALESCE(SUM(sticker_count), 0)::BIGINT AS stickers,
-            COALESCE(SUM(gif_count), 0)::BIGINT AS gifs,
-            COALESCE(SUM(video_count + video_note_count), 0)::BIGINT AS videos,
-            COALESCE(SUM(photo_count), 0)::BIGINT AS photos,
-            COALESCE(SUM(voice_count), 0)::BIGINT AS voices,
-            COALESCE(SUM(doc_count), 0)::BIGINT AS files,
-            COALESCE(SUM(command_count), 0)::BIGINT AS commands
-        FROM user_chat_counters
-        WHERE chat_id = $1
-        "#,
-    )
-    .bind(chat_id)
-    .fetch_one(pool)
-    .await?;
-
+pub async fn get_chat_activity_rank(pool: &PgPool, chat_id: i64) -> AppResult<i64> {
     let rank = sqlx::query_scalar::<_, i64>(
         r#"
         WITH ranked AS (
@@ -264,30 +349,86 @@ pub async fn get_chat_stats(pool: &PgPool, chat_id: i64) -> AppResult<ChatStatSu
     .bind(chat_id)
     .fetch_one(pool)
     .await?;
+    Ok(rank)
+}
 
-    let first_seen = sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
-        "SELECT COALESCE(MIN(created_at), (SELECT created_at FROM chats WHERE chat_id = $1)) FROM messages WHERE chat_id = $1",
+pub async fn get_chat_stats(pool: &PgPool, chat_id: i64) -> AppResult<ChatStatSummary> {
+    get_chat_stats_with_rank(pool, chat_id, None).await
+}
+
+pub async fn get_chat_stats_with_rank(
+    pool: &PgPool,
+    chat_id: i64,
+    precomputed_rank: Option<i64>,
+) -> AppResult<ChatStatSummary> {
+    let combined_fut = sqlx::query_as::<_, ChatCombinedRow>(
+        r#"
+        SELECT
+            COALESCE((SELECT title FROM chats WHERE chat_id = $1), 'Этот чат') AS title,
+            COALESCE(SUM(msg_count), 0)::BIGINT AS msgs,
+            COALESCE(SUM(sticker_count), 0)::BIGINT AS stickers,
+            COALESCE(SUM(gif_count), 0)::BIGINT AS gifs,
+            COALESCE(SUM(video_count + video_note_count), 0)::BIGINT AS videos,
+            COALESCE(SUM(photo_count), 0)::BIGINT AS photos,
+            COALESCE(SUM(voice_count), 0)::BIGINT AS voices,
+            COALESCE(SUM(doc_count), 0)::BIGINT AS files,
+            COALESCE(
+                (SELECT created_at FROM messages WHERE chat_id = $1 ORDER BY created_at ASC LIMIT 1),
+                (SELECT created_at FROM chats WHERE chat_id = $1)
+            ) AS first_seen
+        FROM user_chat_counters
+        WHERE chat_id = $1
+        "#,
     )
     .bind(chat_id)
-    .fetch_one(pool)
-    .await?;
+    .fetch_one(pool);
 
-    let tracking_days = first_seen
+    let (row, rank) = match precomputed_rank {
+        Some(r) => (combined_fut.await?, r),
+        None => {
+            let (row_res, rank_res) =
+                tokio::join!(combined_fut, get_chat_activity_rank(pool, chat_id));
+            (row_res?, rank_res?)
+        }
+    };
+
+    let tracking_days = row
+        .first_seen
         .map(|ts| ((Utc::now() - ts).num_days()).max(1))
         .unwrap_or(1);
 
     Ok(ChatStatSummary {
-        title,
-        total_messages: totals.msgs,
-        stickers: totals.stickers,
-        gifs: totals.gifs,
-        videos: totals.videos,
-        photos: totals.photos,
-        voices: totals.voices,
-        files: totals.files,
+        title: row.title,
+        total_messages: row.msgs,
+        stickers: row.stickers,
+        gifs: row.gifs,
+        videos: row.videos,
+        photos: row.photos,
+        voices: row.voices,
+        files: row.files,
         activity_rank: rank,
         tracking_days,
     })
+}
+
+#[derive(FromRow)]
+struct UserAndChatTotalsRow {
+    user_msgs: i64,
+    chat_msgs: i64,
+    user_stickers: i64,
+    chat_stickers: i64,
+    user_gifs: i64,
+    chat_gifs: i64,
+    user_videos: i64,
+    chat_videos: i64,
+    user_photos: i64,
+    chat_photos: i64,
+    user_voices: i64,
+    chat_voices: i64,
+    user_files: i64,
+    chat_files: i64,
+    user_commands: i64,
+    chat_commands: i64,
 }
 
 pub async fn get_user_chat_stats(
@@ -295,58 +436,46 @@ pub async fn get_user_chat_stats(
     chat_id: i64,
     user_id: i64,
 ) -> AppResult<Option<UserChatStatSummary>> {
-    let user = sqlx::query_as::<_, ChatTotalsRow>(
+    let totals = sqlx::query_as::<_, UserAndChatTotalsRow>(
         r#"
         SELECT
-            COALESCE(SUM(msg_count), 0)::BIGINT AS msgs,
-            COALESCE(SUM(sticker_count), 0)::BIGINT AS stickers,
-            COALESCE(SUM(gif_count), 0)::BIGINT AS gifs,
-            COALESCE(SUM(video_count + video_note_count), 0)::BIGINT AS videos,
-            COALESCE(SUM(photo_count), 0)::BIGINT AS photos,
-            COALESCE(SUM(voice_count), 0)::BIGINT AS voices,
-            COALESCE(SUM(doc_count), 0)::BIGINT AS files,
-            COALESCE(SUM(command_count), 0)::BIGINT AS commands
-        FROM user_chat_counters
-        WHERE chat_id = $1 AND user_id = $2
-        "#,
-    )
-    .bind(chat_id)
-    .bind(user_id)
-    .fetch_one(pool)
-    .await?;
-
-    if user.msgs == 0 {
-        return Ok(None);
-    }
-
-    let chat = sqlx::query_as::<_, ChatTotalsRow>(
-        r#"
-        SELECT
-            COALESCE(SUM(msg_count), 0)::BIGINT AS msgs,
-            COALESCE(SUM(sticker_count), 0)::BIGINT AS stickers,
-            COALESCE(SUM(gif_count), 0)::BIGINT AS gifs,
-            COALESCE(SUM(video_count + video_note_count), 0)::BIGINT AS videos,
-            COALESCE(SUM(photo_count), 0)::BIGINT AS photos,
-            COALESCE(SUM(voice_count), 0)::BIGINT AS voices,
-            COALESCE(SUM(doc_count), 0)::BIGINT AS files,
-            COALESCE(SUM(command_count), 0)::BIGINT AS commands
+            COALESCE(SUM(msg_count) FILTER (WHERE user_id = $2), 0)::BIGINT AS user_msgs,
+            COALESCE(SUM(msg_count), 0)::BIGINT AS chat_msgs,
+            COALESCE(SUM(sticker_count) FILTER (WHERE user_id = $2), 0)::BIGINT AS user_stickers,
+            COALESCE(SUM(sticker_count), 0)::BIGINT AS chat_stickers,
+            COALESCE(SUM(gif_count) FILTER (WHERE user_id = $2), 0)::BIGINT AS user_gifs,
+            COALESCE(SUM(gif_count), 0)::BIGINT AS chat_gifs,
+            COALESCE(SUM(video_count + video_note_count) FILTER (WHERE user_id = $2), 0)::BIGINT AS user_videos,
+            COALESCE(SUM(video_count + video_note_count), 0)::BIGINT AS chat_videos,
+            COALESCE(SUM(photo_count) FILTER (WHERE user_id = $2), 0)::BIGINT AS user_photos,
+            COALESCE(SUM(photo_count), 0)::BIGINT AS chat_photos,
+            COALESCE(SUM(voice_count) FILTER (WHERE user_id = $2), 0)::BIGINT AS user_voices,
+            COALESCE(SUM(voice_count), 0)::BIGINT AS chat_voices,
+            COALESCE(SUM(doc_count) FILTER (WHERE user_id = $2), 0)::BIGINT AS user_files,
+            COALESCE(SUM(doc_count), 0)::BIGINT AS chat_files,
+            COALESCE(SUM(command_count) FILTER (WHERE user_id = $2), 0)::BIGINT AS user_commands,
+            COALESCE(SUM(command_count), 0)::BIGINT AS chat_commands
         FROM user_chat_counters
         WHERE chat_id = $1
         "#,
     )
     .bind(chat_id)
-    .fetch_one(pool)
-    .await?;
-
-    let lexicon_size = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*)::BIGINT FROM word_stats WHERE chat_id = $1 AND user_id = $2",
-    )
-    .bind(chat_id)
     .bind(user_id)
     .fetch_one(pool)
     .await?;
 
-    let top_words = sqlx::query_as::<_, WordCount>(
+    if totals.user_msgs == 0 {
+        return Ok(None);
+    }
+
+    let lexicon_fut = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*)::BIGINT FROM word_stats WHERE chat_id = $1 AND user_id = $2",
+    )
+    .bind(chat_id)
+    .bind(user_id)
+    .fetch_one(pool);
+
+    let top_words_fut = sqlx::query_as::<_, WordCount>(
         r#"
         SELECT word, cnt
         FROM word_stats
@@ -357,26 +486,27 @@ pub async fn get_user_chat_stats(
     )
     .bind(chat_id)
     .bind(user_id)
-    .fetch_all(pool)
-    .await?;
+    .fetch_all(pool);
+
+    let (lexicon_size, top_words) = tokio::try_join!(lexicon_fut, top_words_fut)?;
 
     Ok(Some(UserChatStatSummary {
-        user_messages: user.msgs,
-        chat_messages: chat.msgs,
-        stickers: user.stickers,
-        chat_stickers: chat.stickers,
-        photos: user.photos,
-        chat_photos: chat.photos,
-        gifs: user.gifs,
-        chat_gifs: chat.gifs,
-        videos: user.videos,
-        chat_videos: chat.videos,
-        voices: user.voices,
-        chat_voices: chat.voices,
-        files: user.files,
-        chat_files: chat.files,
-        commands: user.commands,
-        chat_commands: chat.commands,
+        user_messages: totals.user_msgs,
+        chat_messages: totals.chat_msgs,
+        stickers: totals.user_stickers,
+        chat_stickers: totals.chat_stickers,
+        photos: totals.user_photos,
+        chat_photos: totals.chat_photos,
+        gifs: totals.user_gifs,
+        chat_gifs: totals.chat_gifs,
+        videos: totals.user_videos,
+        chat_videos: totals.chat_videos,
+        voices: totals.user_voices,
+        chat_voices: totals.chat_voices,
+        files: totals.user_files,
+        chat_files: totals.chat_files,
+        commands: totals.user_commands,
+        chat_commands: totals.chat_commands,
         lexicon_size,
         top_words,
     }))
@@ -394,7 +524,7 @@ pub async fn get_user_global_stats(
     pool: &PgPool,
     user_id: i64,
 ) -> AppResult<UserGlobalStatSummary> {
-    let totals = sqlx::query_as::<_, GlobalTotalsRow>(
+    let totals_fut = sqlx::query_as::<_, GlobalTotalsRow>(
         r#"
         SELECT
             COALESCE(SUM(msg_count), 0)::BIGINT AS total_messages,
@@ -406,17 +536,22 @@ pub async fn get_user_global_stats(
         "#,
     )
     .bind(user_id)
-    .fetch_one(pool)
-    .await?;
+    .fetch_one(pool);
 
-    let lexicon_size = sqlx::query_scalar::<_, i64>(
+    let lexicon_fut = sqlx::query_scalar::<_, i64>(
         "SELECT COUNT(*)::BIGINT FROM user_word_stats WHERE user_id = $1",
     )
     .bind(user_id)
-    .fetch_one(pool)
-    .await?;
+    .fetch_one(pool);
 
-    let top_words = get_user_top_words(pool, user_id, 5).await?;
+    let top_words_fut = get_user_top_words(pool, user_id, 5);
+
+    let (totals_res, lexicon_res, top_words_res) =
+        tokio::join!(totals_fut, lexicon_fut, top_words_fut);
+
+    let totals = totals_res?;
+    let lexicon_size = lexicon_res?;
+    let top_words = top_words_res?;
 
     Ok(UserGlobalStatSummary {
         total_messages: totals.total_messages,

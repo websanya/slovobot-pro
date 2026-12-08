@@ -8,14 +8,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Added
 - Multi-workflow GitHub security CI (`ci.yml`, `security.yml`, `deploy.yml`, `dependabot.yml`): 40-char SHA-pinned Actions, digest-pinned Docker base images, native `linux/amd64` + `linux/arm64` zero-QEMU multi-arch OCI builds (`ubuntu-24.04` + `ubuntu-24.04-arm`), `actionlint`, `shellcheck`, `hadolint`, `trivy config` + `trivy image` gate and daily rescan, digest-pinned `BetterLeaks`, `cargo-audit`, `cargo-deny`, digest-pinned `OSV-Scanner`, `CodeQL` (`rust` + `actions`), `Semgrep OSS`, per-arch CycloneDX SBOMs, and protected manual release-gated CD (`compose.prod.yml`).
-- Public-repository governance files (`LICENSE`, `SECURITY.md`, `CHANGELOG.md`).
-- Per-chat media pool isolation (`MEDIA_POOL_SCOPE=chat` default).
-- Graceful `SIGTERM`/`SIGINT` shutdown draining Telegram long-polling updates, `/healthz`/`/metrics` HTTP server, and PostgreSQL pool cleanly (`stop_grace_period: 15s`).
+- Public-repository governance files (`LICENSE`, `SECURITY.md`, `CHANGELOG.md`) and full user/admin/roadmap documentation with editable `draw.io` architecture diagrams.
+- Per-chat media pool isolation (`MEDIA_POOL_SCOPE=chat` default) backed by composite `UNIQUE (source_chat_id, file_unique_id)` (`migrations/0002_perf_and_isolation.sql`).
+- Global Telegram outbound rate-limiting (`teloxide` `Throttle<Bot>`), UTF-16-safe 4096-char HTML message splitting, `ChatAction` feedback, and `TaskTracker` heavy-command offloading with graceful `SIGTERM`/`SIGINT` draining (`stop_grace_period: 30s`) including DM forward batch flushing and periodic 24h GC (`bot_sent_media` + disk cache).
 
 ### Changed
-- Upgraded container base images to Debian 13 Trixie (`rust:1-trixie` + `debian:trixie-slim`) with BuildKit Cargo cache mounts and PostgreSQL 19 (`postgres:19-alpine`, `/var/lib/postgresql` volume layout).
+- Migrated production runtime container from `debian:trixie-slim` to `gcr.io/distroless/cc-debian13:nonroot` with `cargo-auditable` ELF dependency embedding, BuildKit `/build/target` cache mounts, and 10 curated static TTF fonts (`FONT_DIR=/usr/share/fonts/slovobot`, 4.1 MB).
+- Hardened and tuned `postgres:19-alpine` (`read_only: true`, `tmpfs` on `/tmp` and `/var/run/postgresql`, `io_method=worker`, `wal_compression=zstd`, 512m cgroup memory tuning) and migrated message ingestion to a single-RTT idempotent multi-CTE transaction with `SET LOCAL synchronous_commit = off`, HOT `fillfactor` tuning, `WITH RECURSIVE` `/🔥` thread resolution, `O(1)` `anek` LRU + `UNNEST`, and indexed `rand_key` media selection.
+- Upgraded runtime allocator to `mimalloc`, enabled `reqwest` HTTP/2 multiplexing and TCP/pool tuning, added bounded `moka`/`DashSet` caches (dirty-checked chat/user upserts, `active_nofuck`, triggers, toxic holders, chat ranks), and optimized `profanity.rs`/`text.rs`/`jokes.rs` allocations.
+- Upgraded quote rendering pipeline with a lock-free `(FontSystem, SwashCache)` worker pool, `fast_image_resize` SIMD zero-copy cropping and resizing, fixed-point alpha LUTs, smart photo/text WebP encoding, byte-weighted 24 MiB RAM asset cache with pre-downscaled avatars/custom emojis, and batched concurrent bubble hydration.
+- Fixed `/q r` single-message reply lookup, Forum General-topic `/q N` isolation, DM forward batching debounce race, `/qs` concurrent creation and broken/full pack auto-rotation, and DM-only `/rule` enforcement.
 - Switched TLS cryptography provider from `ring` to `aws-lc-rs` (with post-quantum `X25519MLKEM768` support) and upgraded `toml` to `1.2` and `sha2` to `0.11`.
-- Replaced per-render `FontSystem::new()` with a shared `OnceLock<Mutex<FontSystem>>` singleton, switched cached quote images to zero-copy `Arc<RgbaImage>`, deduplicated/cached resized inline emoji pixmaps, migrated LLM cooldowns to bounded `moka::sync::Cache`, added 24h avatar refresh TTL, and added startup stale disk cache pruning.
 
 ### Security
 - Enforced fail-closed admin authorization across all group admin commands (`/rating_switch`, `/rating_commands`, `/gif_off`, `/qd`, `/qsettings`) and prevented forwarded-keyboard cross-chat/DM tampering in `/qsettings` callbacks.

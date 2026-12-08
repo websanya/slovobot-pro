@@ -17,39 +17,53 @@ pub fn hash_joke(body: &str) -> String {
 }
 
 pub async fn store_jokes(pool: &PgPool, jokes: &[(String, Option<String>)]) -> AppResult<usize> {
-    let mut inserted = 0usize;
+    if jokes.is_empty() {
+        return Ok(0);
+    }
+
+    let mut hashes = Vec::with_capacity(jokes.len());
+    let mut bodies = Vec::with_capacity(jokes.len());
+    let mut urls: Vec<Option<&str>> = Vec::with_capacity(jokes.len());
+
     for (body, url) in jokes {
         let trimmed = body.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let digest = hash_joke(trimmed);
-        let res = sqlx::query(
-            r#"
-            INSERT INTO anek_cache (content_hash, body, source_url)
-            VALUES ($1, $2, $3)
-            ON CONFLICT (content_hash) DO NOTHING
-            "#,
-        )
-        .bind(&digest)
-        .bind(trimmed)
-        .bind(url.as_deref())
-        .execute(pool)
-        .await?;
-        if res.rows_affected() > 0 {
-            inserted += 1;
-        }
+        hashes.push(hash_joke(trimmed));
+        bodies.push(trimmed);
+        urls.push(url.as_deref());
     }
-    Ok(inserted)
+
+    if hashes.is_empty() {
+        return Ok(0);
+    }
+
+    let res = sqlx::query(
+        r#"
+        INSERT INTO anek_cache (content_hash, body, source_url)
+        SELECT h, b, u
+        FROM UNNEST($1::text[], $2::text[], $3::text[]) AS t(h, b, u)
+        ON CONFLICT (content_hash) DO NOTHING
+        "#,
+    )
+    .bind(&hashes)
+    .bind(&bodies)
+    .bind(&urls)
+    .execute(pool)
+    .await?;
+
+    Ok(res.rows_affected() as usize)
 }
 
 pub async fn pop_lru_joke(pool: &PgPool) -> AppResult<Option<CachedJoke>> {
     let mut tx = pool.begin().await?;
+    // Pure idx_anek_lru index lookup (O(1) without RANDOM() full sort)
     let joke = sqlx::query_as::<_, CachedJoke>(
         r#"
         SELECT id, body, source_url
         FROM anek_cache
-        ORDER BY serve_count ASC, last_served_at ASC NULLS FIRST, RANDOM()
+        ORDER BY serve_count ASC, last_served_at ASC NULLS FIRST, id ASC
         LIMIT 1
         FOR UPDATE SKIP LOCKED
         "#,

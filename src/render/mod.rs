@@ -123,7 +123,8 @@ pub fn render_sync(job: &QuoteRenderJob) -> AppResult<RenderedQuote> {
             })
         }
         QuoteOutputFormat::WebpSticker { exact_512_edge } => {
-            let (bytes, w, h) = encode::encode_webp_sticker(&rgba, exact_512_edge)?;
+            let has_photo = job.messages.iter().any(|m| m.media_rgba.is_some());
+            let (bytes, w, h) = encode::encode_webp_sticker(&rgba, exact_512_edge, has_photo)?;
             Ok(RenderedQuote {
                 bytes,
                 width: w,

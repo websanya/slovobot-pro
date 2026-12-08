@@ -5,6 +5,7 @@ use sqlx::postgres::PgPoolOptions;
 
 use slovobot_pro::config::{ReputationConfig, ToxicConfig};
 use slovobot_pro::db::Database;
+use slovobot_pro::db::anek;
 use slovobot_pro::db::archive::{self, NewMessage};
 use slovobot_pro::db::media_pool;
 use slovobot_pro::db::nofuck::{self, ChallengeStartOutcome};
@@ -106,8 +107,9 @@ async fn full_postgres_integration_suite() {
         .execute(pool)
         .await
         .unwrap();
-    sqlx::query("DELETE FROM media_pool WHERE source_chat_id = $1")
+    sqlx::query("DELETE FROM media_pool WHERE source_chat_id IN ($1, $2)")
         .bind(chat_id)
+        .bind(chat_id - 1)
         .execute(pool)
         .await
         .unwrap();
@@ -196,7 +198,7 @@ async fn full_postgres_integration_suite() {
         .unwrap();
     }
 
-    let fwd = archive::get_messages_forward(pool, chat_id, 100, Some(topic_id), 3)
+    let fwd = archive::get_messages_forward(pool, chat_id, 100, true, Some(topic_id), 3)
         .await
         .unwrap();
     assert_eq!(
@@ -204,12 +206,47 @@ async fn full_postgres_integration_suite() {
         vec![100, 101, 102]
     );
 
-    let bwd = archive::get_messages_backward(pool, chat_id, 102, Some(topic_id), 3)
+    let bwd = archive::get_messages_backward(pool, chat_id, 102, true, Some(topic_id), 3)
         .await
         .unwrap();
     assert_eq!(
         bwd.iter().map(|m| m.message_id).collect::<Vec<_>>(),
         vec![100, 101, 102]
+    );
+
+    // Forum General-topic isolation: NULL thread messages must NOT leak named-topic messages
+    archive::insert_message(
+        pool,
+        &NewMessage {
+            chat_id,
+            message_id: 99,
+            message_thread_id: None,
+            user_id: Some(alice),
+            sender_chat_id: None,
+            sender_name_cache: None,
+            reply_to_message_id: None,
+            forward_origin: None,
+            text: Some("Сообщение в General"),
+            entities: None,
+            media_type: "text",
+            file_id: None,
+            file_unique_id: None,
+            is_topic_message: false,
+            created_at: now - Duration::minutes(12),
+        },
+    )
+    .await
+    .unwrap();
+    let general_only = archive::get_messages_forward(pool, chat_id, 99, true, None, 10)
+        .await
+        .unwrap();
+    assert_eq!(
+        general_only
+            .iter()
+            .map(|m| m.message_id)
+            .collect::<Vec<_>>(),
+        vec![99],
+        "Forum General topic /q N must not leak named-topic messages"
     );
 
     let hot = compute_hot_threads_24h(pool, chat_id, now, 10)
@@ -222,6 +259,69 @@ async fn full_postgres_integration_suite() {
     );
     assert_eq!(hot[0].root_message_id, 100);
     assert_eq!(hot[0].reply_count, 2);
+
+    // 2b. Single-RTT atomic idempotent ingestion (duplicate redelivery must not double-count!)
+    let (idem_tokens, idem_wc) = tokenize_words("идемпотентность postgres девятнадцать", 4);
+    let idem_inc = CounterIncrement {
+        word_count: idem_wc,
+        char_count: 35,
+        emoji_count: 0,
+        is_command: false,
+        media_type: "text".to_owned(),
+        is_reply: false,
+        is_forward: false,
+    };
+    let idem_msg = NewMessage {
+        chat_id,
+        message_id: 777,
+        message_thread_id: None,
+        user_id: Some(carol),
+        sender_chat_id: None,
+        sender_name_cache: Some("Каролина"),
+        reply_to_message_id: None,
+        forward_origin: None,
+        text: Some("идемпотентность postgres девятнадцать"),
+        entities: None,
+        media_type: "text",
+        file_id: None,
+        file_unique_id: None,
+        is_topic_message: false,
+        created_at: now,
+    };
+    assert!(
+        db_stats::ingest_message_and_analytics(
+            pool,
+            &idem_msg,
+            Some(carol),
+            &idem_inc,
+            &idem_tokens
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        !db_stats::ingest_message_and_analytics(
+            pool,
+            &idem_msg,
+            Some(carol),
+            &idem_inc,
+            &idem_tokens
+        )
+        .await
+        .unwrap(),
+        "redelivered message must return inserted=false"
+    );
+    let carol_stat = db_stats::get_user_chat_stats(pool, chat_id, carol)
+        .await
+        .unwrap()
+        .expect("carol has stats");
+    assert_eq!(carol_stat.user_messages, 1);
+    assert!(
+        carol_stat
+            .top_words
+            .iter()
+            .any(|w| w.word == "идемпотентность" && w.cnt == 1)
+    );
 
     // 3. Concurrent word rollups (deadlock stress test with overlapping sorted keys)
     let mut handles = Vec::new();
@@ -249,7 +349,7 @@ async fn full_postgres_integration_suite() {
     }
 
     let stat = db_stats::get_chat_stats(pool, chat_id).await.unwrap();
-    assert_eq!(stat.total_messages, 8);
+    assert_eq!(stat.total_messages, 9);
     let alice_me = db_stats::get_user_chat_stats(pool, chat_id, alice)
         .await
         .unwrap()
@@ -392,19 +492,23 @@ async fn full_postgres_integration_suite() {
         None
     );
 
-    // 6. Anti-profanity challenge (/nofuck_challenge)
+    // 6. Anti-profanity challenge (/nofuck_challenge) + startup cache loader
     let nf_start = nofuck::start_or_status(pool, chat_id, alice, now)
         .await
         .unwrap();
     assert!(matches!(nf_start, ChallengeStartOutcome::Started { .. }));
+    let active_pairs = nofuck::load_active_participants(pool).await.unwrap();
+    assert!(active_pairs.contains(&(chat_id, alice)));
     let nf_viol = nofuck::record_violation(pool, chat_id, alice, now + Duration::seconds(3600))
         .await
         .unwrap()
         .expect("active challenge must record violation");
     assert_eq!(nf_viol.streak_secs, 3600);
     assert!(nf_viol.is_new_record);
+    let active_after = nofuck::load_active_participants(pool).await.unwrap();
+    assert!(!active_after.contains(&(chat_id, alice)));
 
-    // 7. GIF & Sticker pool + voting
+    // 7. GIF & Sticker pool + per-chat isolation on identical file_unique_id + voting
     media_pool::index_media(
         pool,
         "gif",
@@ -428,6 +532,26 @@ async fn full_postgres_integration_suite() {
             .iter()
             .any(|g| g.file_unique_id == "uniq_gif_test_1")
     );
+    // Indexing the exact same file_unique_id in another chat must create an independent row
+    media_pool::index_media(
+        pool,
+        "gif",
+        "uniq_gif_test_1",
+        "fid_gif_chat2",
+        chat_id - 1,
+        Some(bob),
+    )
+    .await
+    .unwrap();
+    let other_chat_after = media_pool::fetch_gifs(pool, Some(chat_id - 1), false, 5)
+        .await
+        .unwrap();
+    assert!(
+        other_chat_after
+            .iter()
+            .any(|g| g.file_unique_id == "uniq_gif_test_1" && g.file_id == "fid_gif_chat2")
+    );
+
     let gif_id = unrev
         .iter()
         .find(|g| g.file_unique_id == "uniq_gif_test_1")
@@ -441,6 +565,42 @@ async fn full_postgres_integration_suite() {
         .unwrap()
         .unwrap();
     assert_eq!(vote.new_status, "approved");
+
+    // Chat 2's copy of the same file_unique_id remains unreviewed despite Chat 1 approving it
+    let other_chat_still_unrev = media_pool::fetch_gifs(pool, Some(chat_id - 1), false, 5)
+        .await
+        .unwrap();
+    assert!(
+        other_chat_still_unrev
+            .iter()
+            .any(|g| g.file_unique_id == "uniq_gif_test_1")
+    );
+
+    // Prune helper smoke check
+    let _ = media_pool::prune_old_sent_media(pool, 14).await.unwrap();
+
+    // 7b. Anek UNNEST store + O(1) LRU pop
+    let stored = anek::store_jokes(
+        pool,
+        &[
+            (
+                "Интеграционный тестовый анекдот про компилятор Rust 1".to_owned(),
+                Some("https://www.anekdot.ru/id/999001/".to_owned()),
+            ),
+            (
+                "Интеграционный тестовый анекдот про PostgreSQL 19".to_owned(),
+                Some("https://www.anekdot.ru/id/999002/".to_owned()),
+            ),
+        ],
+    )
+    .await
+    .unwrap();
+    assert!(stored <= 2);
+    let popped = anek::pop_lru_joke(pool)
+        .await
+        .unwrap()
+        .expect("anek cache must return a joke");
+    assert!(!popped.body.is_empty());
 
     // 8. Quote settings persistence
     let mut qs = QuoteSettings::default_for(chat_id, 2.0);
