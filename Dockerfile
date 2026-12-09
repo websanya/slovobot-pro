@@ -5,8 +5,8 @@ FROM rust:1-trixie@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5
 ARG TARGETARCH
 WORKDIR /build
 
-# Build tools (for static libwebp-sys, aws-lc-sys, mimalloc), cargo-auditable (embeds dependency SBOM
-# into the ELF binary), and curated fonts copied selectively into the Distroless runtime image.
+# Build tools (for static musl libwebp-sys, aws-lc-sys, mimalloc), cargo-auditable (embeds dependency
+# SBOM into the ELF binary), and curated fonts copied selectively into Distroless static-debian13.
 # hadolint ignore=DL3008
 RUN apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
@@ -16,8 +16,12 @@ RUN apt-get update \
         cmake \
         fonts-dejavu-core \
         fonts-noto-core \
+        musl-dev \
+        musl-tools \
         pkg-config \
     && rm -rf /var/lib/apt/lists/* \
+    && TARGET_TRIPLE="$(uname -m)-unknown-linux-musl" \
+    && rustup target add "${TARGET_TRIPLE}" \
     && mkdir -p /out/fonts /out/var/lib/slovobot/cache \
     && cp \
         /usr/share/fonts/truetype/noto/NotoSans-Regular.ttf \
@@ -36,11 +40,16 @@ RUN apt-get update \
 COPY Cargo.toml Cargo.lock ./
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,id=slovobot-target-${TARGETARCH},target=/build/target,sharing=locked \
-    mkdir -p src migrations \
+    --mount=type=cache,id=slovobot-musl-target-${TARGETARCH},target=/build/target,sharing=locked \
+    TARGET_TRIPLE="$(uname -m)-unknown-linux-musl" \
+    && mkdir -p src migrations \
     && printf 'fn main() {}\n' > src/main.rs \
     && printf '' > src/lib.rs \
-    && cargo auditable build --release --locked \
+    && CC=musl-gcc \
+       CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
+       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
+       RUSTFLAGS="-C target-feature=+crt-static" \
+       cargo auditable build --release --locked --target "${TARGET_TRIPLE}" \
     && rm -rf src
 
 COPY migrations ./migrations
@@ -49,12 +58,17 @@ COPY src ./src
 # Touch source files so cargo rebuilds the crate after dependency prebuild, then copy binary out of cache mount
 RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
-    --mount=type=cache,id=slovobot-target-${TARGETARCH},target=/build/target,sharing=locked \
-    touch src/lib.rs src/main.rs \
-    && cargo auditable build --release --locked --bin slovobot-pro \
-    && cp /build/target/release/slovobot-pro /out/slovobot-pro
+    --mount=type=cache,id=slovobot-musl-target-${TARGETARCH},target=/build/target,sharing=locked \
+    TARGET_TRIPLE="$(uname -m)-unknown-linux-musl" \
+    && touch src/lib.rs src/main.rs \
+    && CC=musl-gcc \
+       CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
+       CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
+       RUSTFLAGS="-C target-feature=+crt-static" \
+       cargo auditable build --release --locked --target "${TARGET_TRIPLE}" --bin slovobot-pro \
+    && cp "/build/target/${TARGET_TRIPLE}/release/slovobot-pro" /out/slovobot-pro
 
-FROM gcr.io/distroless/cc-debian13:nonroot@sha256:46bae1955087b0be4992274c775bbc94896c664fad4a45c0ab0cbbb6d4cf47ea AS runtime
+FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5 AS runtime
 
 LABEL org.opencontainers.image.source="https://github.com/websanya/slovobot-pro" \
       org.opencontainers.image.description="Rust Telegram bot combining Slovobot analytics, reputation, toxic mechanics, anti-profanity, jokes, media pools, and native QuotLy quote rendering" \

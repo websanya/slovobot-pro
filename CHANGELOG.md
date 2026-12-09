@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-09
+
+### Security
+- Switched production container runtime from `gcr.io/distroless/cc-debian13:nonroot` to `gcr.io/distroless/static-debian13:nonroot` with fully static musl + `mimalloc` builds (`amd64` + `arm64`), eliminating `libc6` (`CVE-2026-136270`) and reducing runtime image size from 87.5 MB to ~40 MB.
+
+### Fixed
+- Scoped `TELEGRAM_PROXY` strictly to the Telegram Bot API client so Twemoji CDN, `anekdot.ru`, and LLM requests continue directly (or via standard `HTTPS_PROXY`/`NO_PROXY`) when using an allowlisted Telegram-only proxy.
+
 ## [0.2.0] - 2026-12-09
 
 ### Added

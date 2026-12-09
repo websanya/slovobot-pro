@@ -55,7 +55,7 @@ Telegram-бот на Rust (`teloxide` + PostgreSQL 19 + нативный рен�
 
 - Логи пишутся в `stdout` в JSON-формате (`LOG_FORMAT=json`) без секретов (под Prometheus / Grafana / Loki).
 - На `127.0.0.1:9095` доступны `/healthz` (проверка `SELECT 1` в PostgreSQL) и `/metrics` (Prometheus).
-- Контейнер собирается на `gcr.io/distroless/cc-debian13:nonroot` (без шелла и пакетного менеджера, с `cargo-auditable` SBOM внутри ELF и 10 шрифтами в `FONT_DIR`). Docker `HEALTHCHECK` выполняется самим бинарником (`slovobot-pro --healthcheck`), контейнер бота запускается под non-root UID `10001:10001` с `read_only: true`, `cap_drop: [ALL]` и `no-new-privileges:true`.
+- Контейнер собирается на `gcr.io/distroless/static-debian13:nonroot` (~40 МБ, статический musl-бинарник с `mimalloc`, без `libc6`, шелла и пакетного менеджера, с `cargo-auditable` SBOM внутри ELF и 10 шрифтами в `FONT_DIR`). Docker `HEALTHCHECK` выполняется самим бинарником (`slovobot-pro --healthcheck`), контейнер бота запускается под non-root UID `10001:10001` с `read_only: true`, `cap_drop: [ALL]` и `no-new-privileges:true`.
 - Политика раскрытия уязвимостей описана в [SECURITY.md](SECURITY.md).
 
 ## Документация и схемы

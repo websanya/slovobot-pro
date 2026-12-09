@@ -128,7 +128,7 @@
 
 ### Первичная подготовка VPS
 
-На целевом сервере не нужны компилятор Rust и исходники: [compose.prod.yml](../compose.prod.yml) тянет готовый multi-arch Distroless-образ (`gcr.io/distroless/cc-debian13:nonroot`, 87,5 МБ, `linux/amd64` или `linux/arm64`, `cargo-auditable` SBOM внутри ELF) из GHCR по неизменяемому `@sha256` дайджесту. Контейнер `postgres:19-alpine` работает в режиме `read_only: true` с `tmpfs` на `/tmp` и `/var/run/postgresql` и преднастроен под `512m` cgroup (`io_method=worker`, `wal_compression=zstd`, `shared_buffers=128MB`, `max_connections=32`).
+На целевом сервере не нужны компилятор Rust и исходники: [compose.prod.yml](../compose.prod.yml) тянет готовый multi-arch Distroless-образ (`gcr.io/distroless/static-debian13:nonroot`, ~40 МБ, статический musl-бинарник с `mimalloc`, `linux/amd64` или `linux/arm64`, `cargo-auditable` SBOM внутри ELF) из GHCR по неизменяемому `@sha256` дайджесту. Контейнер `postgres:19-alpine` работает в режиме `read_only: true` с `tmpfs` на `/tmp` и `/var/run/postgresql` и преднастроен под `512m` cgroup (`io_method=worker`, `wal_compression=zstd`, `shared_buffers=128MB`, `max_connections=32`).
 
 1. Создайте каталог деплоя (по умолчанию `/opt/slovobot-pro`) и файл `.env` с правами `chmod 600 .env`, скопировав поля из [.env.example](../.env.example).
 2. Задайте надежный `POSTGRES_PASSWORD` (только URL-безопасные ASCII-символы) и рабочий `TELOXIDE_TOKEN`.
