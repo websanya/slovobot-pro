@@ -57,6 +57,8 @@ pub struct ArchivedMessage {
     pub media_type: String,
     pub file_id: Option<String>,
     pub file_unique_id: Option<String>,
+    pub media_group_id: Option<String>,
+    pub special_payload: Option<serde_json::Value>,
     pub is_topic_message: bool,
     pub created_at: DateTime<Utc>,
 }
@@ -76,6 +78,8 @@ pub struct NewMessage<'a> {
     pub media_type: &'a str,
     pub file_id: Option<&'a str>,
     pub file_unique_id: Option<&'a str>,
+    pub media_group_id: Option<&'a str>,
+    pub special_payload: Option<serde_json::Value>,
     pub is_topic_message: bool,
     pub created_at: DateTime<Utc>,
 }
@@ -207,13 +211,16 @@ pub async fn insert_message(pool: &PgPool, msg: &NewMessage<'_>) -> AppResult<()
         INSERT INTO messages (
             chat_id, message_id, message_thread_id, user_id, sender_chat_id,
             sender_name_cache, reply_to_message_id, forward_origin, text,
-            entities, media_type, file_id, file_unique_id, is_topic_message, created_at
+            entities, media_type, file_id, file_unique_id, media_group_id,
+            special_payload, is_topic_message, created_at
         )
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)
         ON CONFLICT (chat_id, message_id) DO UPDATE SET
             text = COALESCE(EXCLUDED.text, messages.text),
             entities = COALESCE(EXCLUDED.entities, messages.entities),
-            file_id = COALESCE(EXCLUDED.file_id, messages.file_id)
+            file_id = COALESCE(EXCLUDED.file_id, messages.file_id),
+            media_group_id = COALESCE(EXCLUDED.media_group_id, messages.media_group_id),
+            special_payload = COALESCE(EXCLUDED.special_payload, messages.special_payload)
         "#,
     )
     .bind(msg.chat_id)
@@ -229,6 +236,8 @@ pub async fn insert_message(pool: &PgPool, msg: &NewMessage<'_>) -> AppResult<()
     .bind(msg.media_type)
     .bind(msg.file_id)
     .bind(msg.file_unique_id)
+    .bind(msg.media_group_id)
+    .bind(&msg.special_payload)
     .bind(msg.is_topic_message)
     .bind(msg.created_at)
     .execute(pool)
@@ -245,7 +254,8 @@ pub async fn get_message(
         r#"
         SELECT id, chat_id, message_id, message_thread_id, user_id, sender_chat_id,
                sender_name_cache, reply_to_message_id, forward_origin, text, entities,
-               media_type, file_id, file_unique_id, is_topic_message, created_at
+               media_type, file_id, file_unique_id, media_group_id, special_payload,
+               is_topic_message, created_at
         FROM messages
         WHERE chat_id = $1 AND message_id = $2
         "#,
@@ -269,7 +279,8 @@ pub async fn get_messages_forward(
         r#"
         SELECT id, chat_id, message_id, message_thread_id, user_id, sender_chat_id,
                sender_name_cache, reply_to_message_id, forward_origin, text, entities,
-               media_type, file_id, file_unique_id, is_topic_message, created_at
+               media_type, file_id, file_unique_id, media_group_id, special_payload,
+               is_topic_message, created_at
         FROM messages
         WHERE chat_id = $1
           AND message_id >= $2
@@ -300,7 +311,8 @@ pub async fn get_messages_backward(
         r#"
         SELECT id, chat_id, message_id, message_thread_id, user_id, sender_chat_id,
                sender_name_cache, reply_to_message_id, forward_origin, text, entities,
-               media_type, file_id, file_unique_id, is_topic_message, created_at
+               media_type, file_id, file_unique_id, media_group_id, special_payload,
+               is_topic_message, created_at
         FROM messages
         WHERE chat_id = $1
           AND message_id <= $2
@@ -318,6 +330,81 @@ pub async fn get_messages_backward(
     .await?;
     rows.reverse();
     Ok(rows)
+}
+
+pub async fn get_album_messages(
+    pool: &PgPool,
+    chat_id: i64,
+    media_group_id: &str,
+    limit: i64,
+) -> AppResult<Vec<ArchivedMessage>> {
+    let rows = sqlx::query_as::<_, ArchivedMessage>(
+        r#"
+        SELECT id, chat_id, message_id, message_thread_id, user_id, sender_chat_id,
+               sender_name_cache, reply_to_message_id, forward_origin, text, entities,
+               media_type, file_id, file_unique_id, media_group_id, special_payload,
+               is_topic_message, created_at
+        FROM messages
+        WHERE chat_id = $1 AND media_group_id = $2
+        ORDER BY message_id ASC
+        LIMIT $3
+        "#,
+    )
+    .bind(chat_id)
+    .bind(media_group_id)
+    .bind(limit.clamp(1, 10))
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+pub async fn upsert_forum_topic(
+    pool: &PgPool,
+    chat_id: i64,
+    thread_id: i32,
+    name: &str,
+) -> AppResult<()> {
+    let clean = name.trim();
+    if clean.is_empty() {
+        return Ok(());
+    }
+    sqlx::query(
+        r#"
+        INSERT INTO forum_topics (chat_id, thread_id, name, updated_at)
+        VALUES ($1, $2, $3, NOW())
+        ON CONFLICT (chat_id, thread_id) DO UPDATE SET
+            name = EXCLUDED.name,
+            updated_at = NOW()
+        "#,
+    )
+    .bind(chat_id)
+    .bind(thread_id)
+    .bind(clean)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn get_forum_topics_map(
+    pool: &PgPool,
+    chat_id: i64,
+    thread_ids: &[i32],
+) -> AppResult<HashMap<i32, String>> {
+    if thread_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let rows: Vec<(i32, String)> = sqlx::query_as(
+        r#"
+        SELECT thread_id, name
+        FROM forum_topics
+        WHERE chat_id = $1 AND thread_id = ANY($2)
+        "#,
+    )
+    .bind(chat_id)
+    .bind(thread_ids)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows.into_iter().collect())
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -427,7 +514,8 @@ pub async fn get_recent_messages(
         r#"
         SELECT id, chat_id, message_id, message_thread_id, user_id, sender_chat_id,
                sender_name_cache, reply_to_message_id, forward_origin, text, entities,
-               media_type, file_id, file_unique_id, is_topic_message, created_at
+               media_type, file_id, file_unique_id, media_group_id, special_payload,
+               is_topic_message, created_at
         FROM messages
         WHERE chat_id = $1 AND created_at >= $2
         ORDER BY message_id ASC
@@ -454,7 +542,8 @@ pub async fn get_messages_by_ids(
         r#"
         SELECT id, chat_id, message_id, message_thread_id, user_id, sender_chat_id,
                sender_name_cache, reply_to_message_id, forward_origin, text, entities,
-               media_type, file_id, file_unique_id, is_topic_message, created_at
+               media_type, file_id, file_unique_id, media_group_id, special_payload,
+               is_topic_message, created_at
         FROM messages
         WHERE chat_id = $1 AND message_id = ANY($2)
         "#,
@@ -642,10 +731,12 @@ pub async fn migrate_chat_id(pool: &PgPool, old_chat_id: i64, new_chat_id: i64) 
         r#"
         INSERT INTO quote_settings (
             scope_id, output_format, scale, include_reply, include_media,
-            smart_crop, show_role_badge, sticker_emoji, active_pack_id, updated_at
+            smart_crop, show_role_badge, sticker_emoji, active_pack_id,
+            bubble_style, backdrop_style, partial_quote_mode, show_topic_badge, updated_at
         )
         SELECT $2, output_format, scale, include_reply, include_media,
-               smart_crop, show_role_badge, sticker_emoji, active_pack_id, updated_at
+               smart_crop, show_role_badge, sticker_emoji, active_pack_id,
+               bubble_style, backdrop_style, partial_quote_mode, show_topic_badge, updated_at
         FROM quote_settings
         WHERE scope_id = $1
         ON CONFLICT (scope_id) DO NOTHING
@@ -660,18 +751,67 @@ pub async fn migrate_chat_id(pool: &PgPool, old_chat_id: i64, new_chat_id: i64) 
         .execute(&mut *tx)
         .await?;
 
+    sqlx::query(
+        r#"
+        INSERT INTO forum_topics (chat_id, thread_id, name, updated_at)
+        SELECT $2, thread_id, name, updated_at
+        FROM forum_topics
+        WHERE chat_id = $1
+        ON CONFLICT (chat_id, thread_id) DO UPDATE SET
+            name = COALESCE(forum_topics.name, EXCLUDED.name),
+            updated_at = GREATEST(forum_topics.updated_at, EXCLUDED.updated_at)
+        "#,
+    )
+    .bind(old_chat_id)
+    .bind(new_chat_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM forum_topics WHERE chat_id = $1")
+        .bind(old_chat_id)
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO sticker_usage (
+            chat_id, file_unique_id, file_id, set_name, emoji,
+            is_animated, is_video, use_count, last_used_at
+        )
+        SELECT $2, file_unique_id, file_id, set_name, emoji,
+               is_animated, is_video, use_count, last_used_at
+        FROM sticker_usage
+        WHERE chat_id = $1
+        ON CONFLICT (chat_id, file_unique_id) DO UPDATE SET
+            file_id = EXCLUDED.file_id,
+            set_name = COALESCE(sticker_usage.set_name, EXCLUDED.set_name),
+            emoji = COALESCE(sticker_usage.emoji, EXCLUDED.emoji),
+            use_count = sticker_usage.use_count + EXCLUDED.use_count,
+            last_used_at = GREATEST(sticker_usage.last_used_at, EXCLUDED.last_used_at)
+        "#,
+    )
+    .bind(old_chat_id)
+    .bind(new_chat_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM sticker_usage WHERE chat_id = $1")
+        .bind(old_chat_id)
+        .execute(&mut *tx)
+        .await?;
+
     // 4. Archive & analytics (supergroup message IDs restart at 1, so skip colliding IDs safely)
     sqlx::query(
         r#"
         INSERT INTO messages (
             chat_id, message_id, message_thread_id, user_id, sender_chat_id,
             sender_name_cache, reply_to_message_id, forward_origin, text, entities,
-            media_type, file_id, file_unique_id, is_topic_message, created_at
+            media_type, file_id, file_unique_id, media_group_id, special_payload,
+            is_topic_message, created_at
         )
         SELECT $2, message_id, message_thread_id, user_id,
                CASE WHEN sender_chat_id = $1 THEN $2 ELSE sender_chat_id END,
                sender_name_cache, reply_to_message_id, forward_origin, text, entities,
-               media_type, file_id, file_unique_id, is_topic_message, created_at
+               media_type, file_id, file_unique_id, media_group_id, special_payload,
+               is_topic_message, created_at
         FROM messages
         WHERE chat_id = $1
         ON CONFLICT (chat_id, message_id) DO NOTHING

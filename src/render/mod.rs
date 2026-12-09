@@ -1,4 +1,5 @@
 pub mod assets;
+pub mod cards;
 pub mod encode;
 pub mod painter;
 pub mod smart_crop;
@@ -12,10 +13,101 @@ use tokio::sync::Semaphore;
 
 use crate::error::{AppError, AppResult};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QuoteBubbleStyle {
+    #[default]
+    Glass,
+    Classic,
+}
+
+impl QuoteBubbleStyle {
+    pub fn from_db(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("classic") {
+            Self::Classic
+        } else {
+            Self::Glass
+        }
+    }
+
+    pub fn as_db(self) -> &'static str {
+        match self {
+            Self::Glass => "glass",
+            Self::Classic => "classic",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QuoteBackdrop {
+    #[default]
+    Aurora,
+    Mesh,
+    Doodle,
+}
+
+impl QuoteBackdrop {
+    pub fn from_db(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("mesh") {
+            Self::Mesh
+        } else if s.eq_ignore_ascii_case("doodle") {
+            Self::Doodle
+        } else {
+            Self::Aurora
+        }
+    }
+
+    pub fn as_db(self) -> &'static str {
+        match self {
+            Self::Aurora => "aurora",
+            Self::Mesh => "mesh",
+            Self::Doodle => "doodle",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PartialQuoteMode {
+    #[default]
+    Framed,
+    Plain,
+    Off,
+}
+
+impl PartialQuoteMode {
+    pub fn from_db(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("plain") {
+            Self::Plain
+        } else if s.eq_ignore_ascii_case("off") {
+            Self::Off
+        } else {
+            Self::Framed
+        }
+    }
+
+    pub fn as_db(self) -> &'static str {
+        match self {
+            Self::Framed => "framed",
+            Self::Plain => "plain",
+            Self::Off => "off",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QuoteOutputFormat {
-    WebpSticker { exact_512_edge: bool },
+    WebpSticker {
+        exact_512_edge: bool,
+    },
+    /// Transparent PNG document (`/q p` / `/q png`)
     PngImage,
+    /// Decorated backdrop image sent as photo (`/q i` / `/q img`)
+    BackdropPhoto {
+        backdrop: QuoteBackdrop,
+    },
+    /// Vertical 9:16 story image (`1080x1920`) on decorative backdrop (`/q s` / `/q stories`)
+    StoryPhoto {
+        backdrop: QuoteBackdrop,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -40,6 +132,61 @@ pub struct QuoteEntity {
     pub kind: QuoteEntityKind,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PollOptionCard {
+    pub text: String,
+    pub voter_count: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum QuoteSpecialCard {
+    Poll {
+        question: String,
+        is_quiz: bool,
+        is_closed: bool,
+        total_voters: u32,
+        options: Vec<PollOptionCard>,
+    },
+    Voice {
+        duration_secs: u32,
+        seed: u64,
+    },
+    Audio {
+        title: String,
+        performer: Option<String>,
+        duration_secs: u32,
+    },
+    VideoNote {
+        duration_secs: u32,
+    },
+    Contact {
+        name: String,
+        phone: String,
+    },
+    Location {
+        latitude: f64,
+        longitude: f64,
+        title: Option<String>,
+        address: Option<String>,
+    },
+    Document {
+        file_name: String,
+        size_bytes: u32,
+        mime: Option<String>,
+    },
+    Giveaway {
+        title: String,
+        subtitle: String,
+    },
+    Story {
+        chat_title: String,
+    },
+    Service {
+        text: String,
+    },
+}
+
 #[derive(Debug, Clone)]
 pub struct QuoteReplyPreview {
     pub author_id: i64,
@@ -48,15 +195,25 @@ pub struct QuoteReplyPreview {
 }
 
 #[derive(Debug, Clone)]
+pub struct QuotedFragment {
+    pub text: String,
+    pub entities: Vec<QuoteEntity>,
+}
+
+#[derive(Debug, Clone)]
 pub struct QuoteBubbleInput {
     pub sender_id: i64,
     pub sender_name: String,
     pub role_badge: Option<String>,
+    pub topic_name: Option<String>,
     pub avatar_rgba: Option<Arc<RgbaImage>>,
     pub text: String,
     pub entities: Vec<QuoteEntity>,
+    pub quoted_fragment: Option<QuotedFragment>,
     pub reply: Option<QuoteReplyPreview>,
     pub media_rgba: Option<Arc<RgbaImage>>,
+    pub album_media: Vec<Arc<RgbaImage>>,
+    pub special: Option<QuoteSpecialCard>,
     pub custom_emojis: HashMap<String, Arc<RgbaImage>>,
 }
 
@@ -64,8 +221,10 @@ pub struct QuoteBubbleInput {
 pub struct QuoteRenderJob {
     pub messages: Vec<QuoteBubbleInput>,
     pub scale: f32,
+    pub style: QuoteBubbleStyle,
     pub output_format: QuoteOutputFormat,
     pub show_role_badge: bool,
+    pub show_topic_badge: bool,
     pub smart_crop: bool,
     pub twemoji_map: HashMap<String, Arc<RgbaImage>>,
 }
@@ -112,18 +271,23 @@ pub fn render_sync(job: &QuoteRenderJob) -> AppResult<RenderedQuote> {
     }
     let rgba = painter::paint_quote(job)?;
     match job.output_format {
-        QuoteOutputFormat::PngImage => {
+        QuoteOutputFormat::PngImage
+        | QuoteOutputFormat::BackdropPhoto { .. }
+        | QuoteOutputFormat::StoryPhoto { .. } => {
             let (w, h) = (rgba.width(), rgba.height());
             let bytes = encode::encode_png(&rgba)?;
             Ok(RenderedQuote {
                 bytes,
                 width: w,
                 height: h,
-                format: QuoteOutputFormat::PngImage,
+                format: job.output_format,
             })
         }
         QuoteOutputFormat::WebpSticker { exact_512_edge } => {
-            let has_photo = job.messages.iter().any(|m| m.media_rgba.is_some());
+            let has_photo = job
+                .messages
+                .iter()
+                .any(|m| m.media_rgba.is_some() || !m.album_media.is_empty());
             let (bytes, w, h) = encode::encode_webp_sticker(&rgba, exact_512_edge, has_photo)?;
             Ok(RenderedQuote {
                 bytes,

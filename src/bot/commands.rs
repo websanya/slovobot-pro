@@ -1,4 +1,5 @@
 use crate::db::quotes::QuoteSettings;
+use crate::render::{QuoteBackdrop, QuoteBubbleStyle};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BotCommand {
@@ -28,6 +29,7 @@ pub enum BotCommand {
     QuoteDelete,
     QuotePack,
     QuotePosition,
+    QuoteTop,
     QuoteSettings,
 }
 
@@ -92,11 +94,20 @@ pub fn parse_command(text: &str, bot_username: &str) -> Option<ParsedCommand> {
         "qd" => BotCommand::QuoteDelete,
         "qpack" => BotCommand::QuotePack,
         "qpos" => BotCommand::QuotePosition,
+        "qtop" | "stickertop" | "top_stickers" => BotCommand::QuoteTop,
         "qsettings" => BotCommand::QuoteSettings,
         _ => return None,
     };
 
     Some(ParsedCommand { kind, args })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuoteFlagOutput {
+    Sticker,
+    PngDocument,
+    BackdropPhoto,
+    StoryPhoto,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -105,26 +116,48 @@ pub struct QuoteFlags {
     pub count: i32,
     pub include_reply: bool,
     pub include_media: bool,
+    pub text_only: bool,
     pub smart_crop: bool,
-    pub as_png: bool,
+    pub output_mode: QuoteFlagOutput,
+    pub style: QuoteBubbleStyle,
+    pub backdrop: QuoteBackdrop,
     pub scale: f32,
 }
 
-/// Parse `/q` command flags (without color flags, per finalized spec):
+/// Parse `/q` command flags:
 /// - `N` / `-N` (multi-message forward/backward)
 /// - `r` / `reply`
 /// - `m` / `media`
+/// - `t` / `text` (text only, force disable media)
 /// - `c` / `crop`
-/// - `p` / `png` / `i` / `img`
+/// - `p` / `png` (transparent PNG document)
+/// - `i` / `img` (photo card on decorative backdrop)
+/// - `s` / `stories` (9:16 vertical Telegram Stories photo)
+/// - `webp` / `sticker` (force WebP sticker)
+/// - `glass` / `classic` (bubble style override)
+/// - `aurora` / `mesh` / `doodle` (backdrop override)
 /// - `s<float>` (scale factor 1.0..=4.0)
-/// - Compact combinations like `rp`, `mr`, `rmp`, `mc`
+/// - Compact combinations like `rp`, `mr`, `rmc`, `rt`, `is`
 pub fn parse_quote_flags(args: &str, defaults: &QuoteSettings, max_messages: usize) -> QuoteFlags {
+    let default_output = if defaults.output_format.eq_ignore_ascii_case("png") {
+        QuoteFlagOutput::PngDocument
+    } else if defaults.output_format.eq_ignore_ascii_case("img")
+        || defaults.output_format.eq_ignore_ascii_case("image")
+    {
+        QuoteFlagOutput::BackdropPhoto
+    } else {
+        QuoteFlagOutput::Sticker
+    };
+
     let mut flags = QuoteFlags {
         count: 1,
         include_reply: defaults.include_reply,
         include_media: defaults.include_media,
+        text_only: false,
         smart_crop: defaults.smart_crop,
-        as_png: defaults.output_format.eq_ignore_ascii_case("png"),
+        output_mode: default_output,
+        style: QuoteBubbleStyle::from_db(&defaults.bubble_style),
+        backdrop: QuoteBackdrop::from_db(&defaults.backdrop_style),
         scale: defaults.scale.clamp(1.0, 4.0),
     };
 
@@ -142,6 +175,7 @@ pub fn parse_quote_flags(args: &str, defaults: &QuoteSettings, max_messages: usi
             continue;
         }
         if let Some(rest) = tok.strip_prefix('s')
+            && !rest.is_empty()
             && let Ok(sc) = rest.parse::<f32>()
             && sc.is_finite()
         {
@@ -150,30 +184,56 @@ pub fn parse_quote_flags(args: &str, defaults: &QuoteSettings, max_messages: usi
         }
         match tok.as_str() {
             "r" | "reply" => flags.include_reply = true,
-            "m" | "media" => flags.include_media = true,
+            "m" | "media" => {
+                flags.include_media = true;
+                flags.text_only = false;
+            }
+            "t" | "text" => {
+                flags.text_only = true;
+                flags.include_media = false;
+                flags.smart_crop = false;
+            }
             "c" | "crop" => {
                 flags.include_media = true;
+                flags.text_only = false;
                 flags.smart_crop = true;
             }
-            "p" | "png" | "i" | "img" => flags.as_png = true,
-            "webp" | "sticker" => flags.as_png = false,
+            "p" | "png" => flags.output_mode = QuoteFlagOutput::PngDocument,
+            "i" | "img" | "image" => flags.output_mode = QuoteFlagOutput::BackdropPhoto,
+            "s" | "story" | "stories" => flags.output_mode = QuoteFlagOutput::StoryPhoto,
+            "webp" | "sticker" => flags.output_mode = QuoteFlagOutput::Sticker,
+            "glass" => flags.style = QuoteBubbleStyle::Glass,
+            "classic" => flags.style = QuoteBubbleStyle::Classic,
+            "aurora" => flags.backdrop = QuoteBackdrop::Aurora,
+            "mesh" => flags.backdrop = QuoteBackdrop::Mesh,
+            "doodle" => flags.backdrop = QuoteBackdrop::Doodle,
             other => {
-                // Compact single-letter flag bundles like `rp`, `mr`, `rmc`
                 if other.len() >= 2
-                    && other.len() <= 5
+                    && other.len() <= 6
                     && other
                         .chars()
-                        .all(|c| matches!(c, 'r' | 'm' | 'c' | 'p' | 'i'))
+                        .all(|c| matches!(c, 'r' | 'm' | 'c' | 'p' | 'i' | 't' | 's'))
                 {
                     for c in other.chars() {
                         match c {
                             'r' => flags.include_reply = true,
-                            'm' => flags.include_media = true,
+                            'm' => {
+                                flags.include_media = true;
+                                flags.text_only = false;
+                            }
+                            't' => {
+                                flags.text_only = true;
+                                flags.include_media = false;
+                                flags.smart_crop = false;
+                            }
                             'c' => {
                                 flags.include_media = true;
+                                flags.text_only = false;
                                 flags.smart_crop = true;
                             }
-                            'p' | 'i' => flags.as_png = true,
+                            'p' => flags.output_mode = QuoteFlagOutput::PngDocument,
+                            'i' => flags.output_mode = QuoteFlagOutput::BackdropPhoto,
+                            's' => flags.output_mode = QuoteFlagOutput::StoryPhoto,
                             _ => {}
                         }
                     }
@@ -215,12 +275,13 @@ pub fn group_commands_text(rule_enabled: bool) -> String {
          <b>Токсик и «Без мата»</b>\n\
          /toxic — кто сейчас токсик чата (ответьте «Токсик» на сообщение, чтобы передать корону; есть шанс осечки, заражения и 1% сбить корону)\n\
          /nofuck_challenge — вызов «Без мата» и таблица рекордов чата\n\n\
-         <b>Цитаты (QuotLy)</b>\n\
-         /q — сделать цитату-стикер из сообщения (флаги: <code>N</code> / <code>-N</code>, <code>r</code> ответ, <code>m</code> медиа, <code>c</code> умная обрезка, <code>p</code> PNG, <code>s2.5</code> масштаб)\n\
+         <b>Цитаты и стикерпаки (QuotLy)</b>\n\
+         /q — сделать цитату в стиле glass (флаги: <code>N</code> / <code>-N</code>, <code>r</code> ответ, <code>m</code> медиа, <code>t</code> только текст, <code>c</code> обрезка, <code>p</code> PNG, <code>i</code> фото на фоне, <code>s</code> 9:16 Stories, <code>s2.5</code> масштаб; поддерживается частичное цитирование в рамке)\n\
+         /qtop [7d|30d|pack|packs] — топ самых используемых стикеров группы\n\
          /qs [эмодзи] — сохранить стикер, фото или цитату в стикерпак чата (админ)\n\
          /qd — удалить стикер из пака чата (админ)\n\
          /qpos &lt;номер&gt; — переместить стикер в паке чата (админ)\n\
-         /qpack — стикерпаки чата: список, <code>rename</code>, <code>use</code>, <code>new</code> (админ)\n\
+         /qpack — стикерпаки чата: список, <code>rename</code>, <code>use</code>, <code>new</code>, <code>link</code>, <code>import</code> (админ)\n\
          /qsettings — настройки цитат (админ)\n\n\
          <b>Анекдоты, гифки и стикеры</b>\n\
          /anek | /анек — анекдот с anekdot.ru\n\
@@ -307,8 +368,18 @@ mod tests {
         assert!(f.include_reply);
         assert!(f.include_media);
         assert!(f.smart_crop);
-        assert!(f.as_png);
+        assert_eq!(f.output_mode, QuoteFlagOutput::PngDocument);
         assert!((f.scale - 3.2).abs() < 0.01);
+
+        let text_story = parse_quote_flags("t s mesh", &defaults, 10);
+        assert!(text_story.text_only);
+        assert!(!text_story.include_media);
+        assert_eq!(text_story.output_mode, QuoteFlagOutput::StoryPhoto);
+        assert_eq!(text_story.backdrop, QuoteBackdrop::Mesh);
+
+        let img_classic = parse_quote_flags("i classic", &defaults, 10);
+        assert_eq!(img_classic.output_mode, QuoteFlagOutput::BackdropPhoto);
+        assert_eq!(img_classic.style, QuoteBubbleStyle::Classic);
 
         let clamped = parse_quote_flags("99 s99", &defaults, 10);
         assert_eq!(clamped.count, 10);

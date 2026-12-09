@@ -9,7 +9,7 @@ use slovobot_pro::db::anek;
 use slovobot_pro::db::archive::{self, NewMessage};
 use slovobot_pro::db::media_pool;
 use slovobot_pro::db::nofuck::{self, ChallengeStartOutcome};
-use slovobot_pro::db::quotes::{self, QuoteSettings};
+use slovobot_pro::db::quotes::{self, LinkPackOutcome, QuoteSettings};
 use slovobot_pro::db::rep::{self, RepChangeOutcome, TriggerEditOp};
 use slovobot_pro::db::stats::{self as db_stats, CounterIncrement};
 use slovobot_pro::db::toxic::{self, PassiveToxicOutcome, ToxicNominationOutcome};
@@ -107,6 +107,16 @@ async fn full_postgres_integration_suite() {
         .execute(pool)
         .await
         .unwrap();
+    sqlx::query("DELETE FROM forum_topics WHERE chat_id = $1")
+        .bind(chat_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM sticker_usage WHERE chat_id = $1")
+        .bind(chat_id)
+        .execute(pool)
+        .await
+        .unwrap();
     sqlx::query("DELETE FROM media_pool WHERE source_chat_id IN ($1, $2)")
         .bind(chat_id)
         .bind(chat_id - 1)
@@ -190,6 +200,8 @@ async fn full_postgres_integration_suite() {
                 media_type: "text",
                 file_id: None,
                 file_unique_id: None,
+                media_group_id: None,
+                special_payload: None,
                 is_topic_message: is_topic,
                 created_at: now - Duration::minutes(10),
             },
@@ -231,6 +243,8 @@ async fn full_postgres_integration_suite() {
             media_type: "text",
             file_id: None,
             file_unique_id: None,
+            media_group_id: None,
+            special_payload: None,
             is_topic_message: false,
             created_at: now - Duration::minutes(12),
         },
@@ -285,6 +299,8 @@ async fn full_postgres_integration_suite() {
         media_type: "text",
         file_id: None,
         file_unique_id: None,
+        media_group_id: None,
+        special_payload: None,
         is_topic_message: false,
         created_at: now,
     };
@@ -602,16 +618,215 @@ async fn full_postgres_integration_suite() {
         .expect("anek cache must return a joke");
     assert!(!popped.body.is_empty());
 
-    // 8. Quote settings persistence
+    // 8. Quote settings persistence (including glass, backdrop, partial quote mode, topic badge)
     let mut qs = QuoteSettings::default_for(chat_id, 2.0);
     qs.include_reply = true;
     qs.smart_crop = true;
+    qs.bubble_style = "classic".to_owned();
+    qs.backdrop_style = "doodle".to_owned();
+    qs.partial_quote_mode = "plain".to_owned();
+    qs.show_topic_badge = false;
     quotes::upsert_settings(pool, &qs).await.unwrap();
     let loaded_qs = quotes::get_or_default_settings(pool, chat_id, 2.0)
         .await
         .unwrap();
     assert!(loaded_qs.include_reply);
     assert!(loaded_qs.smart_crop);
+    assert_eq!(loaded_qs.bubble_style, "classic");
+    assert_eq!(loaded_qs.backdrop_style, "doodle");
+    assert_eq!(loaded_qs.partial_quote_mode, "plain");
+    assert!(!loaded_qs.show_topic_badge);
+
+    // 8b. Forum topics + media album grouping + usage-based sticker top + pack linking
+    archive::upsert_forum_topic(pool, chat_id, topic_id, "Обсуждение Rust")
+        .await
+        .unwrap();
+    archive::upsert_forum_topic(pool, chat_id, topic_id, "Rust и Postgres")
+        .await
+        .unwrap();
+    let topics_map = archive::get_forum_topics_map(pool, chat_id, &[topic_id])
+        .await
+        .unwrap();
+    assert_eq!(
+        topics_map.get(&topic_id).map(String::as_str),
+        Some("Rust и Postgres")
+    );
+
+    for i in 0..3i32 {
+        archive::insert_message(
+            pool,
+            &NewMessage {
+                chat_id,
+                message_id: 900 + i,
+                message_thread_id: Some(topic_id),
+                user_id: Some(alice),
+                sender_chat_id: None,
+                sender_name_cache: None,
+                reply_to_message_id: None,
+                forward_origin: None,
+                text: if i == 0 {
+                    Some("Альбом с митапа")
+                } else {
+                    None
+                },
+                entities: None,
+                media_type: "photo",
+                file_id: Some(&format!("album_fid_{i}")),
+                file_unique_id: Some(&format!("album_uniq_{i}")),
+                media_group_id: Some("mg_test_001"),
+                special_payload: None,
+                is_topic_message: true,
+                created_at: now,
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let album_rows = archive::get_album_messages(pool, chat_id, "mg_test_001", 10)
+        .await
+        .unwrap();
+    assert_eq!(album_rows.len(), 3);
+    assert_eq!(album_rows[0].message_id, 900);
+    assert_eq!(album_rows[0].text.as_deref(), Some("Альбом с митапа"));
+
+    // Link existing bot-created pack to chat_id, then verify cross-chat theft protection
+    let linked = quotes::link_existing_pack(
+        pool,
+        chat_id,
+        alice,
+        "linked_group_pack_by_testbot",
+        "Привязанный пак",
+        17,
+    )
+    .await
+    .unwrap();
+    let linked_row = match linked {
+        LinkPackOutcome::Linked(row) => row,
+        other => panic!("expected Linked, got {other:?}"),
+    };
+    assert_eq!(linked_row.sticker_count, 17);
+    assert!(linked_row.is_active);
+
+    // Self-heal owner update
+    quotes::update_pack_owner(pool, linked_row.id, bob)
+        .await
+        .unwrap();
+    assert_eq!(
+        quotes::get_active_pack(pool, chat_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .owner_user_id,
+        bob
+    );
+
+    // Attempting to link the same active pack from another chat must be rejected
+    let stolen = quotes::link_existing_pack(
+        pool,
+        chat_id - 1,
+        bob,
+        "linked_group_pack_by_testbot",
+        "Украденный пак",
+        17,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(stolen, LinkPackOutcome::BoundToAnotherChat));
+
+    // Re-linking to the same chat reactivates it cleanly
+    let reactivated = quotes::link_existing_pack(
+        pool,
+        chat_id,
+        bob,
+        "linked_group_pack_by_testbot",
+        "Обновленный пак",
+        18,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(reactivated, LinkPackOutcome::Reactivated(_)));
+
+    // Usage-based sticker top (/qtop): all-time, 7d windowed, chat-pack-only, and top packs
+    for idx in 0..3 {
+        quotes::record_sticker_usage(
+            pool,
+            chat_id,
+            "u_st_chat_pack",
+            "fid_st_chat_pack",
+            Some("linked_group_pack_by_testbot"),
+            Some("😂"),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+        archive::insert_message(
+            pool,
+            &NewMessage {
+                chat_id,
+                message_id: 950 + idx,
+                message_thread_id: None,
+                user_id: Some(alice),
+                sender_chat_id: None,
+                sender_name_cache: None,
+                reply_to_message_id: None,
+                forward_origin: None,
+                text: None,
+                entities: None,
+                media_type: "sticker",
+                file_id: Some("fid_st_chat_pack"),
+                file_unique_id: Some("u_st_chat_pack"),
+                media_group_id: None,
+                special_payload: None,
+                is_topic_message: false,
+                created_at: now - Duration::hours(2),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    for _ in 0..5 {
+        quotes::record_sticker_usage(
+            pool,
+            chat_id,
+            "u_st_ext_top",
+            "fid_st_ext_top",
+            Some("external_memes_pack"),
+            Some("🔥"),
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    }
+
+    let top_all = quotes::get_top_used_stickers(pool, chat_id, None, false, 10)
+        .await
+        .unwrap();
+    assert_eq!(top_all.len(), 2);
+    assert_eq!(top_all[0].file_unique_id, "u_st_ext_top");
+    assert_eq!(top_all[0].use_count, 5);
+    assert_eq!(top_all[1].file_unique_id, "u_st_chat_pack");
+    assert_eq!(top_all[1].use_count, 3);
+
+    let top_pack_only = quotes::get_top_used_stickers(pool, chat_id, None, true, 10)
+        .await
+        .unwrap();
+    assert_eq!(top_pack_only.len(), 1);
+    assert_eq!(top_pack_only[0].file_unique_id, "u_st_chat_pack");
+
+    let top_7d =
+        quotes::get_top_used_stickers(pool, chat_id, Some(now - Duration::days(7)), false, 10)
+            .await
+            .unwrap();
+    assert_eq!(top_7d.len(), 1);
+    assert_eq!(top_7d[0].file_unique_id, "u_st_chat_pack");
+    assert_eq!(top_7d[0].use_count, 3);
+
+    let top_packs = quotes::get_top_used_packs(pool, chat_id, 10).await.unwrap();
+    assert_eq!(top_packs.len(), 2);
+    assert_eq!(top_packs[0].set_name, "external_memes_pack");
+    assert_eq!(top_packs[0].total_uses, 5);
 
     // Ensure empty BTreeMap analytics call is safe too
     let empty_tokens: BTreeMap<String, i64> = BTreeMap::new();
@@ -644,6 +859,16 @@ async fn full_postgres_integration_suite() {
             .await
             .unwrap();
         sqlx::query("DELETE FROM sticker_packs WHERE chat_id = $1")
+            .bind(cid)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM forum_topics WHERE chat_id = $1")
+            .bind(cid)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM sticker_usage WHERE chat_id = $1")
             .bind(cid)
             .execute(pool)
             .await
@@ -817,6 +1042,33 @@ async fn full_postgres_integration_suite() {
     let _ = nofuck::start_or_status(pool, old_group_id, alice, now)
         .await
         .unwrap();
+    archive::upsert_forum_topic(pool, old_group_id, 77, "Важное")
+        .await
+        .unwrap();
+    quotes::record_sticker_usage(
+        pool,
+        old_group_id,
+        "mig_st_1",
+        "mig_fid_1",
+        Some("g444000111_p1_by_testbot"),
+        Some("💜"),
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    quotes::record_sticker_usage(
+        pool,
+        new_supergroup_id,
+        "mig_st_1",
+        "mig_fid_1_new",
+        Some("g444000111_p1_by_testbot"),
+        Some("💜"),
+        false,
+        false,
+    )
+    .await
+    .unwrap();
 
     // Perform atomic group -> supergroup migration
     assert!(
@@ -862,4 +1114,14 @@ async fn full_postgres_integration_suite() {
             .unwrap()
             .contains(&(new_supergroup_id, alice))
     );
+    // Forum topics & merged sticker usage survived migration
+    let migrated_topics = archive::get_forum_topics_map(pool, new_supergroup_id, &[77])
+        .await
+        .unwrap();
+    assert_eq!(migrated_topics.get(&77).map(String::as_str), Some("Важное"));
+    let migrated_top = quotes::get_top_used_stickers(pool, new_supergroup_id, None, false, 10)
+        .await
+        .unwrap();
+    assert_eq!(migrated_top.len(), 1);
+    assert_eq!(migrated_top[0].use_count, 2);
 }

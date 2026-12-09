@@ -546,16 +546,16 @@ def build_page_quotes_media(presets_file: Path | None) -> DiagramPage:
     )
 
     # Top zone: QuotLy pipeline
-    p.zone(30, 115, 1260, 315, "Конвейер цитат (/q, пересылки в ЛС, /qs, /qd, /qsettings)", role="zone")
+    p.zone(30, 115, 1260, 315, "Конвейер цитат (/q, ЛС, /qtop, /qs, /qd, /qpos, /qpack, /qsettings)", role="zone")
 
     q_grp = p.box(
         55,
         158,
         225,
-        104,
-        ["Группа: ответ /q", "Флаги: N / -N, r (ответ),", "m (медиа), c (обрезка),", "p (PNG), s1..4 (масштаб)"],
+        108,
+        ["Группа: ответ /q", "Флаги: N / -N, r, m, t, c,", "p (PNG), i (фон), s (9:16),", "частичная цитата в рамке"],
         role="purple",
-        font_size=13,
+        font_size=12,
         padding=10,
     )
     q_dm = p.box(
@@ -563,9 +563,9 @@ def build_page_quotes_media(presets_file: Path | None) -> DiagramPage:
         286,
         225,
         118,
-        ["ЛС: пересылка 1..10", "Окно склейки 650 мс", "(сброс на 3с или 10 шт.)", "Авто-включение медиа"],
+        ["ЛС: пересылка 1..10", "Окно склейки 650 мс", "(сброс на 3с или 10 шт.)", "Авто-медиа и альбомы"],
         role="purple",
-        font_size=13,
+        font_size=12,
         padding=10,
     )
     q_hyd = p.box(
@@ -575,15 +575,15 @@ def build_page_quotes_media(presets_file: Path | None) -> DiagramPage:
         196,
         [
             "Параллельная сборка баблов",
-            "Архив PG 19 (/q r + Forum)",
-            "Роль админа (кэш 10 мин)",
-            "RAM <= 24 МБ / диск 24ч",
+            "Архив PG 19 + темы Forum",
+            "Альбомы (media_group_id)",
+            "Спецкарточки (опрос, voice...)",
+            "Роль админа, RAM <= 24 МБ",
             "Twemoji и Custom Emoji",
-            "Лимит скачивания 10 МБ",
-            "Декодер 4096x4096 / 64 МБ",
+            "Лимиты: 10 МБ / 4096x4096",
         ],
         role="blue",
-        font_size=13,
+        font_size=12,
         padding=10,
     )
     q_paint = p.box(
@@ -593,25 +593,25 @@ def build_page_quotes_media(presets_file: Path | None) -> DiagramPage:
         196,
         [
             "Нативный рендер Rust",
+            "Стиль Glass / Classic + фоны",
             "Пул FontSystem + SwashCache",
             "tiny-skia + 10 TTF (4,1 МБ)",
-            "3 прохода: код, глифы, спойлер",
+            "Коллажи, спецкарточки, рамка",
             "fast_image_resize + Sobel SAT",
-            "Лимит холста 16M пикселей",
-            "WebP (lossless / q88) и PNG",
+            "WebP, PNG, Фото i, Stories s",
         ],
         role="blue",
-        font_size=13,
+        font_size=12,
         padding=10,
     )
     q_out_msg = p.box(
         960,
-        160,
+        158,
         305,
-        96,
-        ["Выдача в чат / ЛС", "Стикер WebP (<= 510 КБ)", "или документ PNG (/q p)"],
+        108,
+        ["Выдача в чат / ЛС и /qtop", "Стикер WebP, PNG (/q p),", "фото на фоне (/q i), 9:16 (/q s)", "/qtop: топ стикеров по usage"],
         role="teal",
-        font_size=13,
+        font_size=12,
         padding=10,
     )
     q_out_pack = p.box(
@@ -619,7 +619,7 @@ def build_page_quotes_media(presets_file: Path | None) -> DiagramPage:
         286,
         305,
         118,
-        ["Стикерпаки (/qs, /qd, /qpos, /qpack)", "Строгий край 512px, только админы", "На 120/120: /qd или кнопка #2/#3", "Rename, use, сохранность при миграции"],
+        ["Стикерпаки (/qs, /qd, /qpos, /qpack)", "Строгий 512px, только админы", "120/120: /qd или кнопка #2/#3", "link, import (до 120), rename, use"],
         role="teal",
         font_size=12,
         padding=10,
@@ -740,7 +740,7 @@ def build_page_admin_deploy(presets_file: Path | None) -> DiagramPage:
             "Аналитика: /stat, /me, /top, /🔥",
             "Репутация, /rating, /rating_mute, /toxic",
             "Вызов /nofuck_challenge, /anek, /ia, /rule",
-            "Цитаты /q (и пересылки в ЛС), пул медиа",
+            "Цитаты /q, /qtop (топ стикеров), пул медиа",
         ],
         role="purple",
         title_size=15,
@@ -772,7 +772,7 @@ def build_page_admin_deploy(presets_file: Path | None) -> DiagramPage:
         [
             "/rating_switch и /rating_commands (настройка)",
             "/gif_off: отключение выдачи гифок в чате",
-            "/qs, /qd, /qpos, /qpack (rename, use, new)",
+            "/qs, /qd, /qpos, /qpack (link/import/rename/use)",
             "/qsettings; резервный BOT_OWNER_USER_ID",
         ],
         role="blue",

@@ -65,4 +65,5 @@ pub struct AppState {
     pub chat_ranks: SyncCache<i64, i64>,
     pub pack_locks: Arc<DashMap<i64, Arc<Mutex<()>>>>,
     pub pending_pack_creations: SyncCache<String, quote_handler::PendingPackCreation>,
+    pub pending_pack_imports: SyncCache<String, quote_handler::PendingPackImport>,
 }

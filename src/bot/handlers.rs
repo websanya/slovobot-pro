@@ -14,18 +14,20 @@ use crate::bot::commands::{
 };
 use crate::bot::quote_handler::{
     enqueue_dm_forwarded_quote, extract_forward_json, handle_qpack_callback,
-    handle_qsettings_callback, handle_qsettings_command, handle_quote_command, handle_quote_delete,
-    handle_quote_pack_command, handle_quote_position, handle_quote_save,
+    handle_qsettings_callback, handle_qsettings_command, handle_qtop_callback,
+    handle_quote_command, handle_quote_delete, handle_quote_pack_command, handle_quote_position,
+    handle_quote_save, handle_sticker_top_command,
 };
 use crate::bot::telegram::{
     chat_type_str, extract_media_info, extract_profanity_skip_ranges, extract_quote_entities,
-    is_forum_chat, is_group_chat, is_message_from_chat_admin, is_thread_not_found,
-    send_chat_action, send_html,
+    extract_special_card, is_forum_chat, is_group_chat, is_message_from_chat_admin,
+    is_thread_not_found, send_chat_action, send_html,
 };
 use crate::bot::{AppBot, AppState, ChatMeta, UserMeta};
 use crate::db::archive::{self, NewMessage};
 use crate::db::media_pool;
 use crate::db::nofuck::{self, ChallengeStartOutcome};
+use crate::db::quotes;
 use crate::db::rep::{self, ChatRepTriggers};
 use crate::db::stats::{self as db_stats, CounterIncrement};
 use crate::db::toxic;
@@ -68,6 +70,8 @@ pub async fn handle_callback_query(
     let data = q.data.as_deref().unwrap_or("");
     let res = if data.starts_with("qpack:") {
         handle_qpack_callback(&bot, &state, &q).await
+    } else if data.starts_with("qtop:") {
+        handle_qtop_callback(&bot, &state, &q).await
     } else {
         handle_qsettings_callback(&bot, &state, &q).await
     };
@@ -500,6 +504,19 @@ async fn ingest_message(
         serde_json::to_value(entities).ok()
     };
     let forward_origin = extract_forward_json(msg);
+    let special_payload = extract_special_card(msg).and_then(|c| serde_json::to_value(c).ok());
+    let media_group_id = msg.media_group_id().map(|g| g.0.as_str());
+
+    // Capture Forum topic names whenever topics are created or renamed
+    if let Some(ftc) = msg.forum_topic_created() {
+        let tid = msg.thread_id.map(|t| t.0.0).unwrap_or(msg.id.0);
+        let _ = archive::upsert_forum_topic(pool, chat_id, tid, &ftc.name).await;
+    } else if let Some(fte) = msg.forum_topic_edited()
+        && let Some(name) = fte.name.as_deref()
+        && let Some(tid) = msg.thread_id.map(|t| t.0.0)
+    {
+        let _ = archive::upsert_forum_topic(pool, chat_id, tid, name).await;
+    }
 
     let new_msg = NewMessage {
         chat_id,
@@ -515,6 +532,8 @@ async fn ingest_message(
         media_type,
         file_id: file_id.as_deref(),
         file_unique_id: file_unique_id.as_deref(),
+        media_group_id,
+        special_payload,
         is_topic_message: msg.is_topic_message,
         created_at: msg.date,
     };
@@ -588,6 +607,17 @@ async fn ingest_message(
                     &st.file.id.0,
                     chat_id,
                     Some(uid),
+                )
+                .await;
+                let _ = quotes::record_sticker_usage(
+                    pool,
+                    chat_id,
+                    &st.file.unique_id.0,
+                    &st.file.id.0,
+                    st.set_name.as_deref(),
+                    st.emoji.as_deref(),
+                    st.is_animated(),
+                    st.is_video(),
                 )
                 .await;
             }
@@ -1395,6 +1425,15 @@ async fn dispatch_command(
             let args_c = args.to_owned();
             spawn_heavy_command(state, chat_id.0, msg.id.0, async move {
                 handle_quote_position(&bot_c, &state_c, &msg_c, &args_c).await
+            });
+        }
+        BotCommand::QuoteTop => {
+            let bot_c = bot.clone();
+            let state_c = state.clone();
+            let msg_c = msg.clone();
+            let args_c = args.to_owned();
+            spawn_heavy_command(state, chat_id.0, msg.id.0, async move {
+                handle_sticker_top_command(&bot_c, &state_c, &msg_c, &args_c).await
             });
         }
         BotCommand::QuoteSettings => {

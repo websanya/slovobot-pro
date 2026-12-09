@@ -105,9 +105,10 @@ pub async fn ingest_message_and_analytics(
             INSERT INTO messages (
                 chat_id, message_id, message_thread_id, user_id, sender_chat_id,
                 sender_name_cache, reply_to_message_id, forward_origin, text,
-                entities, media_type, file_id, file_unique_id, is_topic_message, created_at
+                entities, media_type, file_id, file_unique_id, media_group_id,
+                special_payload, is_topic_message, created_at
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $32, $33, $14, $15)
             ON CONFLICT (chat_id, message_id) DO NOTHING
             RETURNING 1
         ),
@@ -201,6 +202,8 @@ pub async fn ingest_message_and_analytics(
     .bind(forward)
     .bind(&words)
     .bind(&counts)
+    .bind(msg.media_group_id)
+    .bind(&msg.special_payload)
     .fetch_one(&mut *tx)
     .await?;
 

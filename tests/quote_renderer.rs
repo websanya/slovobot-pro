@@ -5,8 +5,9 @@ use std::sync::Arc;
 use image::{Rgba, RgbaImage};
 
 use slovobot_pro::render::{
-    QuoteBubbleInput, QuoteEntity, QuoteEntityKind, QuoteOutputFormat, QuoteRenderJob,
-    QuoteReplyPreview, render_sync,
+    PollOptionCard, QuoteBackdrop, QuoteBubbleInput, QuoteBubbleStyle, QuoteEntity,
+    QuoteEntityKind, QuoteOutputFormat, QuoteRenderJob, QuoteReplyPreview, QuoteSpecialCard,
+    QuotedFragment, render_sync,
 };
 
 fn synthetic_avatar() -> Arc<RgbaImage> {
@@ -83,6 +84,7 @@ fn renders_rich_multi_message_quote_png_and_webp() {
                 sender_id: 1001,
                 sender_name: "Вебсаня".to_owned(),
                 role_badge: Some("владелец".to_owned()),
+                topic_name: Some("Разработка".to_owned()),
                 avatar_rgba: Some(synthetic_avatar()),
                 text: text1.to_owned(),
                 entities: vec![
@@ -102,40 +104,53 @@ fn renders_rich_multi_message_quote_png_and_webp() {
                         kind: QuoteEntityKind::Code,
                     },
                 ],
+                quoted_fragment: None,
                 reply: None,
                 media_rgba: None,
+                album_media: vec![],
+                special: None,
                 custom_emojis: custom_emojis.clone(),
             },
             QuoteBubbleInput {
                 sender_id: 1001,
                 sender_name: "Вебсаня".to_owned(),
                 role_badge: Some("владелец".to_owned()),
+                topic_name: None,
                 avatar_rgba: Some(synthetic_avatar()),
-                text: "Второе сообщение подряд — склеивается в одну группу!".to_owned(),
+                text: "Второе сообщение подряд склеивается в одну группу!".to_owned(),
                 entities: vec![],
+                quoted_fragment: None,
                 reply: None,
                 media_rgba: None,
+                album_media: vec![],
+                special: None,
                 custom_emojis: HashMap::new(),
             },
             QuoteBubbleInput {
                 sender_id: 2002,
                 sender_name: "Кирилл Тестов".to_owned(),
                 role_badge: Some("админ".to_owned()),
+                topic_name: None,
                 avatar_rgba: None, // tests deterministic gradient initials fallback
                 text: "А это ответ с медиа и умной обрезкой 🔥".to_owned(),
                 entities: vec![],
+                quoted_fragment: None,
                 reply: Some(QuoteReplyPreview {
                     author_id: 1001,
                     author_name: "Вебсаня".to_owned(),
                     snippet: "Проверка цитаты: жирный, курсив, код и 😊🔥".to_owned(),
                 }),
                 media_rgba: Some(synthetic_photo()),
+                album_media: vec![],
+                special: None,
                 custom_emojis: HashMap::new(),
             },
         ],
         scale: 2.0,
+        style: QuoteBubbleStyle::Glass,
         output_format: QuoteOutputFormat::PngImage,
         show_role_badge: true,
+        show_topic_badge: true,
         smart_crop: true,
         twemoji_map: twemoji.clone(),
     };
@@ -174,5 +189,297 @@ fn renders_rich_multi_message_quote_png_and_webp() {
     if let Ok(dir) = std::env::var("QUOTE_SAMPLE_DIR") {
         let out_dir = PathBuf::from(dir);
         let _ = std::fs::write(out_dir.join("sample_multi_quote.webp"), &webp.bytes);
+    }
+}
+
+fn synthetic_tile(r: u8, g: u8, b: u8) -> Arc<RgbaImage> {
+    let mut img = RgbaImage::new(320, 240);
+    for y in 0..240 {
+        for x in 0..320 {
+            let dr = ((x * 55) / 320) as u8;
+            let dg = ((y * 55) / 240) as u8;
+            img.put_pixel(
+                x,
+                y,
+                Rgba([r.saturating_add(dr), g.saturating_add(dg), b, 255]),
+            );
+        }
+    }
+    Arc::new(img)
+}
+
+#[test]
+fn renders_glass_partial_quote_backdrops_and_9x16_story() {
+    let mut twemoji = HashMap::new();
+    twemoji.insert("🔥".to_owned(), synthetic_emoji_rgba([255, 110, 48, 255]));
+
+    let frag_text = "Главное правило продакшна: никогда не верь кешу без проверки 🔥";
+    let bold_len = "Главное правило продакшна:".encode_utf16().count();
+
+    let base_bubble = QuoteBubbleInput {
+        sender_id: 3003,
+        sender_name: "Александр".to_owned(),
+        role_badge: Some("архитектор".to_owned()),
+        topic_name: Some("Инциденты".to_owned()),
+        avatar_rgba: Some(synthetic_avatar()),
+        text: String::new(),
+        entities: vec![],
+        quoted_fragment: Some(QuotedFragment {
+            text: frag_text.to_owned(),
+            entities: vec![QuoteEntity {
+                offset_utf16: 0,
+                length_utf16: bold_len,
+                kind: QuoteEntityKind::Bold,
+            }],
+        }),
+        reply: None,
+        media_rgba: None,
+        album_media: vec![],
+        special: None,
+        custom_emojis: HashMap::new(),
+    };
+
+    // 1. Glass bubble on Aurora backdrop photo (/q i)
+    let aurora_job = QuoteRenderJob {
+        messages: vec![base_bubble.clone()],
+        scale: 2.0,
+        style: QuoteBubbleStyle::Glass,
+        output_format: QuoteOutputFormat::BackdropPhoto {
+            backdrop: QuoteBackdrop::Aurora,
+        },
+        show_role_badge: true,
+        show_topic_badge: true,
+        smart_crop: false,
+        twemoji_map: twemoji.clone(),
+    };
+    let aurora_png = render_sync(&aurora_job).expect("aurora backdrop photo renders");
+    assert!(aurora_png.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert!(aurora_png.width >= 350 && aurora_png.height >= 200);
+
+    // 2. Classic bubble on Mesh & Doodle backdrops
+    for (name, backdrop) in [
+        ("mesh", QuoteBackdrop::Mesh),
+        ("doodle", QuoteBackdrop::Doodle),
+    ] {
+        let j = QuoteRenderJob {
+            style: QuoteBubbleStyle::Classic,
+            output_format: QuoteOutputFormat::BackdropPhoto { backdrop },
+            ..aurora_job.clone()
+        };
+        let out = render_sync(&j).expect("backdrop renders");
+        assert!(out.bytes.starts_with(b"\x89PNG\r\n\x1a\n"), "{name} PNG");
+    }
+
+    // 3. Exact 1080x1920 Telegram Stories vertical card (/q s)
+    let story_job = QuoteRenderJob {
+        output_format: QuoteOutputFormat::StoryPhoto {
+            backdrop: QuoteBackdrop::Aurora,
+        },
+        ..aurora_job.clone()
+    };
+    let story = render_sync(&story_job).expect("story 9:16 renders");
+    assert_eq!(story.width, 1080);
+    assert_eq!(story.height, 1920);
+
+    if let Ok(dir) = std::env::var("QUOTE_SAMPLE_DIR") {
+        let out_dir = PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&out_dir);
+        let _ = std::fs::write(
+            out_dir.join("sample_glass_partial_aurora.png"),
+            &aurora_png.bytes,
+        );
+        let _ = std::fs::write(out_dir.join("sample_story_9x16.png"), &story.bytes);
+    }
+}
+
+#[test]
+fn renders_all_special_cards_service_pill_and_album_collage() {
+    let mut twemoji = HashMap::new();
+    twemoji.insert("📌".to_owned(), synthetic_emoji_rgba([240, 88, 96, 255]));
+    twemoji.insert("🎉".to_owned(), synthetic_emoji_rgba([255, 200, 72, 255]));
+
+    let bubbles = vec![
+        QuoteBubbleInput {
+            sender_id: 0,
+            sender_name: String::new(),
+            role_badge: None,
+            topic_name: None,
+            avatar_rgba: None,
+            text: String::new(),
+            entities: vec![],
+            quoted_fragment: None,
+            reply: None,
+            media_rgba: None,
+            album_media: vec![],
+            special: Some(QuoteSpecialCard::Service {
+                text: "📌 Вебсаня закрепил сообщение".to_owned(),
+            }),
+            custom_emojis: HashMap::new(),
+        },
+        QuoteBubbleInput {
+            sender_id: 1001,
+            sender_name: "Вебсаня".to_owned(),
+            role_badge: Some("владелец".to_owned()),
+            topic_name: Some("Релизы".to_owned()),
+            avatar_rgba: Some(synthetic_avatar()),
+            text: String::new(),
+            entities: vec![],
+            quoted_fragment: None,
+            reply: None,
+            media_rgba: None,
+            album_media: vec![],
+            special: Some(QuoteSpecialCard::Poll {
+                question: "Какой стиль цитат оставляем по умолчанию?".to_owned(),
+                is_quiz: false,
+                is_closed: false,
+                total_voters: 42,
+                options: vec![
+                    PollOptionCard {
+                        text: "Glass с градиентом".to_owned(),
+                        voter_count: 34,
+                    },
+                    PollOptionCard {
+                        text: "Classic".to_owned(),
+                        voter_count: 8,
+                    },
+                ],
+            }),
+            custom_emojis: HashMap::new(),
+        },
+        QuoteBubbleInput {
+            sender_id: 2002,
+            sender_name: "Кирилл".to_owned(),
+            role_badge: None,
+            topic_name: None,
+            avatar_rgba: None,
+            text: String::new(),
+            entities: vec![],
+            quoted_fragment: None,
+            reply: None,
+            media_rgba: None,
+            album_media: vec![],
+            special: Some(QuoteSpecialCard::Voice {
+                duration_secs: 47,
+                seed: 987_654_321,
+            }),
+            custom_emojis: HashMap::new(),
+        },
+        QuoteBubbleInput {
+            sender_id: 2002,
+            sender_name: "Кирилл".to_owned(),
+            role_badge: None,
+            topic_name: None,
+            avatar_rgba: None,
+            text: String::new(),
+            entities: vec![],
+            quoted_fragment: None,
+            reply: None,
+            media_rgba: None,
+            album_media: vec![],
+            special: Some(QuoteSpecialCard::Audio {
+                title: "Midnight Rust".to_owned(),
+                performer: Some("Compiler FM".to_owned()),
+                duration_secs: 214,
+            }),
+            custom_emojis: HashMap::new(),
+        },
+        QuoteBubbleInput {
+            sender_id: 3003,
+            sender_name: "Мария".to_owned(),
+            role_badge: None,
+            topic_name: None,
+            avatar_rgba: None,
+            text: String::new(),
+            entities: vec![],
+            quoted_fragment: None,
+            reply: None,
+            media_rgba: Some(synthetic_photo()),
+            album_media: vec![],
+            special: Some(QuoteSpecialCard::VideoNote { duration_secs: 18 }),
+            custom_emojis: HashMap::new(),
+        },
+        QuoteBubbleInput {
+            sender_id: 4004,
+            sender_name: "Денис".to_owned(),
+            role_badge: None,
+            topic_name: None,
+            avatar_rgba: None,
+            text: String::new(),
+            entities: vec![],
+            quoted_fragment: None,
+            reply: None,
+            media_rgba: None,
+            album_media: vec![],
+            special: Some(QuoteSpecialCard::Location {
+                latitude: 55.7558,
+                longitude: 37.6173,
+                title: Some("Красная площадь".to_owned()),
+                address: Some("Москва, Россия".to_owned()),
+            }),
+            custom_emojis: HashMap::new(),
+        },
+        QuoteBubbleInput {
+            sender_id: 4004,
+            sender_name: "Денис".to_owned(),
+            role_badge: None,
+            topic_name: None,
+            avatar_rgba: None,
+            text: String::new(),
+            entities: vec![],
+            quoted_fragment: None,
+            reply: None,
+            media_rgba: None,
+            album_media: vec![],
+            special: Some(QuoteSpecialCard::Document {
+                file_name: "architecture-v2.pdf".to_owned(),
+                size_bytes: 2_450_000,
+                mime: Some("application/pdf".to_owned()),
+            }),
+            custom_emojis: HashMap::new(),
+        },
+        QuoteBubbleInput {
+            sender_id: 5005,
+            sender_name: "Олег".to_owned(),
+            role_badge: None,
+            topic_name: None,
+            avatar_rgba: None,
+            text: "Фотографии с митапа (альбом из 5 фото)".to_owned(),
+            entities: vec![],
+            quoted_fragment: None,
+            reply: None,
+            media_rgba: None,
+            album_media: vec![
+                synthetic_tile(180, 65, 85),
+                synthetic_tile(55, 130, 195),
+                synthetic_tile(60, 165, 115),
+                synthetic_tile(185, 135, 55),
+                synthetic_tile(135, 80, 195),
+            ],
+            special: None,
+            custom_emojis: HashMap::new(),
+        },
+    ];
+
+    let job = QuoteRenderJob {
+        messages: bubbles,
+        scale: 2.0,
+        style: QuoteBubbleStyle::Glass,
+        output_format: QuoteOutputFormat::BackdropPhoto {
+            backdrop: QuoteBackdrop::Mesh,
+        },
+        show_role_badge: true,
+        show_topic_badge: true,
+        smart_crop: false,
+        twemoji_map: twemoji,
+    };
+
+    let out = render_sync(&job).expect("rich special cards + album collage renders");
+    assert!(out.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert!(out.width >= 400 && out.height >= 1200);
+
+    if let Ok(dir) = std::env::var("QUOTE_SAMPLE_DIR") {
+        let out_dir = PathBuf::from(dir);
+        let _ = std::fs::create_dir_all(&out_dir);
+        let _ = std::fs::write(out_dir.join("sample_special_cards_album.png"), &out.bytes);
     }
 }

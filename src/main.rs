@@ -226,6 +226,10 @@ async fn async_main(args: Vec<String>) -> Result<()> {
         .max_capacity(64)
         .time_to_live(Duration::from_secs(900))
         .build();
+    let pending_pack_imports = SyncCache::builder()
+        .max_capacity(32)
+        .time_to_live(Duration::from_secs(900))
+        .build();
 
     let state = AppState {
         cfg: Arc::clone(&cfg),
@@ -251,6 +255,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
         chat_ranks,
         pack_locks: Arc::new(DashMap::new()),
         pending_pack_creations,
+        pending_pack_imports,
     };
     let bot_for_shutdown = bot.clone();
     let state_for_shutdown = state.clone();
@@ -329,6 +334,7 @@ async fn register_bot_commands(bot: &AppBot, rule_enabled: bool) {
         TgBotCommand::new("me", "Моя активность и лексикон"),
         TgBotCommand::new("top", "Топ-100 слов чата"),
         TgBotCommand::new("q", "Сделать цитату-стикер"),
+        TgBotCommand::new("qtop", "Топ стикеров группы по использованию"),
         TgBotCommand::new("toxic", "Кто токсик чата"),
         TgBotCommand::new("nofuck_challenge", "Вызов «Без мата»"),
         TgBotCommand::new("rating", "Рейтинг репутации"),

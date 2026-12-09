@@ -2,19 +2,20 @@ use chrono::{Duration, Utc};
 use sqlx::PgPool;
 use teloxide::net::Download;
 use teloxide::payloads::{
-    SendChatActionSetters, SendDocumentSetters, SendMessageSetters, SendStickerSetters,
+    SendChatActionSetters, SendDocumentSetters, SendMessageSetters, SendPhotoSetters,
+    SendStickerSetters,
 };
 use teloxide::prelude::*;
 use teloxide::types::{
-    ChatAction, ChatKind, ChatMemberKind, InputFile, LinkPreviewOptions, MessageEntityKind,
-    ParseMode, ReplyParameters, ThreadId,
+    ChatAction, ChatKind, ChatMemberKind, InputFile, LinkPreviewOptions, MessageEntity,
+    MessageEntityKind, ParseMode, PollType, ReplyParameters, ThreadId,
 };
 use tracing::debug;
 
 use crate::bot::AppBot;
 use crate::db::archive;
 use crate::error::AppResult;
-use crate::render::{QuoteEntity, QuoteEntityKind};
+use crate::render::{PollOptionCard, QuoteEntity, QuoteEntityKind, QuoteSpecialCard};
 
 /// Safe per-chunk ceiling (Telegram enforces 4096 UTF-16 code units for text messages).
 const MAX_TELEGRAM_HTML_UTF16: usize = 3950;
@@ -213,6 +214,33 @@ pub async fn send_png_document(
     }
 }
 
+pub async fn send_png_photo(
+    bot: &AppBot,
+    chat_id: ChatId,
+    thread_id: Option<ThreadId>,
+    reply_to: Option<teloxide::types::MessageId>,
+    bytes: Vec<u8>,
+) -> AppResult<Message> {
+    let build = |tid: Option<ThreadId>, data: Vec<u8>| {
+        let mut req = bot.send_photo(chat_id, InputFile::memory(data).file_name("quote.png"));
+        if let Some(t) = tid {
+            req = req.message_thread_id(t);
+        }
+        if let Some(r) = reply_to {
+            req = req.reply_parameters(ReplyParameters::new(r).allow_sending_without_reply());
+        }
+        req
+    };
+
+    match build(thread_id, bytes.clone()).await {
+        Ok(m) => Ok(m),
+        Err(err) if thread_id.is_some() && is_thread_not_found(&err) => {
+            Ok(build(None, bytes).await?)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
 pub fn is_thread_not_found(err: &teloxide::RequestError) -> bool {
     let msg = err.to_string().to_lowercase();
     msg.contains("message thread not found") || msg.contains("topic_closed")
@@ -391,12 +419,8 @@ pub async fn download_file_bytes(bot: &AppBot, file_id: &str) -> Option<Vec<u8>>
     Some(writer.buf)
 }
 
-/// Convert Telegram `MessageEntity` list into serializable `QuoteEntity` items.
-pub fn extract_quote_entities(msg: &Message) -> Vec<QuoteEntity> {
-    let raw = msg.entities().or_else(|| msg.caption_entities());
-    let Some(list) = raw else {
-        return Vec::new();
-    };
+/// Convert a slice of Telegram `MessageEntity` items into serializable `QuoteEntity` items.
+pub fn convert_message_entities(list: &[MessageEntity]) -> Vec<QuoteEntity> {
     let mut out = Vec::with_capacity(list.len());
     for ent in list {
         let kind = match &ent.kind {
@@ -430,6 +454,237 @@ pub fn extract_quote_entities(msg: &Message) -> Vec<QuoteEntity> {
         });
     }
     out
+}
+
+/// Convert Telegram `MessageEntity` list from a `Message` into serializable `QuoteEntity` items.
+pub fn extract_quote_entities(msg: &Message) -> Vec<QuoteEntity> {
+    let raw = msg.entities().or_else(|| msg.caption_entities());
+    match raw {
+        Some(list) => convert_message_entities(list),
+        None => Vec::new(),
+    }
+}
+
+/// Extract structured rich-card metadata for special message types (polls, voice, audio,
+/// video notes, contacts, locations, venues, documents, giveaways, stories, and service events).
+pub fn extract_special_card(msg: &Message) -> Option<QuoteSpecialCard> {
+    if let Some(poll) = msg.poll() {
+        return Some(QuoteSpecialCard::Poll {
+            question: poll.question.clone(),
+            is_quiz: matches!(poll.poll_type, PollType::Quiz),
+            is_closed: poll.is_closed,
+            total_voters: poll.total_voter_count,
+            options: poll
+                .options
+                .iter()
+                .map(|o| PollOptionCard {
+                    text: o.text.clone(),
+                    voter_count: o.voter_count,
+                })
+                .collect(),
+        });
+    }
+    if let Some(voice) = msg.voice() {
+        let seed = voice.file.unique_id.0.bytes().fold(
+            u64::from(voice.duration.seconds()).wrapping_add(17),
+            |acc, b| acc.wrapping_mul(31).wrapping_add(u64::from(b)),
+        );
+        return Some(QuoteSpecialCard::Voice {
+            duration_secs: voice.duration.seconds(),
+            seed,
+        });
+    }
+    if let Some(audio) = msg.audio() {
+        let title = audio
+            .title
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| audio.file_name.clone().filter(|s| !s.trim().is_empty()))
+            .unwrap_or_else(|| "Аудиозапись".to_owned());
+        return Some(QuoteSpecialCard::Audio {
+            title,
+            performer: audio.performer.clone(),
+            duration_secs: audio.duration.seconds(),
+        });
+    }
+    if let Some(vn) = msg.video_note() {
+        return Some(QuoteSpecialCard::VideoNote {
+            duration_secs: vn.duration.seconds(),
+        });
+    }
+    if let Some(contact) = msg.contact() {
+        let name = match contact.last_name.as_deref() {
+            Some(last) if !last.trim().is_empty() => format!("{} {last}", contact.first_name),
+            _ => contact.first_name.clone(),
+        };
+        return Some(QuoteSpecialCard::Contact {
+            name,
+            phone: contact.phone_number.clone(),
+        });
+    }
+    if let Some(venue) = msg.venue() {
+        return Some(QuoteSpecialCard::Location {
+            latitude: venue.location.latitude,
+            longitude: venue.location.longitude,
+            title: Some(venue.title.clone()),
+            address: Some(venue.address.clone()),
+        });
+    }
+    if let Some(loc) = msg.location() {
+        return Some(QuoteSpecialCard::Location {
+            latitude: loc.latitude,
+            longitude: loc.longitude,
+            title: None,
+            address: None,
+        });
+    }
+    if let Some(doc) = msg.document() {
+        return Some(QuoteSpecialCard::Document {
+            file_name: doc
+                .file_name
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "Файл".to_owned()),
+            size_bytes: doc.file.size,
+            mime: doc.mime_type.as_ref().map(|m| m.to_string()),
+        });
+    }
+    if let Some(gw) = msg.giveaway() {
+        return Some(QuoteSpecialCard::Giveaway {
+            title: format!("Розыгрыш · {} поб.", gw.winner_count),
+            subtitle: format!("Итоги {}", gw.winners_selection_date.format("%d.%m.%Y")),
+        });
+    }
+    if let Some(gww) = msg.giveaway_winners() {
+        return Some(QuoteSpecialCard::Giveaway {
+            title: "Победители розыгрыша".to_owned(),
+            subtitle: format!("Победителей: {}", gww.winner_count),
+        });
+    }
+    if let Some(gwc) = msg.giveaway_completed() {
+        return Some(QuoteSpecialCard::Giveaway {
+            title: "Розыгрыш завершен".to_owned(),
+            subtitle: format!("Победителей: {}", gwc.winner_count),
+        });
+    }
+    if let Some(story) = msg.story() {
+        let chat_title = story
+            .chat
+            .title()
+            .or_else(|| story.chat.first_name())
+            .unwrap_or("Telegram")
+            .to_owned();
+        return Some(QuoteSpecialCard::Story { chat_title });
+    }
+
+    // Service messages (rendered as centered glass pills)
+    if let Some(pinned) = msg.pinned_message() {
+        let snippet = pinned
+            .regular_message()
+            .and_then(|m| m.text().or_else(|| m.caption()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| {
+                let short: String = s.chars().take(40).collect();
+                if s.chars().count() > 40 {
+                    format!("Закреплено: «{short}…»")
+                } else {
+                    format!("Закреплено: «{short}»")
+                }
+            })
+            .unwrap_or_else(|| "Закреплено сообщение".to_owned());
+        return Some(QuoteSpecialCard::Service { text: snippet });
+    }
+    if let Some(title) = msg.new_chat_title() {
+        return Some(QuoteSpecialCard::Service {
+            text: format!("Название группы изменено на «{title}»"),
+        });
+    }
+    if msg.new_chat_photo().is_some() {
+        return Some(QuoteSpecialCard::Service {
+            text: "Фото группы обновлено".to_owned(),
+        });
+    }
+    if msg.is_delete_chat_photo() {
+        return Some(QuoteSpecialCard::Service {
+            text: "Фото группы удалено".to_owned(),
+        });
+    }
+    if let Some(members) = msg.new_chat_members() {
+        let names: Vec<String> = members
+            .iter()
+            .take(4)
+            .map(|u| u.first_name.clone())
+            .collect();
+        let text = if names.is_empty() {
+            "Новые участники в группе".to_owned()
+        } else {
+            format!("В группе: {}", names.join(", "))
+        };
+        return Some(QuoteSpecialCard::Service { text });
+    }
+    if let Some(left) = msg.left_chat_member() {
+        return Some(QuoteSpecialCard::Service {
+            text: format!("{} покидает группу", left.first_name),
+        });
+    }
+    if let Some(ftc) = msg.forum_topic_created() {
+        return Some(QuoteSpecialCard::Service {
+            text: format!("Создана тема «{}»", ftc.name),
+        });
+    }
+    if let Some(fte) = msg.forum_topic_edited() {
+        let text = match fte.name.as_deref() {
+            Some(n) if !n.trim().is_empty() => format!("Тема переименована в «{n}»"),
+            _ => "Значок темы изменен".to_owned(),
+        };
+        return Some(QuoteSpecialCard::Service { text });
+    }
+    if msg.forum_topic_closed().is_some() {
+        return Some(QuoteSpecialCard::Service {
+            text: "Тема закрыта".to_owned(),
+        });
+    }
+    if msg.forum_topic_reopened().is_some() {
+        return Some(QuoteSpecialCard::Service {
+            text: "Тема снова открыта".to_owned(),
+        });
+    }
+    if msg.general_forum_topic_hidden().is_some() {
+        return Some(QuoteSpecialCard::Service {
+            text: "Тема «General» скрыта".to_owned(),
+        });
+    }
+    if msg.general_forum_topic_unhidden().is_some() {
+        return Some(QuoteSpecialCard::Service {
+            text: "Тема «General» снова показана".to_owned(),
+        });
+    }
+    if let Some(boost) = msg.boost_added() {
+        return Some(QuoteSpecialCard::Service {
+            text: format!("Группа получила буст (+{})", boost.boost_count),
+        });
+    }
+    if msg.video_chat_started().is_some() {
+        return Some(QuoteSpecialCard::Service {
+            text: "Видеочат начат".to_owned(),
+        });
+    }
+    if msg.video_chat_ended().is_some() {
+        return Some(QuoteSpecialCard::Service {
+            text: "Видеочат завершен".to_owned(),
+        });
+    }
+    if let Some(vcs) = msg.video_chat_scheduled() {
+        return Some(QuoteSpecialCard::Service {
+            text: format!(
+                "Видеочат запланирован на {}",
+                vcs.start_date.format("%d.%m %H:%M UTC")
+            ),
+        });
+    }
+
+    None
 }
 
 /// Extract UTF-8 byte ranges for code/pre/url entities so profanity detection skips code blocks and URLs.
@@ -523,6 +778,24 @@ pub fn extract_media_info(msg: &Message) -> (&'static str, Option<String>, Optio
             Some(doc.file.id.0.clone()),
             Some(doc.file.unique_id.0.clone()),
         );
+    }
+    if msg.poll().is_some() {
+        return ("poll", None, None);
+    }
+    if msg.contact().is_some() {
+        return ("contact", None, None);
+    }
+    if msg.venue().is_some() || msg.location().is_some() {
+        return ("location", None, None);
+    }
+    if msg.story().is_some() {
+        return ("story", None, None);
+    }
+    if msg.giveaway().is_some()
+        || msg.giveaway_winners().is_some()
+        || msg.giveaway_completed().is_some()
+    {
+        return ("giveaway", None, None);
     }
     ("text", None, None)
 }
