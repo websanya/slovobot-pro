@@ -56,6 +56,7 @@ pub struct AppState {
     pub tasks: TaskTracker,
     pub shutdown: CancellationToken,
     pub active_nofuck: Arc<DashSet<(i64, i64)>>,
+    pub pending_bot_memberships: Arc<DashMap<i64, handlers::PendingBotMembership>>,
     pub known_chats: SyncCache<i64, ChatMeta>,
     pub known_users: SyncCache<i64, UserMeta>,
     pub rep_triggers: SyncCache<i64, Arc<ChatRepTriggers>>,

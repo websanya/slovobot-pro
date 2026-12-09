@@ -229,8 +229,26 @@ pub async fn get_leaderboard(
 
 pub async fn load_active_participants(pool: &PgPool) -> AppResult<Vec<(i64, i64)>> {
     let rows = sqlx::query_as::<_, (i64, i64)>(
-        "SELECT chat_id, user_id FROM nofuck_challenges WHERE active = TRUE",
+        r#"
+        SELECT c.chat_id, c.user_id
+        FROM nofuck_challenges c
+        LEFT JOIN chats ch USING (chat_id)
+        WHERE c.active AND (ch.bot_status IS NULL OR ch.bot_status NOT IN ('left', 'kicked'))
+        "#,
     )
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+pub async fn load_active_participants_for_chat(
+    pool: &PgPool,
+    chat_id: i64,
+) -> AppResult<Vec<(i64, i64)>> {
+    let rows = sqlx::query_as::<_, (i64, i64)>(
+        "SELECT chat_id, user_id FROM nofuck_challenges WHERE chat_id = $1 AND active",
+    )
+    .bind(chat_id)
     .fetch_all(pool)
     .await?;
     Ok(rows)

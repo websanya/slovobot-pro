@@ -1,12 +1,20 @@
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
-use chrono::{Duration, Utc};
-use sqlx::postgres::PgPoolOptions;
+use chrono::{DateTime, Duration, Utc};
+use moka::sync::Cache;
+use serde_json::{Value, json};
+use sqlx::{PgPool, postgres::PgPoolOptions};
+use teloxide::prelude::*;
+use teloxide::types::ChatMemberUpdated;
 
-use slovobot_pro::config::{ReputationConfig, ToxicConfig};
+use slovobot_pro::bot::handlers::{handle_edited_message, handle_message, handle_my_chat_member};
+use slovobot_pro::bot::{AppBot, AppState, ChatMeta};
+use slovobot_pro::config::{AppConfig, ReputationConfig, ToxicConfig};
 use slovobot_pro::db::Database;
 use slovobot_pro::db::anek;
-use slovobot_pro::db::archive::{self, NewMessage};
+use slovobot_pro::db::archive::{self, EditedMessage, NewMessage};
 use slovobot_pro::db::media_pool;
 use slovobot_pro::db::nofuck::{self, ChallengeStartOutcome};
 use slovobot_pro::db::quotes::{self, LinkPackOutcome, QuoteSettings};
@@ -15,6 +23,7 @@ use slovobot_pro::db::stats::{self as db_stats, CounterIncrement};
 use slovobot_pro::db::toxic::{self, PassiveToxicOutcome, ToxicNominationOutcome};
 use slovobot_pro::features::stats::compute_hot_threads_24h;
 use slovobot_pro::features::text::tokenize_words;
+use slovobot_pro::render::{QuoteEntity, QuoteEntityKind, QuoteRenderer, assets::AssetCache};
 
 async fn maybe_test_db() -> Option<Database> {
     let url = std::env::var("DATABASE_URL").ok()?;
@@ -22,7 +31,7 @@ async fn maybe_test_db() -> Option<Database> {
         .max_connections(8)
         .connect(&url)
         .await
-        .expect("connect to test PostgreSQL 17");
+        .expect("connect to test PostgreSQL");
     let db = Database::from_pool(pool);
     db.migrate().await.expect("run migrations");
     Some(db)
@@ -132,6 +141,7 @@ async fn full_postgres_integration_suite() {
         Some("Test Rust Group"),
         None,
         true,
+        false,
     )
     .await
     .unwrap();
@@ -912,6 +922,7 @@ async fn full_postgres_integration_suite() {
         Some("Old Group Name"),
         None,
         false,
+        false,
     )
     .await
     .unwrap();
@@ -997,6 +1008,7 @@ async fn full_postgres_integration_suite() {
         Some("Completely Renamed Group"),
         None,
         false,
+        false,
     )
     .await
     .unwrap();
@@ -1015,6 +1027,7 @@ async fn full_postgres_integration_suite() {
         "supergroup",
         Some("Completely Renamed Group"),
         None,
+        false,
         false,
     )
     .await
@@ -1070,6 +1083,9 @@ async fn full_postgres_integration_suite() {
     .await
     .unwrap();
 
+    let (bot, state) = test_bot_state(&db);
+    let membership = verify_membership_updates(&bot, &state, old_group_id, alice).await;
+
     // Perform atomic group -> supergroup migration
     assert!(
         archive::migrate_chat_id(pool, old_group_id, new_supergroup_id)
@@ -1103,6 +1119,7 @@ async fn full_postgres_integration_suite() {
             .await
             .unwrap()
     );
+    assert_eq!(stored_membership(pool, new_supergroup_id).await, membership);
     let migrated_member = archive::get_chat_member(pool, new_supergroup_id, alice)
         .await
         .unwrap()
@@ -1124,4 +1141,604 @@ async fn full_postgres_integration_suite() {
         .unwrap();
     assert_eq!(migrated_top.len(), 1);
     assert_eq!(migrated_top[0].use_count, 2);
+
+    let late_removal = membership_update(
+        old_group_id,
+        alice,
+        state.bot_user_id,
+        json!({"status": "member"}),
+        json!({"status": "left"}),
+    );
+    handle_my_chat_member(bot.clone(), late_removal, state.clone())
+        .await
+        .unwrap();
+    let old_chat_exists: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM chats WHERE chat_id = $1)")
+            .bind(old_group_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert!(!old_chat_exists);
+    assert_eq!(stored_membership(pool, new_supergroup_id).await, membership);
+    verify_message_edits(&bot, &state, chat_id, bob).await;
+    verify_active_traffic_heals_membership(&bot, &state, chat_id, alice).await;
+}
+
+fn test_bot_state(db: &Database) -> (AppBot, AppState) {
+    let cfg = Arc::new(AppConfig::default());
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let bot = Bot::with_client("test-token", http.clone())
+        .set_api_url("http://localhost:0".parse().unwrap())
+        .throttle(Default::default());
+    let state = AppState {
+        assets: AssetCache::new(
+            cfg.storage.cache_dir.clone(),
+            cfg.storage.twemoji_base_url.clone(),
+            http.clone(),
+        ),
+        cfg,
+        db: db.clone(),
+        llm_http: http.clone(),
+        http,
+        renderer: QuoteRenderer::new(1),
+        metrics: Default::default(),
+        bot_username: Arc::new("testbot".to_owned()),
+        bot_user_id: 1,
+        llm_cooldowns: Cache::new(10),
+        dm_forward_batches: Default::default(),
+        tasks: Default::default(),
+        shutdown: Default::default(),
+        active_nofuck: Default::default(),
+        pending_bot_memberships: Default::default(),
+        known_chats: Cache::new(10),
+        known_users: Cache::new(10),
+        rep_triggers: Cache::new(10),
+        rating_enabled: Cache::new(10),
+        gif_enabled: Cache::new(10),
+        toxic_holders: Cache::new(10),
+        chat_ranks: Cache::new(10),
+        pack_locks: Default::default(),
+        pending_pack_creations: Cache::new(10),
+        pending_pack_imports: Cache::new(10),
+    };
+    (bot, state)
+}
+
+async fn stored_membership(pool: &PgPool, chat_id: i64) -> (String, bool, DateTime<Utc>) {
+    sqlx::query_as(
+        "SELECT bot_status, bot_is_admin, bot_status_updated_at FROM chats WHERE chat_id = $1",
+    )
+    .bind(chat_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+fn membership_update(
+    chat_id: i64,
+    actor_id: i64,
+    bot_id: i64,
+    mut old: Value,
+    mut new: Value,
+) -> ChatMemberUpdated {
+    let bot_user = json!({"id": bot_id, "is_bot": true, "first_name": "Test"});
+    old["user"] = bot_user.clone();
+    new["user"] = bot_user;
+    serde_json::from_value(json!({
+        "chat": {"id": chat_id, "type": "group", "title": "Old Group Name"},
+        "from": {"id": actor_id, "is_bot": false, "first_name": "Tester"},
+        "date": Utc::now().timestamp(),
+        "old_chat_member": old,
+        "new_chat_member": new
+    }))
+    .unwrap()
+}
+
+async fn verify_membership_updates(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: i64,
+    user_id: i64,
+) -> (String, bool, DateTime<Utc>) {
+    let pool = state.db.pool();
+    let member = json!({"status": "member"});
+    let admin = json!({
+        "status": "administrator", "is_anonymous": false, "can_be_edited": true,
+        "can_manage_chat": true, "can_change_info": true, "can_delete_messages": true,
+        "can_manage_video_chats": false, "can_invite_users": true,
+        "can_restrict_members": true, "can_promote_members": false
+    });
+    let restricted = json!({
+        "status": "restricted", "until_date": 0, "is_member": true,
+        "can_send_messages": true, "can_send_audios": false,
+        "can_send_documents": false, "can_send_photos": false,
+        "can_send_videos": false, "can_send_video_notes": false,
+        "can_send_voice_notes": false, "can_send_other_messages": false,
+        "can_add_web_page_previews": false, "can_change_info": false,
+        "can_invite_users": false, "can_pin_messages": false,
+        "can_manage_topics": false, "can_send_polls": false
+    });
+    let mut restricted_non_member = restricted.clone();
+    restricted_non_member["is_member"] = json!(false);
+    let kicked = json!({"status": "kicked", "until_date": 0});
+    let mut previous = json!({"status": "left"});
+    sqlx::query(
+        "UPDATE chats SET gif_enabled = FALSE, custom_rep_triggers = TRUE WHERE chat_id = $1",
+    )
+    .bind(chat_id)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let retry_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .acquire_timeout(std::time::Duration::from_secs(1))
+        .connect_with(pool.connect_options().as_ref().clone())
+        .await
+        .unwrap();
+    let mut retry_state = state.clone();
+    retry_state.db = Database::from_pool(retry_pool);
+
+    for (next, status, is_admin) in [
+        (member.clone(), "member", false),
+        (admin.clone(), "administrator", true),
+        (member.clone(), "member", false),
+        (restricted, "restricted", false),
+        (restricted_non_member.clone(), "left", false),
+        (member.clone(), "member", false),
+        (kicked, "kicked", false),
+        (restricted_non_member, "left", false),
+        (admin, "administrator", true),
+    ] {
+        state.known_chats.insert(
+            chat_id,
+            ChatMeta {
+                chat_type: "group",
+                title: None,
+                username: None,
+                is_forum: false,
+            },
+        );
+        let inactive = matches!(status, "left" | "kicked");
+        if inactive {
+            state.rep_triggers.insert(
+                chat_id,
+                Arc::new(rep::get_chat_triggers(pool, chat_id).await.unwrap()),
+            );
+            state.rating_enabled.insert(chat_id, false);
+            state.gif_enabled.insert(chat_id, false);
+            state.toxic_holders.insert(chat_id, Some(user_id));
+            state.chat_ranks.insert(chat_id, 1);
+        }
+        let update = membership_update(
+            chat_id,
+            user_id,
+            state.bot_user_id,
+            previous.clone(),
+            next.clone(),
+        );
+        if status == "kicked" {
+            let held_connection = retry_state.db.pool().acquire().await.unwrap();
+            let release_connection = async {
+                tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                assert_eq!(stored_membership(pool, chat_id).await.0, "member");
+                assert!(!state.active_nofuck.contains(&(chat_id, user_id)));
+                drop(held_connection);
+            };
+            let (response, ()) = tokio::join!(
+                handle_my_chat_member(bot.clone(), update, retry_state.clone()),
+                release_connection,
+            );
+            response.unwrap();
+        } else if is_admin && previous["is_member"] == false {
+            let held_connection = retry_state.db.pool().acquire().await.unwrap();
+            handle_my_chat_member(bot.clone(), update, retry_state.clone())
+                .await
+                .unwrap();
+            assert_eq!(stored_membership(pool, chat_id).await.0, "left");
+            assert!(state.pending_bot_memberships.contains_key(&chat_id));
+            assert!(!state.active_nofuck.contains(&(chat_id, user_id)));
+            drop(held_connection);
+
+            let retry_message = serde_json::from_value(json!({
+                "chat": {"id": chat_id, "type": "group", "title": "Old Group Name"},
+                "from": {"id": user_id, "is_bot": false, "first_name": "Tester"},
+                "message_id": 9022,
+                "date": Utc::now().timestamp(),
+                "edit_date": Utc::now().timestamp(),
+                "text": "Сообщение после возвращения бота"
+            }))
+            .unwrap();
+            handle_edited_message(bot.clone(), retry_message, retry_state.clone())
+                .await
+                .unwrap();
+            assert!(!state.pending_bot_memberships.contains_key(&chat_id));
+            assert_eq!(
+                state.known_chats.get(&chat_id).unwrap().title.as_deref(),
+                Some("Old Group Name")
+            );
+        } else {
+            handle_my_chat_member(bot.clone(), update, state.clone())
+                .await
+                .unwrap();
+            assert!(state.known_chats.get(&chat_id).is_none());
+        }
+        let stored = stored_membership(pool, chat_id).await;
+        assert_eq!((stored.0.as_str(), stored.1), (status, is_admin));
+        assert_eq!(state.active_nofuck.contains(&(chat_id, user_id)), !inactive);
+        if inactive {
+            assert!(state.known_chats.get(&chat_id).is_none());
+            assert!(state.rep_triggers.get(&chat_id).is_none());
+            assert!(state.rating_enabled.get(&chat_id).is_none());
+            assert!(state.gif_enabled.get(&chat_id).is_none());
+            assert!(state.toxic_holders.get(&chat_id).is_none());
+            assert!(state.chat_ranks.get(&chat_id).is_none());
+            assert!(
+                !nofuck::load_active_participants(pool)
+                    .await
+                    .unwrap()
+                    .contains(&(chat_id, user_id))
+            );
+        }
+        previous = next;
+    }
+
+    let membership = stored_membership(pool, chat_id).await;
+    let mut unrelated = membership_update(
+        chat_id,
+        user_id,
+        state.bot_user_id,
+        previous,
+        json!({"status": "left"}),
+    );
+    unrelated.new_chat_member.user.id = UserId(state.bot_user_id as u64 + 1);
+    state.rating_enabled.insert(chat_id, false);
+    handle_my_chat_member(bot.clone(), unrelated, state.clone())
+        .await
+        .unwrap();
+    assert_eq!(stored_membership(pool, chat_id).await, membership);
+    assert_eq!(state.rating_enabled.get(&chat_id), Some(false));
+    assert!(state.active_nofuck.contains(&(chat_id, user_id)));
+    assert!(!state.pending_bot_memberships.contains_key(&chat_id));
+
+    let flags: (bool, bool, bool) = sqlx::query_as(
+        "SELECT rating_enabled, gif_enabled, custom_rep_triggers FROM chats WHERE chat_id = $1",
+    )
+    .bind(chat_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(flags, (false, false, true));
+    assert_eq!(
+        nofuck::load_active_participants_for_chat(pool, chat_id)
+            .await
+            .unwrap(),
+        vec![(chat_id, user_id)]
+    );
+    membership
+}
+
+async fn verify_message_edits(bot: &AppBot, state: &AppState, chat_id: i64, user_id: i64) {
+    let pool = state.db.pool();
+    let analytics_before = edit_analytics_snapshot(pool, chat_id, user_id).await;
+    let archived_before = state
+        .metrics
+        .messages_archived_total
+        .load(Ordering::Relaxed);
+    let edited_at = DateTime::from_timestamp(Utc::now().timestamp(), 0).unwrap();
+    let created_at = edited_at - Duration::minutes(1);
+    let original = NewMessage {
+        chat_id,
+        message_id: 9020,
+        message_thread_id: Some(77),
+        user_id: Some(user_id),
+        sender_chat_id: None,
+        sender_name_cache: None,
+        reply_to_message_id: Some(100),
+        forward_origin: None,
+        text: Some("Красивый текст"),
+        entities: Some(json!([QuoteEntity {
+            offset_utf16: 0,
+            length_utf16: 14,
+            kind: QuoteEntityKind::Bold,
+        }])),
+        media_type: "text",
+        file_id: None,
+        file_unique_id: None,
+        media_group_id: None,
+        special_payload: None,
+        is_topic_message: true,
+        created_at,
+    };
+    archive::insert_message(pool, &original).await.unwrap();
+    nofuck::start_or_status(pool, chat_id, user_id, created_at)
+        .await
+        .unwrap();
+    state.active_nofuck.insert((chat_id, user_id));
+
+    let mut payload = json!({
+        "chat": {"id": chat_id, "type": "supergroup", "title": "Test Rust Group"},
+        "from": {"id": user_id, "is_bot": false, "first_name": "Tester"},
+        "message_id": original.message_id,
+        "date": edited_at.timestamp(),
+        "edit_date": edited_at.timestamp(),
+        "text": "/nofuck_challenge блять"
+    });
+    for text in ["/nofuck_challenge блять", "/анек@otherbot блять"] {
+        payload["text"] = json!(text);
+        let command_edit = serde_json::from_value(payload.clone()).unwrap();
+        handle_edited_message(bot.clone(), command_edit, state.clone())
+            .await
+            .unwrap();
+        assert!(state.active_nofuck.contains(&(chat_id, user_id)));
+    }
+    assert_eq!(state.metrics.commands_total.load(Ordering::Relaxed), 0);
+
+    payload["text"] = json!("😂 блять");
+    payload["entities"] = json!([{"type": "code", "offset": 3, "length": 5}]);
+    let code_edit = serde_json::from_value(payload.clone()).unwrap();
+    handle_edited_message(bot.clone(), code_edit, state.clone())
+        .await
+        .unwrap();
+    assert!(state.active_nofuck.contains(&(chat_id, user_id)));
+
+    payload["text"] = json!("/ блять");
+    payload["entities"] = json!([]);
+    for _ in 0..2 {
+        let edit = serde_json::from_value(payload.clone()).unwrap();
+        handle_edited_message(bot.clone(), edit, state.clone())
+            .await
+            .unwrap();
+    }
+    let archived = archive::get_message(pool, chat_id, original.message_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(archived.text.as_deref(), Some("/ блять"));
+    assert!(archived.entities.is_none());
+    assert_eq!(archived.created_at, created_at);
+    assert_eq!(archived.reply_to_message_id, original.reply_to_message_id);
+    assert_eq!(archived.message_thread_id, original.message_thread_id);
+    assert!(archived.is_topic_message);
+    let stored_edit_time: DateTime<Utc> =
+        sqlx::query_scalar("SELECT edited_at FROM messages WHERE chat_id = $1 AND message_id = $2")
+            .bind(chat_id)
+            .bind(original.message_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(stored_edit_time, edited_at);
+
+    let challenge: (bool, i32) = sqlx::query_as(
+        "SELECT active, violations FROM nofuck_challenges WHERE chat_id = $1 AND user_id = $2",
+    )
+    .bind(chat_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(challenge, (false, 1));
+    assert!(!state.active_nofuck.contains(&(chat_id, user_id)));
+    assert_eq!(
+        state
+            .metrics
+            .nofuck_violations_total
+            .load(Ordering::Relaxed),
+        1
+    );
+
+    archive::apply_message_edit(
+        pool,
+        &EditedMessage {
+            message: original.clone(),
+            edited_at: created_at,
+        },
+    )
+    .await
+    .unwrap();
+    let archived = archive::get_message(pool, chat_id, original.message_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(archived.text.as_deref(), Some("/ блять"));
+
+    let missing_id = original.message_id + 1;
+    archive::apply_message_edit(
+        pool,
+        &EditedMessage {
+            message: NewMessage {
+                message_id: missing_id,
+                text: Some("Старая подпись"),
+                ..original
+            },
+            edited_at,
+        },
+    )
+    .await
+    .unwrap();
+    let inserted = archive::get_message(pool, chat_id, missing_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(inserted.text.as_deref(), Some("Старая подпись"));
+    assert_eq!(inserted.created_at, created_at);
+
+    let media_id = missing_id + 1;
+    let mut media = json!({
+        "chat": payload["chat"],
+        "from": payload["from"],
+        "message_id": media_id,
+        "date": created_at.timestamp(),
+        "edit_date": edited_at.timestamp(),
+        "animation": {
+            "file_id": "edit-animation", "file_unique_id": "edit-animation-unique",
+            "width": 64, "height": 64, "duration": 1, "mime_type": "image/gif", "file_size": 1024
+        },
+        "caption": "Старая подпись",
+        "caption_entities": [{"type": "italic", "offset": 0, "length": 6}]
+    });
+    for (caption, kind) in [("Старая подпись", "italic"), ("Новая подпись", "bold")]
+    {
+        media["caption"] = json!(caption);
+        media["caption_entities"][0]["type"] = json!(kind);
+        let edit: Message = serde_json::from_value(media.clone()).unwrap();
+        assert!(edit.animation().is_some());
+        handle_edited_message(bot.clone(), edit, state.clone())
+            .await
+            .unwrap();
+        let archived = archive::get_message(pool, chat_id, media_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(archived.text.as_deref(), Some(caption));
+        let entities: Vec<QuoteEntity> =
+            serde_json::from_value(archived.entities.unwrap()).unwrap();
+        let expected = if kind == "italic" {
+            QuoteEntityKind::Italic
+        } else {
+            QuoteEntityKind::Bold
+        };
+        assert_eq!(entities[0].kind, expected);
+    }
+
+    let media_fields = media.as_object_mut().unwrap();
+    media_fields.remove("caption");
+    media_fields.remove("caption_entities");
+    let edit = serde_json::from_value(media).unwrap();
+    handle_edited_message(bot.clone(), edit, state.clone())
+        .await
+        .unwrap();
+    let archived = archive::get_message(pool, chat_id, media_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(archived.text.is_none());
+    assert!(archived.entities.is_none());
+    assert_eq!(archived.media_type, "animation");
+    assert_eq!(archived.file_id.as_deref(), Some("edit-animation"));
+
+    let dm_id = user_id;
+    nofuck::start_or_status(pool, dm_id, user_id, created_at)
+        .await
+        .unwrap();
+    state.active_nofuck.insert((dm_id, user_id));
+    let dm = serde_json::from_value(json!({
+        "chat": {"id": dm_id, "type": "private", "first_name": "Tester"},
+        "from": payload["from"],
+        "message_id": media_id,
+        "date": created_at.timestamp(),
+        "edit_date": edited_at.timestamp(),
+        "text": "блять",
+        "forward_origin": {"type": "user", "date": created_at.timestamp(), "sender_user": payload["from"]}
+    }))
+    .unwrap();
+    let violations_before_dm = state
+        .metrics
+        .nofuck_violations_total
+        .load(Ordering::Relaxed);
+    handle_edited_message(bot.clone(), dm, state.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        state
+            .metrics
+            .nofuck_violations_total
+            .load(Ordering::Relaxed),
+        violations_before_dm
+    );
+    assert!(state.active_nofuck.contains(&(dm_id, user_id)));
+    assert!(state.dm_forward_batches.is_empty());
+    let archived_dm = archive::get_message(pool, dm_id, media_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(archived_dm.text.as_deref(), Some("блять"));
+    assert!(archived_dm.forward_origin.is_some());
+
+    assert_eq!(
+        edit_analytics_snapshot(pool, chat_id, user_id).await,
+        analytics_before
+    );
+    assert_eq!(
+        state
+            .metrics
+            .messages_archived_total
+            .load(Ordering::Relaxed),
+        archived_before
+    );
+}
+
+async fn edit_analytics_snapshot(pool: &PgPool, chat_id: i64, user_id: i64) -> Value {
+    sqlx::query_scalar(
+        r#"
+        SELECT jsonb_build_object(
+            'user_chat_counters', (SELECT jsonb_agg(c ORDER BY user_id) FROM user_chat_counters c WHERE chat_id = $1),
+            'word_stats', (SELECT jsonb_agg(w ORDER BY user_id, word) FROM word_stats w WHERE chat_id = $1),
+            'chat_word_stats', (SELECT jsonb_agg(w ORDER BY word) FROM chat_word_stats w WHERE chat_id = $1),
+            'user_word_stats', (SELECT jsonb_agg(w ORDER BY word) FROM user_word_stats w WHERE user_id = $2),
+            'media_pool', (SELECT jsonb_agg(m ORDER BY id) FROM media_pool m WHERE source_chat_id = $1)
+        )
+        "#,
+    )
+    .bind(chat_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn verify_active_traffic_heals_membership(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: i64,
+    user_id: i64,
+) {
+    let pool = state.db.pool();
+    archive::update_bot_chat_membership(
+        pool,
+        chat_id,
+        "supergroup",
+        Some("Test Rust Group"),
+        None,
+        false,
+        "kicked",
+        false,
+    )
+    .await
+    .unwrap();
+    nofuck::start_or_status(pool, chat_id, user_id, Utc::now())
+        .await
+        .unwrap();
+    state.active_nofuck.remove(&(chat_id, user_id));
+    state.known_chats.invalidate(&chat_id);
+
+    let mut payload = json!({
+        "chat": {"id": chat_id, "type": "supergroup", "title": "Test Rust Group"},
+        "from": {"id": user_id, "is_bot": false, "first_name": "Tester"},
+        "message_id": 9030,
+        "date": Utc::now().timestamp(),
+        "left_chat_member": {"id": state.bot_user_id, "is_bot": true, "first_name": "Test"}
+    });
+    let leave = serde_json::from_value(payload.clone()).unwrap();
+    handle_message(bot.clone(), leave, state.clone())
+        .await
+        .unwrap();
+    assert!(
+        archive::get_message(pool, chat_id, 9030)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert_eq!(stored_membership(pool, chat_id).await.0, "kicked");
+    assert!(!state.active_nofuck.contains(&(chat_id, user_id)));
+
+    payload.as_object_mut().unwrap().remove("left_chat_member");
+    payload["message_id"] = json!(9031);
+    payload["text"] = json!("Бот снова в группе");
+    let traffic = serde_json::from_value(payload).unwrap();
+    handle_message(bot.clone(), traffic, state.clone())
+        .await
+        .unwrap();
+    assert_eq!(stored_membership(pool, chat_id).await.0, "active");
+    assert!(state.active_nofuck.contains(&(chat_id, user_id)));
 }

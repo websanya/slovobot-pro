@@ -8,7 +8,11 @@
 
 ### Подключение бота к группе
 
-Перед добавлением бота в группу откройте `@BotFather`, выполните `/setprivacy`, выберите бота и переведите режим в `Disable`. Без этого Telegram не передает боту обычные сообщения участников, из-за чего остановятся статистика `/stat`, `/me`, `/top`, сбор тредов `/🔥`, склейка цитат `/q N`, пул гифок и проверка `/nofuck_challenge`.
+Перед добавлением бота в группу откройте `@BotFather`, выполните `/setprivacy`, выберите бота и переведите режим в `Disable`. Без этого Telegram не передает боту обычные сообщения участников, из-за чего остановятся статистика `/stat`, `/me`, `/top`, сбор тредов `/hot`, склейка цитат `/q N`, пул гифок и проверка `/nofuck_challenge`.
+
+Событие `edited_message` обновляет текст, подпись, форматирование и медиа в архиве `/q`. Правки проходят проверку `/nofuck_challenge` в группе. Счетчики аналитики учитывают исходное сообщение один раз.
+
+По событию `my_chat_member` бот записывает добавление, выдачу и снятие прав администратора, выход и исключение. При удалении бот очищает кэш чата. История и настройки остаются в PostgreSQL, а активные серии «Без мата» возвращаются в кэш после повторного добавления.
 
 Альтернативный вариант без смены Group Privacy заключается в том, чтобы выдать боту права администратора в группе. Для базовой работы достаточно обычного статуса без лишних разрешений, но для чтения ролей и стабильной отправки сообщений в закрытые темы права админа упрощают жизнь.
 
@@ -39,9 +43,9 @@
 /rating_commands - add душнила
 /rating_commands + set +, база, спасибо
 /rating_commands - remove баян
-/rating_commands emoji + add 🏆, 🎯
-/rating_commands emoji + set 👍, 🔥, ❤️
-/rating_commands emoji - remove 🤮
+/rating_commands emoji + add <эмодзи>
+/rating_commands emoji + set <эмодзи1>, <эмодзи2>
+/rating_commands emoji - remove <эмодзи>
 /rating_commands reset +
 /rating_commands reset -
 /rating_commands reset
@@ -84,7 +88,7 @@
 - включение вложенного медиа (`/q m`);
 - умная обрезка медиа (`/q c`);
 - отображение бейджа роли администратора/владельца (роль берется из `custom_title` или дефолтного «админ»/«владелец» и кэшируется на 10 минут);
-- эмодзи по умолчанию для новых стикеров `/qs` (цикл по `💜`, `💬`, `🔥`, `😂`, `⭐`, `🗿`);
+- эмодзи по умолчанию для новых стикеров `/qs` (выбор кнопкой с циклическим переключением);
 - сброс настроек к значениям по умолчанию.
 
 #### Резервный владелец стикерпаков (`BOT_OWNER_USER_ID`)
@@ -110,14 +114,14 @@
 | `DB_MAX_CONNECTIONS` | `database.max_connections` | `16` | Размер пула соединений `sqlx` (`acquire_timeout_secs = 5`) |
 | `LOG_FORMAT` | `observability.log_format` | `json` | Формат логов в `stdout`: `json` (для Loki/Grafana) или `pretty` |
 | `RUST_LOG` | фильтр tracing | `info,slovobot_pro=info` | Уровень логирования по крейтам |
-| `METRICS_BIND` | `observability.metrics_bind` | `127.0.0.1:9095` | Адрес HTTP-сервера `/healthz` и `/metrics`; пустая строка отключает сервер |
+| `METRICS_BIND` | `observability.metrics_bind` | loopback, порт `9095` | Адрес HTTP-сервера `/healthz` и `/metrics`. Пустая строка отключает сервер |
 | `CACHE_DIR` | `storage.cache_dir` | `/var/lib/slovobot/cache` | Дисковый кэш сырых аватаров (TTL 24ч), Twemoji и Custom Emoji (RAM <= 24 МБ; суточная автоочистка файлов > 30д и `bot_sent_media` > 14д) |
 | `FONT_DIR` | переменная среды | `/usr/share/fonts/slovobot` | Каталог с 10 отобранными статическими TTF-шрифтами (4,1 МБ) в Distroless-образе |
 | `RULE_AUDIO_DIR` | `storage.rule_audio_dir` | не задан | Каталог с `.mp3`/`.ogg`/`.m4a` для `/rule` (симлинки и подкаталоги отклоняются); без него команда выключена |
 | `TWEMOJI_BASE_URL` | `storage.twemoji_base_url` | `jsDelivr jdecked/twemoji` | Источник PNG 72x72 для эмодзи в цитатах (для офлайн-тестов: `TWEMOJI_OFFLINE=1`) |
 | `MEDIA_POOL_SCOPE` | `storage.media_pool_scope` | `chat` | Изоляция пула медиа: `chat` (отдельно на группу) или `global` (общий пул) |
 | `LLM_BASE_URL` | `llm.base_url` | `https://api.openai.com/v1` | OpenAI-совместимый endpoint (`/chat/completions`); HTTP-редиректы отключены |
-| `LLM_API_KEY` | `llm.api_key` | пусто | Bearer-ключ для `/ia` (для loopback-хостов `127.0.0.1`/`localhost`/`::1` ключ не обязателен) |
+| `LLM_API_KEY` | `llm.api_key` | пусто | Bearer-ключ для `/ia`. При подключении по loopback ключ можно опустить |
 | `LLM_MODEL` | `llm.model` | `gpt-4o-mini` | Имя модели (`timeout_secs = 25`, `user_cooldown_secs = 30`) |
 
 Дополнительные игровые и рендер-параметры настраиваются через `config.toml` (валидируются при старте):
@@ -125,6 +129,12 @@
 - `[toxic]`: вероятности в базисных пунктах (`10000 = 100%`): `backfire_bps = 1500` (15%), `contagion_bps = 1000` (10%), `knockoff_bps = 100` (1%), `nomination_cooldown_secs = 60`.
 - `[quotes]`: `max_messages = 10` (`1..=20`), `dm_forward_debounce_ms = 650`, `default_scale = 2.0` (`1.0..=4.0`), `max_render_workers = 2`.
 - `[analytics]`: `min_word_len = 4`.
+
+### Контракт совместимости v1.0
+
+- Имена переменных из `.env` и ключей из `config.toml` сохраняются в серии v1.x. Переменные окружения имеют приоритет над файлом. Ключи перечислены в таблице выше, шаблонах [.env.example](../.env.example) и [config.example.toml](../config.example.toml), параметры контейнеров в [compose.prod.yml](../compose.prod.yml).
+- Имена команд из руководств и их псевдонимы сохраняются. В том числе `/start`, `/help`, `/commands`, `/q`, `/nofuck_challenge` и команды администрирования. [Руководство пользователя](USER_GUIDE.md).
+- PostgreSQL 19 обновляется по порядку миграций `0001..0005`. Опубликованные миграции фиксируются. Изменения схемы в серии v1.x идут новыми миграциями с сохранением существующих столбцов, ограничений и данных. [Миграции](../migrations).
 
 ### Первичная подготовка VPS
 
@@ -146,11 +156,11 @@
 3. Если каталог на сервере отличается от `/opt/slovobot-pro`, задайте переменную Environment `VPS_DEPLOY_DIR` (формат строго `/path/to/dir`).
 
 Порядок выкладки нового релиза:
-1. Обновите [CHANGELOG.md](../CHANGELOG.md) и запушьте тег `git tag v0.1.0 && git push origin v0.1.0`.
+1. Обновите [CHANGELOG.md](../CHANGELOG.md) и запушьте тег `git tag v0.2.1 && git push origin v0.2.1`.
 2. Дождитесь зеленого прогона `CI`: он соберет `amd64` и `arm64`, сольет multi-arch OCI-индекс в GHCR, приложит SBOM обеих архитектур, `IMAGE_DIGEST.txt` и `SHA256SUMS.txt` к GitHub Release.
-3. Откройте Actions -> `Deploy Release` -> `Run workflow`, введите `v0.1.0` и подтвердите деплой в Environment `production`.
+3. Откройте Actions -> `Deploy Release` -> `Run workflow`, введите `v0.2.1` и подтвердите деплой в Environment `production`.
 
-Перед переключением `deploy.yml` заново сканирует точный digest через Trivy, делает дамп БД на VPS, останавливает старый контейнер `bot` (чтобы избежать `409 Conflict` от Telegram при двух одновременно работающих поллерах), запускает новый образ и проверяет `http://127.0.0.1:9095/healthz`. Если проба не отвечает за 45 секунд, скрипт автоматически откатывает контейнер на прошлый дайджест из `.last_good_image`.
+Перед переключением `deploy.yml` заново сканирует точный digest через Trivy, делает дамп БД на VPS, останавливает старый контейнер `bot` (чтобы избежать `409 Conflict` от Telegram при двух одновременно работающих поллерах), запускает новый образ и проверяет локальный `/healthz`. Если проба не отвечает за 45 секунд, скрипт автоматически откатывает контейнер на прошлый дайджест из `.last_good_image`.
 
 ### Бэкапы PostgreSQL 19
 
@@ -165,17 +175,34 @@ RETENTION_DAYS=14 \
 /opt/slovobot-pro/deploy/backup-postgres.sh
 ```
 
-Восстановление из архива:
+Проверьте дамп в отдельной временной базе. Укажите фактическое имя файла. Восстановление прервется при первой ошибке SQL, а запрос проверит, что основные таблицы читаются.
 
 ```bash
-gunzip -c /var/backups/slovobot/slovobot-YYYYMMDDTHHMMSSZ.sql.gz \
-  | docker compose -f compose.prod.yml exec -T postgres \
-    sh -c 'exec psql -U "$POSTGRES_USER" -d "$POSTGRES_DB"'
+(
+  set -euo pipefail
+  dump=/var/backups/slovobot/slovobot-YYYYMMDDTHHMMSSZ.sql.gz
+  restore_db="slovobot_restore_$$"
+  pg=(docker compose -f compose.prod.yml exec -T postgres)
+
+  "${pg[@]}" sh -c 'exec createdb -U "$POSTGRES_USER" "$1"' sh "$restore_db" </dev/null
+  cleanup() {
+    "${pg[@]}" sh -c 'exec dropdb -U "$POSTGRES_USER" "$1"' sh "$restore_db" </dev/null
+  }
+  trap cleanup EXIT
+
+  gunzip -c "$dump" | "${pg[@]}" sh -c \
+    'exec psql -X -v ON_ERROR_STOP=1 --single-transaction -U "$POSTGRES_USER" -d "$1" -f -' sh "$restore_db"
+  "${pg[@]}" sh -c 'exec psql -X -v ON_ERROR_STOP=1 -U "$POSTGRES_USER" -d "$1"' sh "$restore_db" <<'SQL'
+SELECT 'chats' AS table_name, count(*) FROM chats
+UNION ALL SELECT 'messages', count(*) FROM messages
+UNION ALL SELECT 'nofuck_challenges', count(*) FROM nofuck_challenges;
+SQL
+)
 ```
 
 ### Мониторинг, healthcheck и graceful shutdown
 
-Внутренний HTTP-сервер слушает `127.0.0.1:9095` на хосте (наружу порт не публикуется) и отдает два маршрута:
+Внутренний HTTP-сервер слушает порт `9095` на loopback и отдает два маршрута:
 - `GET /healthz`: выполняет `SELECT 1` в PostgreSQL с таймаутом 2 секунды, возвращает `200 OK` (`{"status":"ok"}`) или `503 Service Unavailable`. Эту же точку дергает встроенный Docker `HEALTHCHECK` (`slovobot-pro --healthcheck`), поэтому `curl` в runtime-образе не нужен.
 - `GET /metrics`: экспортирует 13 метрик в формате Prometheus: `slovobot_updates_total`, `slovobot_commands_total`, `slovobot_messages_archived_total`, `slovobot_rep_changes_total`, `slovobot_toxic_events_total`, `slovobot_nofuck_violations_total`, `slovobot_quotes_rendered_total`, `slovobot_quotes_failed_total`, `slovobot_quote_render_duration_ms_sum`, `slovobot_llm_requests_total`, `slovobot_llm_errors_total`, `slovobot_db_pool_connections`, `slovobot_db_pool_idle`.
 
@@ -186,5 +213,5 @@ gunzip -c /var/backups/slovobot/slovobot-YYYYMMDDTHHMMSSZ.sql.gz \
 - Бот отвечает только на команды, но не видит обычные сообщения и не строит `/stat` и `/top`: не отключен Group Privacy в `@BotFather` (`/setprivacy -> Disable`) и бот не назначен админом группы.
 - Ошибка `409 Conflict: terminated by other getUpdates request`: запущено два экземпляра бота с одним `TELOXIDE_TOKEN` (например локально и на VPS одновременно).
 - Контейнер `postgres` падает при старте на существующем томе после обновления с PG 17: смонтирован старый путь `/var/lib/postgresql/data` вместо `/var/lib/postgresql` либо в томе лежат бинарные файлы формата PG 17 (нужен перенос через `pg_dump`).
-- Команда `/ia` отвечает, что ИИ-анекдоты не настроены: не задан `LLM_API_KEY` (для удаленного URL ключ обязателен; без ключа принимается только локальный loopback вроде Ollama на `127.0.0.1`).
+- Команда `/ia` отвечает, что ИИ-анекдоты не настроены: для удаленного URL нужен `LLM_API_KEY`. При подключении по loopback ключ можно опустить.
 - Команда `/qs` просит нажать `/start` в ЛС: Telegram запрещает боту создавать стикерпак от имени пользователя, с которым у бота еще не было личного диалога.

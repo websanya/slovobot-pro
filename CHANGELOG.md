@@ -6,6 +6,23 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-10
+
+### Added
+
+- Track bot membership and admin status through `my_chat_member`. Evict chat caches on removal and reload active profanity challenges on rejoin.
+- Add `migrations/0005_chat_lifecycle_and_edits.sql` for message edit timestamps and bot membership.
+
+### Fixed
+
+- Handle `edited_message` so `/q` uses updated text and formatting, and `/nofuck_challenge` checks edits without counting them again in analytics.
+- Leave transient Twemoji download failures uncached in `src/render/assets.rs` so the next request can retry.
+- Isolate SSH deploy input in `deploy.yml` and `deploy/backup-postgres.sh` so the backup cannot consume the rest of the deploy script.
+
+### Documentation
+
+- Record the v1.0 compatibility contract, add a PostgreSQL restore check, and update the guides and roadmap.
+
 ## [0.2.1] - 2026-12-09
 
 ### Security

@@ -13,7 +13,9 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 use tracing::{debug, info, warn};
 
-use slovobot_pro::bot::handlers::{handle_callback_query, handle_message};
+use slovobot_pro::bot::handlers::{
+    handle_callback_query, handle_edited_message, handle_message, handle_my_chat_member,
+};
 use slovobot_pro::bot::quote_handler::flush_all_dm_batches;
 use slovobot_pro::bot::{AppBot, AppState};
 use slovobot_pro::config::AppConfig;
@@ -236,6 +238,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
         tasks: tasks.clone(),
         shutdown: shutdown.clone(),
         active_nofuck,
+        pending_bot_memberships: Arc::new(DashMap::new()),
         known_chats,
         known_users,
         rep_triggers,
@@ -252,6 +255,8 @@ async fn async_main(args: Vec<String>) -> Result<()> {
 
     let handler = dptree::entry()
         .branch(Update::filter_message().endpoint(handle_message))
+        .branch(Update::filter_edited_message().endpoint(handle_edited_message))
+        .branch(Update::filter_my_chat_member().endpoint(handle_my_chat_member))
         .branch(Update::filter_callback_query().endpoint(handle_callback_query));
 
     info!("starting slovobot-pro long-polling dispatcher");

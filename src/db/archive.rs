@@ -84,6 +84,12 @@ pub struct NewMessage<'a> {
     pub created_at: DateTime<Utc>,
 }
 
+#[derive(Debug, Clone)]
+pub struct EditedMessage<'a> {
+    pub message: NewMessage<'a>,
+    pub edited_at: DateTime<Utc>,
+}
+
 pub async fn upsert_chat(
     pool: &PgPool,
     chat_id: i64,
@@ -91,17 +97,26 @@ pub async fn upsert_chat(
     title: Option<&str>,
     username: Option<&str>,
     is_forum: bool,
-) -> AppResult<()> {
-    sqlx::query(
+    heal_inactive_bot_status: bool,
+) -> AppResult<Vec<i64>> {
+    let active_participants = sqlx::query_scalar(
         r#"
-        INSERT INTO chats (chat_id, chat_type, title, username, is_forum, updated_at)
-        VALUES ($1, $2, $3, $4, $5, NOW())
-        ON CONFLICT (chat_id) DO UPDATE SET
-            chat_type = EXCLUDED.chat_type,
-            title = COALESCE(EXCLUDED.title, chats.title),
-            username = COALESCE(EXCLUDED.username, chats.username),
-            is_forum = EXCLUDED.is_forum,
-            updated_at = NOW()
+        WITH stored AS (
+            INSERT INTO chats (chat_id, chat_type, title, username, is_forum, updated_at)
+            VALUES ($1, $2, $3, $4, $5, NOW())
+            ON CONFLICT (chat_id) DO UPDATE SET
+                chat_type = EXCLUDED.chat_type,
+                title = COALESCE(EXCLUDED.title, chats.title),
+                username = COALESCE(EXCLUDED.username, chats.username),
+                is_forum = EXCLUDED.is_forum,
+                bot_status = CASE WHEN $6 AND chats.bot_status IN ('left', 'kicked')
+                                  THEN 'active' ELSE chats.bot_status END,
+                updated_at = NOW()
+            RETURNING $6 AND OLD.bot_status IN ('left', 'kicked') AS healed
+        )
+        SELECT c.user_id
+        FROM nofuck_challenges c, stored
+        WHERE stored.healed AND c.chat_id = $1 AND c.active
         "#,
     )
     .bind(chat_id)
@@ -109,9 +124,59 @@ pub async fn upsert_chat(
     .bind(title)
     .bind(username)
     .bind(is_forum)
-    .execute(pool)
+    .bind(heal_inactive_bot_status)
+    .fetch_all(pool)
     .await?;
-    Ok(())
+    Ok(active_participants)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn update_bot_chat_membership(
+    pool: &PgPool,
+    chat_id: i64,
+    chat_type: &str,
+    title: Option<&str>,
+    username: Option<&str>,
+    is_forum: bool,
+    bot_status: &str,
+    bot_is_admin: bool,
+) -> AppResult<bool> {
+    // Use the same lock as chat ID migration so the existence check sees the committed migration.
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(chat_id)
+        .execute(&mut *tx)
+        .await?;
+    let result = sqlx::query(
+        r#"
+        INSERT INTO chats (
+            chat_id, chat_type, title, username, is_forum,
+            bot_status, bot_is_admin, bot_status_updated_at, updated_at
+        )
+        SELECT $1, $2, $3, $4, $5, $6, $7, NOW(), NOW()
+        WHERE NOT EXISTS (SELECT 1 FROM chat_migrations WHERE old_chat_id = $1)
+        ON CONFLICT (chat_id) DO UPDATE SET
+            chat_type = EXCLUDED.chat_type,
+            title = COALESCE(EXCLUDED.title, chats.title),
+            username = COALESCE(EXCLUDED.username, chats.username),
+            is_forum = EXCLUDED.is_forum,
+            bot_status = EXCLUDED.bot_status,
+            bot_is_admin = EXCLUDED.bot_is_admin,
+            bot_status_updated_at = EXCLUDED.bot_status_updated_at,
+            updated_at = EXCLUDED.updated_at
+        "#,
+    )
+    .bind(chat_id)
+    .bind(chat_type)
+    .bind(title)
+    .bind(username)
+    .bind(is_forum)
+    .bind(bot_status)
+    .bind(bot_is_admin)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(result.rows_affected() != 0)
 }
 
 pub async fn upsert_user(
@@ -240,6 +305,51 @@ pub async fn insert_message(pool: &PgPool, msg: &NewMessage<'_>) -> AppResult<()
     .bind(&msg.special_payload)
     .bind(msg.is_topic_message)
     .bind(msg.created_at)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn apply_message_edit(pool: &PgPool, edit: &EditedMessage<'_>) -> AppResult<()> {
+    let msg = &edit.message;
+    sqlx::query(
+        r#"
+        INSERT INTO messages (
+            chat_id, message_id, message_thread_id, user_id, sender_chat_id,
+            sender_name_cache, reply_to_message_id, forward_origin, text,
+            entities, media_type, file_id, file_unique_id, media_group_id,
+            special_payload, is_topic_message, created_at, edited_at
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)
+        ON CONFLICT (chat_id, message_id) DO UPDATE SET
+            text = EXCLUDED.text,
+            entities = EXCLUDED.entities,
+            media_type = EXCLUDED.media_type,
+            file_id = EXCLUDED.file_id,
+            file_unique_id = EXCLUDED.file_unique_id,
+            special_payload = EXCLUDED.special_payload,
+            edited_at = EXCLUDED.edited_at
+        WHERE messages.edited_at IS NULL OR messages.edited_at <= EXCLUDED.edited_at
+        "#,
+    )
+    .bind(msg.chat_id)
+    .bind(msg.message_id)
+    .bind(msg.message_thread_id)
+    .bind(msg.user_id)
+    .bind(msg.sender_chat_id)
+    .bind(msg.sender_name_cache)
+    .bind(msg.reply_to_message_id)
+    .bind(&msg.forward_origin)
+    .bind(msg.text)
+    .bind(&msg.entities)
+    .bind(msg.media_type)
+    .bind(msg.file_id)
+    .bind(msg.file_unique_id)
+    .bind(msg.media_group_id)
+    .bind(&msg.special_payload)
+    .bind(msg.is_topic_message)
+    .bind(msg.created_at)
+    .bind(edit.edited_at)
     .execute(pool)
     .await?;
     Ok(())
@@ -637,10 +747,12 @@ pub async fn migrate_chat_id(pool: &PgPool, old_chat_id: i64, new_chat_id: i64) 
         r#"
         INSERT INTO chats (
             chat_id, chat_type, title, username, is_forum,
-            rating_enabled, gif_enabled, custom_rep_triggers, created_at, updated_at
+            rating_enabled, gif_enabled, custom_rep_triggers, created_at, updated_at,
+            bot_status, bot_is_admin, bot_status_updated_at
         )
         SELECT $2, 'supergroup', title, username, is_forum,
-               rating_enabled, gif_enabled, custom_rep_triggers, created_at, NOW()
+               rating_enabled, gif_enabled, custom_rep_triggers, created_at, NOW(),
+               bot_status, bot_is_admin, bot_status_updated_at
         FROM chats
         WHERE chat_id = $1
         ON CONFLICT (chat_id) DO UPDATE SET
@@ -650,6 +762,11 @@ pub async fn migrate_chat_id(pool: &PgPool, old_chat_id: i64, new_chat_id: i64) 
             rating_enabled = EXCLUDED.rating_enabled,
             gif_enabled = EXCLUDED.gif_enabled,
             custom_rep_triggers = chats.custom_rep_triggers OR EXCLUDED.custom_rep_triggers,
+            bot_status = CASE WHEN chats.bot_status_updated_at IS NULL
+                              THEN EXCLUDED.bot_status ELSE chats.bot_status END,
+            bot_is_admin = CASE WHEN chats.bot_status_updated_at IS NULL
+                                THEN EXCLUDED.bot_is_admin ELSE chats.bot_is_admin END,
+            bot_status_updated_at = COALESCE(chats.bot_status_updated_at, EXCLUDED.bot_status_updated_at),
             created_at = LEAST(chats.created_at, EXCLUDED.created_at),
             updated_at = NOW()
         "#,
@@ -805,13 +922,13 @@ pub async fn migrate_chat_id(pool: &PgPool, old_chat_id: i64, new_chat_id: i64) 
             chat_id, message_id, message_thread_id, user_id, sender_chat_id,
             sender_name_cache, reply_to_message_id, forward_origin, text, entities,
             media_type, file_id, file_unique_id, media_group_id, special_payload,
-            is_topic_message, created_at
+            is_topic_message, created_at, edited_at
         )
         SELECT $2, message_id, message_thread_id, user_id,
                CASE WHEN sender_chat_id = $1 THEN $2 ELSE sender_chat_id END,
                sender_name_cache, reply_to_message_id, forward_origin, text, entities,
                media_type, file_id, file_unique_id, media_group_id, special_payload,
-               is_topic_message, created_at
+               is_topic_message, created_at, edited_at
         FROM messages
         WHERE chat_id = $1
         ON CONFLICT (chat_id, message_id) DO NOTHING

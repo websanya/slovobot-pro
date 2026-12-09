@@ -1,6 +1,6 @@
 # Архитектурный аудит и дорожная карта slovobot-pro
 
-Документ фиксирует состояние стека на декабрь 2026 года, результаты технического аудита кода и контейнерного окружения, а также план развития проекта до образцового production- и showcase-уровня.
+Состояние стека на декабрь 2026 года и план работ до v1.0 и после выпуска.
 
 ## Стек на декабрь 2026: частые вопросы
 
@@ -12,17 +12,15 @@
 
 ### Почему Debian и на чем собран runtime-образ
 
-Базовый builder-образ остался на `rust:1-trixie` (`rustc 1.100.1`, glibc Debian 13), а production runtime переведен с `debian:trixie-slim` (~245 МБ в распакованном виде со всеми системными шрифтами) на `gcr.io/distroless/cc-debian13:nonroot` (**87,5 МБ** распакованного образа, 14 пакетов ОС, 0 шеллов, 0 `apt`/`dpkg`).
+Сборка идет в `rust:1-trixie`. В v0.2.1 боевой образ перешел на `gcr.io/distroless/static-debian13:nonroot`. Бинарник статически слинкован с musl и `mimalloc` для `amd64` и `arm64`. Распакованный образ занимает около 40 МБ. В релизном образе 6 пакетов ОС и 0 CVE в этих пакетах. `libc6` отсутствует.
 
-Сравнение вариантов для `slovobot-pro`:
-
-| Базовый образ | Размер на диске | Libc | Shell и пакеты | Компромиссы для бота |
-| :--- | :--- | :--- | :--- | :--- |
-| `gcr.io/distroless/cc-debian13:nonroot` + 10 TTF (текущий) | **87,5 МБ** | glibc 13 | 0 шеллов, 0 `apt`, 14 пакетов | Оптимум: почти в 3 раза компактнее `trixie-slim` при полном совпадении ABI `glibc`, `aws-lc-rs`, `libwebp-sys`, `mimalloc` и нативных `amd64`/`arm64`; `cargo-auditable` вшивает SBOM прямо в ELF |
-| `debian:trixie-slim` (прошлый) | ~245 МБ | glibc 13 | `bash`, `apt`, `dpkg`, 100+ пакетов | Лишние ~52 МБ шрифтов и утилит, лишняя поверхность атаки и шум в ежедневном Trivy |
-| `alpine` (musl) + 10 TTF | ~35–45 МБ | musl | `/bin/sh`, `apk`, ~15–20 пакетов | Есть шелл и пакетный менеджер; слабее совместимость C/asm-крейтов и особенности DNS/аллокатора `musl` |
-| `FROM scratch` (static musl) | ~25–35 МБ | static musl | 0 пакетов ОС, 0 CVE ОС | Экономит немного трафика против Distroless, но сильно усложняет статическую кросс-сборку C/asm-крейтов на двух архитектурах |
-| Chainguard (`cgr.dev/chainguard/glibc-dynamic`) | ~45–55 МБ | Wolfi glibc | 0 шеллов, 0 `apk` | Бесплатный тир дает только тег `:latest` без версионирования, что ломает пересборку старых тегов `v*` |
+| Вариант | Размер на диске | C-библиотека | Состав |
+| :--- | :--- | :--- | :--- |
+| `gcr.io/distroless/static-debian13:nonroot` + 10 TTF (текущий) | ~40 МБ | musl, статическая линковка | 6 пакетов ОС, без шелла и пакетного менеджера. SBOM Rust-зависимостей в ELF |
+| `debian:trixie-slim` (ранняя сборка) | ~245 МБ | glibc | `bash`, `apt`, `dpkg`, 100+ пакетов с системными шрифтами |
+| `alpine` + 10 TTF | ~35–45 МБ | musl | `/bin/sh`, `apk`, около 15–20 пакетов |
+| `FROM scratch` | ~25–35 МБ | musl, статическая линковка | Сертификаты CA и другие файлы окружения нужно добавить вручную |
+| `cgr.dev/chainguard/glibc-dynamic` | ~45–55 МБ | Wolfi glibc | Без шелла и пакетного менеджера |
 
 Вместо системного `fontconfig` и 268 шрифтов `fonts-noto-core` в runtime копируются ровно 10 статических `.ttf` файлов (`NotoSans-{Regular,Bold,Italic,BoldItalic}`, `NotoSansSymbols`, `NotoSansSymbols2` и `DejaVuSansMono*`, всего 4,1 МБ) в `FONT_DIR=/usr/share/fonts/slovobot`, откуда `painter.rs` загружает их в память один раз при старте.
 
@@ -30,31 +28,27 @@
 
 Живая проверка заголовков `https://api.telegram.org` показывает `HTTP/2` за `nginx/1.30.7` без заголовка `Alt-Svc: h3` (Telegram Bot API не принимает QUIC/HTTP/3). В `reqwest 0.12` фича `http3` помечена нестабильной (`--cfg reqwest_unstable`), а `TELEGRAM_PROXY` (HTTP CONNECT / SOCKS5 поверх TCP) не туннелирует UDP. Поэтому в продакшне включен стабильный HTTP/2 с `tcp_nodelay(true)`, `connect_timeout(5s)` и пулом соединений.
 
-## Что уже реализовано (база + закрытая Фаза 1)
+## Что уже реализовано
 
-- Контур поставки и безопасности: 40-символьные SHA-пины GitHub Actions, digest-пины всех образов, `gcr.io/distroless/cc-debian13:nonroot`, `cargo-auditable` (Trivy сканирует и 14 OS-пакетов, и Rust-зависимости внутри бинарника), BuildKit cache mount на `/build/target`, нативная сборка `amd64` + `arm64` без QEMU, CycloneDX SBOM, SLSA provenance, BetterLeaks, `cargo-audit`, `cargo-deny`, OSV-Scanner, CodeQL (`rust` + `actions`), Semgrep OSS, контейнер `read_only` + `cap_drop: ALL` + `no-new-privileges` + собственный `--healthcheck`.
+- Контур поставки и безопасности: 40-символьные SHA-пины GitHub Actions, digest-пины всех образов, `cargo-auditable` (Trivy сканирует пакеты ОС и Rust-зависимости внутри бинарника), BuildKit cache mount на `/build/target`, нативная сборка `amd64` + `arm64` без QEMU, CycloneDX SBOM, SLSA provenance, BetterLeaks, `cargo-audit`, `cargo-deny`, OSV-Scanner, CodeQL (`rust` + `actions`), Semgrep OSS, контейнер `read_only` + `cap_drop: ALL` + `no-new-privileges` + собственный `--healthcheck`.
 - Защита от атак на парсеры и медиа: потоковые лимиты чтения HTTP и Telegram (`10 МБ`), ограниченный декодер изображений (`4096x4096`, `64 МБ`) в `spawn_blocking`, лимит холста цитаты (`16M` пикселей), запрет HTTP-редиректов в LLM-клиенте, проверка loopback через `url::Url`, отказ на симлинки в `/rule` и запрет `/rule` в группах, скрытие секретов в `Debug` и TLS-провайдер `aws-lc-rs`.
-- Производительность БД и PostgreSQL 19: контейнер `postgres:19-alpine` работает в режиме `read_only: true` с `tmpfs` и тюнингом под `512m` cgroup (`io_method=worker`, `wal_compression=zstd`, `shared_buffers=128MB`, `max_connections=32`). Запись сообщения и аналитики объединена в один идемпотентный multi-CTE (`SET LOCAL synchronous_commit = off`), настроен HOT `fillfactor`, `/🔥` считается серверным `WITH RECURSIVE` по покрывающему индексу, `media_pool` изолирован по `UNIQUE (source_chat_id, file_unique_id)` с выборкой по `rand_key` / `rank_score` без `ORDER BY RANDOM()`, `/anek` использует `UNNEST` и `O(1)` LRU, добавлен суточный GC для `bot_sent_media` и дискового кэша.
+- Производительность БД и PostgreSQL 19: контейнер `postgres:19-alpine` работает в режиме `read_only: true` с `tmpfs` и тюнингом под `512m` cgroup (`io_method=worker`, `wal_compression=zstd`, `shared_buffers=128MB`, `max_connections=32`). Запись сообщения и аналитики объединена в один идемпотентный multi-CTE (`SET LOCAL synchronous_commit = off`), настроен HOT `fillfactor`, `/hot` считается серверным `WITH RECURSIVE` по покрывающему индексу, `media_pool` изолирован по `UNIQUE (source_chat_id, file_unique_id)` с выборкой по `rand_key` / `rank_score` без `ORDER BY RANDOM()`, `/anek` использует `UNNEST` и `O(1)` LRU, добавлен суточный GC для `bot_sent_media` и дискового кэша.
 - Производительность Rust и QuotLy: глобальный аллокатор `mimalloc`, `teloxide` `Throttle<Bot>`, вынос тяжелых команд в `TaskTracker` с `ChatAction` без блокировки чата, UTF-16-безопасная разбивка сообщений свыше 4096 символов, пул воркеров `(FontSystem, SwashCache)` без глобальной блокировки, SIMD `fast_image_resize` с zero-copy кропом, байтовый лимит RAM-кэша (24 МБ) с даунскейлом аватаров и кастом-эмодзи, пакетная параллельная гидратация цитат, кэши `moka`/`DashSet` (dirty-check чатов/юзеров, `active_nofuck`, триггеры, toxic-держатель, ранг чата) и корректный flush буфера пересылок ЛС при `SIGTERM`.
-- Исправленные P0-механики: `/q r` на одиночном сообщении берет контекст ответа из архива PG 19, `/q N` в General-топике форумов не захватывает соседние топики, `/qs` сериализован по чату и автоматически ротирует удаленный или переполненный стикерпак.
+- [x] v0.2.0. Стиль `glass`, частичные цитаты, карточки медиа и альбомы, `/qtop`, привязка и импорт стикерпаков. При переходе в супергруппу переносятся история и настройки.
+- [x] v0.2.1. Статический образ на Distroless и `TELEGRAM_PROXY` только для Telegram Bot API. Twemoji, `anekdot.ru` и LLM используют обычные настройки HTTP-прокси.
+- [x] После v0.2.1. `deploy.yml` и `deploy/backup-postgres.sh` изолируют stdin, чтобы бэкап не обрывал SSH-сценарий. Twemoji повторяет загрузку после временной ошибки вместо часового кэширования отсутствующего изображения.
+- [x] `edited_message` обновляет архив цитат и проверяет правки для `/nofuck_challenge`. `my_chat_member` сохраняет статус бота в чате и восстанавливает кэш активных серий после повторного добавления.
+- [x] Зафиксирован контракт совместимости v1.0. [Руководство администратора](ADMIN_GUIDE.md#контракт-совместимости-v10).
 
-## Оставшиеся точки роста и дорожная карта
+## До выпуска v1.0
 
-### Фаза 1. Надежность, скорость и ультралегкий образ (выполнена)
+- [ ] Прогнать обновление с v0.2.1 на копии базы, включая миграцию `0005` и восстановление из логического дампа.
+- [ ] Проверить прием правок, смену прав и повторное добавление бота в тестовой группе Telegram перед публикацией релиза.
 
-Все 8 пунктов P0, оба уровня оптимизаций производительности (PostgreSQL 19, CPU-пайплайн, пул рендера, SIMD, кэши, `mimalloc`, HTTP/2) и переезд на `gcr.io/distroless/cc-debian13:nonroot` реализованы и проверены на живом PostgreSQL 19 и в GitHub CI/Security.
+## v1.1 и позже
 
-### Фаза 2. Современный Telegram UX, наблюдаемость и инженерный стандарт (2–4 недели)
-
-- Реакции на сообщения (`MessageReaction`): начисление и снятие репутации, а также оценка гифок и стикеров через стандартные реакции Telegram без засорения чата ответами `+` и `-`.
-- Обработка правок и событий чата: `edited_message` (обновление архива и проверка `/nofuck_challenge` без обхода через редактирование) и `my_chat_member` (корректный учет добавления, прав и удаления бота из групп).
-- Двойной транспорт (`TELEGRAM_MODE=polling|webhook`) на `teloxide` `webhooks::axum` с проверкой `X-Telegram-Bot-Api-Secret-Token` для минимальной задержки в продакшне.
-- Переход observability на `axum` (`/livez`, `/readyz`, `/metrics`), Prometheus-гистограммы p50/p95/p99, трассировку `#[tracing::instrument]` и опциональный OTLP-экспорт в Grafana Tempo / Jaeger.
-- Рефакторинг транспорта под `B: Requester` и декомпозиция `handlers.rs`, E2E-тесты с `wiremock`, строгие `[lints]` в `Cargo.toml` (`unsafe_code = "forbid"`, запрет `.unwrap()`/`.expect()` в продакшн-коде), compile-time проверка SQL через `sqlx::query!` (`.sqlx/`), партиционирование `messages` по `created_at` с `BRIN`-индексом и автотест восстановления бэкапа.
-
-### Фаза 3. Выставочные продуктовые фичи (1–2 месяца)
-
-- Inline-режим (`@bot`): быстрый поиск по одобренным гифкам, генерация мини-цитаты и выдача карточки `/me` прямо в любом чате.
-- Полнотекстовый поиск по архиву чата (`/search`) на базе PostgreSQL 19 `GIN` (`to_tsvector('russian', text)`) и `pg_trgm` с фильтрами по автору, дате и теме Forum.
-- Развитие QuotLy: выбор тем оформления в `/qsettings` (темное стекло, светлая, классическая Telegram), подсветка синтаксиса в блоках `pre`, рендер кастомных эмодзи в плашке ответа и первый кадр видеостикеров.
-- Еженедельные и месячные автодайджесты чата (главные треды, лидеры активности, хроника короны токсика, рекорды «Без мата») с отключаемым расписанием для админов и интерактивным веб-дашбордом в Grafana по готовому JSON-шаблону.
+- Репутация и оценка медиа через реакции Telegram.
+- Опциональный webhook с проверкой секретного заголовка.
+- Раздельные пробы `/livez` и `/readyz`, гистограммы задержки и опциональный экспорт трассировок по OTLP.
+- Транспортные тесты, проверка SQL при сборке, автоматическая проверка восстановления дампов и оценка партиционирования архива.
+- Inline-режим для гифок и коротких цитат, поиск по архиву, дополнительные стили цитат и дайджесты чатов.
