@@ -6,6 +6,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-09
+
 ### Added
 - Rich QuotLy rendering and group sticker utilities (`migrations/0004_quotly_rich_features.sql`): frosted `glass` bubble chrome (with `classic` option) and decorative `aurora`/`mesh`/`doodle` backdrops, framed partial quoting (`Message.quote` / `TextQuote` with `framed`/`plain`/`off` setting and full UTF-16 entity/custom-emoji preservation), rich special-type cards (`Poll`, `Voice`, `Audio`, `VideoNote`, `Contact`, `Location`/`Venue` vector map, `Document`, `Giveaway`, `Story`, centered `Service` pills), `media_group_id` album collage grids (2..10 items with `+N` overflow badge), Forum topic pills (`forum_topics` table), `/q t` (text-only) and `/q s` (`1080x1920` 9:16 Telegram Stories) flags, usage-based group sticker top (`/qtop [7d|30d|pack|packs]`, zero ratings/voting), and `/qpack link` / `/qpack import` (direct re-linking for bot-owned sets with self-healing owner fallback + 1-click clone import up to 120 static stickers for external packs).
 - Multi-workflow GitHub security CI (`ci.yml`, `security.yml`, `deploy.yml`, `dependabot.yml`): 40-char SHA-pinned Actions, digest-pinned Docker base images, native `linux/amd64` + `linux/arm64` zero-QEMU multi-arch OCI builds (`ubuntu-24.04` + `ubuntu-24.04-arm`), `actionlint`, `shellcheck`, `hadolint`, `trivy config` + `trivy image` gate and daily rescan, digest-pinned `BetterLeaks`, `cargo-audit`, `cargo-deny`, digest-pinned `OSV-Scanner`, `CodeQL` (`rust` + `actions`), `Semgrep OSS`, per-arch CycloneDX SBOMs, and protected manual release-gated CD (`compose.prod.yml`).
