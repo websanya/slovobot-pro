@@ -162,10 +162,14 @@ jobs:
           IMAGE_REF: ${{ needs.verify-release.outputs.image_ref }}
         run: |
           SSH_OPTS=(-i ~/.ssh/deploy_key -p "${VPS_PORT}" -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=~/.ssh/known_hosts -o ConnectTimeout=15)
+          # Buffer the remote script into a private temp file before running it with </dev/null
+          # so child commands (like `docker compose exec -T` in backup-postgres.sh) cannot consume
+          # SSH stdin and silently truncate the deploy sequence.
           # shellcheck disable=SC2029
           ssh "${SSH_OPTS[@]}" "${VPS_USER}@${VPS_HOST}" \
-            "bash -s -- '${IMAGE_REF}' '${VPS_DEPLOY_DIR}'" <<'REMOTE'
+            "set -e; umask 077; tmp=\$(mktemp); trap 'rm -f \"\$tmp\"' EXIT; cat > \"\$tmp\"; bash \"\$tmp\" '${IMAGE_REF}' '${VPS_DEPLOY_DIR}' </dev/null" <<'REMOTE'
           set -euo pipefail
+          umask 077
           IMAGE_REF="$1"
           VPS_DEPLOY_DIR="$2"
           cd "${VPS_DEPLOY_DIR}"
@@ -178,41 +182,48 @@ jobs:
 
           # 1. Record current running image for rollback
           PREV_IMAGE=""
-          if docker compose -f compose.prod.yml ps -q bot 2>/dev/null | grep -q .; then
-            PREV_IMAGE="$(docker inspect --format '{{.Config.Image}}' "$(docker compose -f compose.prod.yml ps -q bot)" 2>/dev/null || true)"
+          if docker compose -f compose.prod.yml ps -q bot </dev/null 2>/dev/null | grep -q .; then
+            PREV_IMAGE="$(docker inspect --format '{{.Config.Image}}' "$(docker compose -f compose.prod.yml ps -q bot </dev/null)" 2>/dev/null || true)"
             if [ -n "${PREV_IMAGE}" ]; then
               printf '%s\n' "${PREV_IMAGE}" > .last_good_image
             fi
           fi
 
           # 2. Ensure Postgres is running and take a verified pre-deploy backup
-          SLOVOBOT_IMAGE="${IMAGE_REF}" docker compose -f compose.prod.yml up -d postgres
-          COMPOSE_FILE=compose.prod.yml ./deploy/backup-postgres.sh
+          SLOVOBOT_IMAGE="${IMAGE_REF}" docker compose -f compose.prod.yml up -d postgres </dev/null
+          COMPOSE_FILE=compose.prod.yml ./deploy/backup-postgres.sh </dev/null
 
           # 3. Pull exact immutable image digest
-          SLOVOBOT_IMAGE="${IMAGE_REF}" docker compose -f compose.prod.yml pull bot
+          SLOVOBOT_IMAGE="${IMAGE_REF}" docker compose -f compose.prod.yml pull bot </dev/null
 
           # 4. Stop previous bot instance before starting new one (prevents Telegram 409 Conflict)
-          SLOVOBOT_IMAGE="${IMAGE_REF}" docker compose -f compose.prod.yml stop bot || true
-          SLOVOBOT_IMAGE="${IMAGE_REF}" docker compose -f compose.prod.yml up -d --no-deps --remove-orphans bot
+          SLOVOBOT_IMAGE="${IMAGE_REF}" docker compose -f compose.prod.yml stop bot </dev/null || true
+          SLOVOBOT_IMAGE="${IMAGE_REF}" docker compose -f compose.prod.yml up -d --no-deps --remove-orphans bot </dev/null
 
-          # 5. Wait for loopback /healthz
+          # 5. Wait for loopback /healthz and confirm container stays running on the exact digest
           ok=0
           for _ in $(seq 1 15); do
             if curl -fsS --max-time 3 http://127.0.0.1:9095/healthz >/dev/null 2>&1; then
-              ok=1
-              break
+              sleep 2
+              BOT_CID="$(docker compose -f compose.prod.yml ps -q bot </dev/null 2>/dev/null || true)"
+              if [ -n "${BOT_CID}" ] \
+                && [ "$(docker inspect --format '{{.State.Running}}' "${BOT_CID}" 2>/dev/null || true)" = "true" ] \
+                && [ "$(docker inspect --format '{{.Config.Image}}' "${BOT_CID}" 2>/dev/null || true)" = "${IMAGE_REF}" ] \
+                && curl -fsS --max-time 3 http://127.0.0.1:9095/healthz >/dev/null 2>&1; then
+                ok=1
+                break
+              fi
             fi
             sleep 3
           done
 
           if [ "${ok}" -ne 1 ]; then
             echo "ERROR: new container failed /healthz check; dumping recent logs" >&2
-            docker compose -f compose.prod.yml logs --tail=80 bot >&2 || true
+            docker compose -f compose.prod.yml logs --tail=80 bot </dev/null >&2 || true
             if [ -n "${PREV_IMAGE}" ]; then
               echo "Rolling back to ${PREV_IMAGE}" >&2
-              SLOVOBOT_IMAGE="${PREV_IMAGE}" docker compose -f compose.prod.yml stop bot || true
-              SLOVOBOT_IMAGE="${PREV_IMAGE}" docker compose -f compose.prod.yml up -d --no-deps bot
+              SLOVOBOT_IMAGE="${PREV_IMAGE}" docker compose -f compose.prod.yml stop bot </dev/null || true
+              SLOVOBOT_IMAGE="${PREV_IMAGE}" docker compose -f compose.prod.yml up -d --no-deps bot </dev/null
             fi
             exit 1
           fi

@@ -24,8 +24,10 @@ cleanup() {
 trap cleanup EXIT
 
 # Use the container's own POSTGRES_USER / POSTGRES_DB so cron runs never drift from .env.
+# Close stdin (</dev/null) so `docker compose exec -T` never drains a caller's SSH/loop stdin.
 docker compose -f "$COMPOSE_FILE" exec -T postgres \
   sh -c 'exec pg_dump -U "$POSTGRES_USER" -d "$POSTGRES_DB" --format=plain --no-owner --no-privileges' \
+  </dev/null \
   | gzip -9 > "$TMP_FILE"
 
 if [ ! -s "$TMP_FILE" ] || ! gzip -t "$TMP_FILE"; then
