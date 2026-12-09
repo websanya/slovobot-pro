@@ -241,7 +241,7 @@ impl AssetCache {
         }
 
         let url = format!("{}/{hex_key}.png", self.twemoji_base_url);
-        let fetched = match self
+        let (fetched, cache_negative) = match self
             .http
             .get(&url)
             .timeout(Duration::from_secs(5))
@@ -253,20 +253,35 @@ impl AssetCache {
                     Some(bytes) => match decode_rgba_bounded_async(bytes.clone()).await {
                         Some(rgba) => {
                             write_cache_file(&path, &bytes).await;
-                            Some(Arc::new(rgba))
+                            (Some(Arc::new(rgba)), false)
                         }
                         None => {
                             debug!(hex = %hex_key, "failed decoding twemoji png");
-                            None
+                            (None, true)
                         }
                     },
-                    None => None,
+                    None => (None, false),
                 }
             }
-            _ => None,
+            Ok(resp)
+                if resp.status() == reqwest::StatusCode::NOT_FOUND
+                    || resp.status() == reqwest::StatusCode::GONE =>
+            {
+                (None, true)
+            }
+            Ok(resp) => {
+                debug!(hex = %hex_key, status = %resp.status(), "transient twemoji HTTP status");
+                (None, false)
+            }
+            Err(err) => {
+                debug!(hex = %hex_key, error = %err, "transient twemoji fetch error");
+                (None, false)
+            }
         };
 
-        self.ram_images.insert(cache_key, fetched.clone()).await;
+        if fetched.is_some() || cache_negative {
+            self.ram_images.insert(cache_key, fetched.clone()).await;
+        }
         fetched
     }
 
