@@ -104,7 +104,7 @@
 | Переменная окружения | Секция `config.toml` | По умолчанию | Назначение и ограничения |
 | :--- | :--- | :--- | :--- |
 | `TELOXIDE_TOKEN` (или `SLOVOBOT_TELEGRAM_TOKEN`) | `telegram.token` | пусто (обязательно) | Токен бота от `@BotFather` |
-| `TELEGRAM_PROXY` | `telegram.proxy_url` | не задан | Прокси `http://`, `https://`, `socks5://` или `socks5h://` для Telegram, HTTP и LLM |
+| `TELEGRAM_PROXY` | `telegram.proxy_url` | не задан | Прокси `http://`, `https://`, `socks5://` или `socks5h://` строго для Telegram Bot API (для Twemoji/anekdot/LLM действуют стандартные `HTTPS_PROXY`/`NO_PROXY`) |
 | `BOT_OWNER_USER_ID` | `telegram.owner_user_id` | не задан | Резервный владелец паков `/qs` (только для админов чата и владельца) |
 | `DATABASE_URL` | `database.url` | пусто (обязательно) | Строка подключения к PostgreSQL 19 (в пароле лучше избегать `@ : / ? # %`) |
 | `DB_MAX_CONNECTIONS` | `database.max_connections` | `16` | Размер пула соединений `sqlx` (`acquire_timeout_secs = 5`) |

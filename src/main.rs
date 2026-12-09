@@ -98,32 +98,22 @@ async fn async_main(args: Vec<String>) -> Result<()> {
     let bot: AppBot =
         Bot::with_client(cfg.telegram.token.clone(), tg_client).throttle(ThrottleLimits::default());
 
-    // General HTTP client for anekdot.ru and Twemoji PNG fetching
-    let mut http_builder = reqwest::Client::builder()
+    // General HTTP client for anekdot.ru and Twemoji PNG fetching (direct by default; respects standard HTTPS_PROXY/NO_PROXY)
+    let http = reqwest::Client::builder()
         .tcp_nodelay(true)
         .connect_timeout(Duration::from_secs(5))
         .pool_idle_timeout(Duration::from_secs(60))
-        .pool_max_idle_per_host(8);
-    if let Some(proxy_url) = cfg.telegram.proxy_url.as_deref() {
-        http_builder = http_builder
-            .proxy(reqwest::Proxy::all(proxy_url).context("invalid proxy URL for HTTP client")?);
-    }
-    let http = http_builder
+        .pool_max_idle_per_host(8)
         .build()
         .context("failed to build HTTP client")?;
 
     // Dedicated LLM client with redirects disabled so Bearer credentials are never forwarded
-    let mut llm_http_builder = reqwest::Client::builder()
+    let llm_http = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .tcp_nodelay(true)
         .connect_timeout(Duration::from_secs(5))
         .pool_idle_timeout(Duration::from_secs(60))
-        .pool_max_idle_per_host(4);
-    if let Some(proxy_url) = cfg.telegram.proxy_url.as_deref() {
-        llm_http_builder = llm_http_builder
-            .proxy(reqwest::Proxy::all(proxy_url).context("invalid proxy URL for LLM client")?);
-    }
-    let llm_http = llm_http_builder
+        .pool_max_idle_per_host(4)
         .build()
         .context("failed to build LLM HTTP client")?;
 
