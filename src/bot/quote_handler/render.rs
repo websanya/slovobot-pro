@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -10,9 +11,9 @@ use tracing::{debug, warn};
 
 use crate::bot::commands::{QUOTE_EXAMPLES, QuoteFlagOutput, parse_quote_flags};
 use crate::bot::telegram::{
-    convert_message_entities, download_file_bytes, extract_media_info, extract_quote_entities,
-    extract_special_card, is_forum_chat, resolve_role_badge, send_html, send_png_document,
-    send_png_photo, send_webp_sticker,
+    convert_message_entities, download_file_bytes, download_file_bytes_limited, extract_media_info,
+    extract_quote_entities, extract_special_card, is_forum_chat, resolve_role_badge, send_html,
+    send_png_document, send_png_photo, send_webp_sticker,
 };
 use crate::bot::{AppBot, AppState};
 use crate::db::archive::{self, ArchivedMessage, UserRow};
@@ -20,12 +21,90 @@ use crate::db::quotes;
 use crate::error::AppResult;
 use crate::features::stats::effective_reply_parent;
 use crate::render::assets::{
-    AVATAR_CACHE_MAX_EDGE, CEMOJI_CACHE_MAX_EDGE, CachedImageLookup, decode_rgba_bounded_async,
+    AVATAR_CACHE_MAX_EDGE, CEMOJI_CACHE_MAX_EDGE, CachedImageLookup, decode_and_cap_rgba_async,
+    decode_quote_attachment,
 };
 use crate::render::{
     PartialQuoteMode, QuoteBubbleInput, QuoteBubbleStyle, QuoteEntity, QuoteEntityKind,
     QuoteOutputFormat, QuoteRenderJob, QuoteReplyPreview, QuoteSpecialCard, QuotedFragment,
 };
+
+pub(super) const QUOTE_BUSY: &str = "Бот уже готовит цитаты. Попробуйте через несколько секунд.";
+const MAX_QUOTE_PREVIEWS: usize = 20;
+const MAX_QUOTE_PREVIEW_EDGE: u32 = 768;
+const MAX_DOCUMENT_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_ATTACHMENT_THUMBNAIL_BYTES: usize = 1024 * 1024;
+
+fn image_document_hint(name: &str, mime: Option<&str>) -> bool {
+    match mime {
+        Some("image/jpeg" | "image/png" | "image/webp") => true,
+        None | Some("application/octet-stream") => Path::new(name)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "jpg" | "jpeg" | "png" | "webp"
+                )
+            }),
+        _ => false,
+    }
+}
+
+type PreviewFile = (String, Option<usize>);
+
+fn preview_file(
+    message: &ArchivedMessage,
+    special: Option<&QuoteSpecialCard>,
+) -> Option<PreviewFile> {
+    match special {
+        Some(QuoteSpecialCard::Document {
+            thumbnail_file_id,
+            file_name,
+            mime,
+            size_bytes,
+        }) => thumbnail_file_id
+            .clone()
+            .map(|id| (id, Some(MAX_ATTACHMENT_THUMBNAIL_BYTES)))
+            .or_else(|| {
+                if !image_document_hint(file_name, mime.as_deref())
+                    || (*size_bytes as usize) > MAX_DOCUMENT_IMAGE_BYTES
+                {
+                    return None;
+                }
+                Some((message.file_id.clone()?, Some(MAX_DOCUMENT_IMAGE_BYTES)))
+            }),
+        Some(QuoteSpecialCard::Audio {
+            thumbnail_file_id, ..
+        }) => thumbnail_file_id
+            .clone()
+            .map(|id| (id, Some(MAX_ATTACHMENT_THUMBNAIL_BYTES))),
+        _ if has_quote_preview(&message.media_type) => Some((message.file_id.clone()?, None)),
+        _ => None,
+    }
+}
+
+fn parse_special_card(message: &ArchivedMessage) -> Option<QuoteSpecialCard> {
+    message
+        .special_payload
+        .as_ref()
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+        .or_else(|| {
+            (message.media_type == "document").then(|| QuoteSpecialCard::Document {
+                file_name: "Файл".to_owned(),
+                size_bytes: 0,
+                mime: None,
+                thumbnail_file_id: None,
+            })
+        })
+}
+
+fn has_quote_preview(media_type: &str) -> bool {
+    matches!(
+        media_type,
+        "photo" | "sticker" | "video" | "video_note" | "animation"
+    )
+}
 
 /// Handle `/q` command in group or DM.
 pub async fn handle_quote_command(
@@ -46,6 +125,19 @@ pub async fn handle_quote_command(
         let hint = format!("{intro}\n{QUOTE_EXAMPLES}");
         send_html(bot, &state.metrics, chat_id, thread_id, Some(msg.id), &hint).await?;
         return Ok(());
+    };
+
+    let Ok(_permit) = state.renderer.try_admit() else {
+        return send_html(
+            bot,
+            &state.metrics,
+            chat_id,
+            thread_id,
+            Some(msg.id),
+            QUOTE_BUSY,
+        )
+        .await
+        .map(|_| ());
     };
 
     let settings =
@@ -111,6 +203,14 @@ pub async fn handle_quote_command(
         if flags.count < 0 {
             archived_list.reverse();
         }
+    }
+
+    if (replied.document().is_some() || replied.audio().is_some())
+        && let Some(row) = archived_list
+            .iter_mut()
+            .find(|row| row.message_id == replied.id.0)
+    {
+        row.special_payload = message_to_archived(replied).special_payload;
     }
 
     let partial_mode = PartialQuoteMode::from_db(&settings.partial_quote_mode);
@@ -343,7 +443,7 @@ pub(super) struct HydrateOptions {
 
 struct BubbleSource {
     primary: ArchivedMessage,
-    album_file_ids: Vec<String>,
+    album_file_ids: Vec<PreviewFile>,
     quoted_override: Option<(PartialQuoteMode, QuotedFragment)>,
 }
 
@@ -393,10 +493,11 @@ async fn collapse_album_sources(
             let mut album_file_ids = Vec::new();
             if opts.allow_album_collage {
                 for r in &album_rows {
-                    if let Some(fid) = r.file_id.as_ref()
-                        && !album_file_ids.contains(fid)
+                    let special = parse_special_card(r);
+                    if let Some(file) = preview_file(r, special.as_ref())
+                        && !album_file_ids.contains(&file)
                     {
-                        album_file_ids.push(fid.clone());
+                        album_file_ids.push(file);
                     }
                 }
             }
@@ -456,14 +557,9 @@ pub(super) async fn hydrate_bubbles(
         })
         .collect();
 
-    let parsed_specials: Vec<Option<QuoteSpecialCard>> = sources
+    let parsed_specials: Vec<_> = sources
         .iter()
-        .map(|src| {
-            src.primary
-                .special_payload
-                .as_ref()
-                .and_then(|v| serde_json::from_value::<QuoteSpecialCard>(v.clone()).ok())
-        })
+        .map(|src| parse_special_card(&src.primary))
         .collect();
 
     // 2. Batch-fetch reply parent messages (1 DB round-trip per chat)
@@ -574,30 +670,43 @@ pub(super) async fn hydrate_bubbles(
     }
 
     // Collect single media, album items, and VideoNote circular thumbnails (unless /q t text-only)
-    let mut media_file_id_set: HashSet<String> = HashSet::new();
+    let primary_previews: Vec<Option<PreviewFile>> = sources
+        .iter()
+        .zip(&parsed_specials)
+        .map(|(src, special)| {
+            let video_note = src.primary.media_type == "video_note";
+            (!opts.text_only && (opts.include_media || (src.primary.chat_id < 0 && video_note)))
+                .then(|| preview_file(&src.primary, special.as_ref()))
+                .flatten()
+        })
+        .collect();
+    let mut seen_media = HashSet::new();
+    let mut media_file_ids = Vec::new();
     if !opts.text_only {
-        for (src, spec) in sources.iter().zip(&parsed_specials) {
-            for fid in &src.album_file_ids {
-                media_file_id_set.insert(fid.clone());
-            }
-            let is_video_note = matches!(spec, Some(QuoteSpecialCard::VideoNote { .. }))
-                || src.primary.media_type == "video_note";
-            if src.album_file_ids.is_empty()
-                && (opts.include_media || (src.primary.chat_id < 0 && is_video_note))
-                && src.primary.media_type != "text"
-                && let Some(fid) = src.primary.file_id.as_ref()
-            {
-                media_file_id_set.insert(fid.clone());
+        'previews: for index in 0..MAX_QUOTE_PREVIEWS {
+            for (src, primary_preview) in sources.iter().zip(&primary_previews) {
+                let file = if src.album_file_ids.is_empty() && index == 0 {
+                    primary_preview.clone()
+                } else {
+                    src.album_file_ids.get(index).cloned()
+                };
+                if let Some(file) = file
+                    && seen_media.insert(file.clone())
+                {
+                    media_file_ids.push(file);
+                    if media_file_ids.len() == MAX_QUOTE_PREVIEWS {
+                        break 'previews;
+                    }
+                }
             }
         }
     }
-    let media_file_ids: Vec<String> = media_file_id_set.into_iter().collect();
 
     // 4. Run all 4 network/cache hydration waves concurrently
     let avatars_fut = async {
         let fetched: Vec<(i64, Option<Arc<RgbaImage>>)> = stream::iter(avatar_uids)
             .map(|uid| async move { (uid, fetch_user_avatar(bot, state, uid).await) })
-            .buffer_unordered(8)
+            .buffer_unordered(2)
             .collect()
             .await;
         let mut map = HashMap::with_capacity(fetched.len());
@@ -632,15 +741,25 @@ pub(super) async fn hydrate_bubbles(
     let cemojis_fut = fetch_custom_emojis_batch(bot, state, all_cemoji_ids);
 
     let media_fut = async {
-        let fetched: Vec<(String, Option<Arc<RgbaImage>>)> = stream::iter(media_file_ids)
-            .map(|fid| async move {
-                let img = match download_file_bytes(bot, &state.metrics, &fid).await {
-                    Some(b) => decode_rgba_bounded_async(b).await.map(Arc::new),
-                    None => None,
+        let fetched: Vec<(PreviewFile, Option<Arc<RgbaImage>>)> = stream::iter(media_file_ids)
+            .map(|file| async move {
+                let (fid, limit) = &file;
+                let image = if let Some(limit) = limit {
+                    match download_file_bytes_limited(bot, &state.metrics, fid, *limit).await {
+                        Some(bytes) => decode_quote_attachment(bytes, MAX_QUOTE_PREVIEW_EDGE).await,
+                        None => None,
+                    }
+                } else {
+                    match download_file_bytes(bot, &state.metrics, fid).await {
+                        Some(bytes) => {
+                            decode_and_cap_rgba_async(bytes, Some(MAX_QUOTE_PREVIEW_EDGE)).await
+                        }
+                        None => None,
+                    }
                 };
-                (fid, img)
+                (file, image.map(Arc::new))
             })
-            .buffer_unordered(6)
+            .buffer_unordered(1)
             .collect()
             .await;
         let mut map = HashMap::with_capacity(fetched.len());
@@ -657,11 +776,15 @@ pub(super) async fn hydrate_bubbles(
 
     // 5. Assemble bubbles in original message order
     let mut bubbles = Vec::with_capacity(sources.len());
-    for (((src, mut entities), mut special), (sender_id, sender_name, avatar_uid)) in sources
+    for (
+        (((src, mut entities), mut special), (sender_id, sender_name, avatar_uid)),
+        primary_preview,
+    ) in sources
         .into_iter()
         .zip(parsed_entities)
         .zip(parsed_specials)
         .zip(identities)
+        .zip(primary_previews)
     {
         let msg = &src.primary;
         let role_badge = if opts.show_role_badge && msg.chat_id < 0 && msg.forward_origin.is_none()
@@ -705,22 +828,16 @@ pub(super) async fn hydrate_bubbles(
         {
             src.album_file_ids
                 .iter()
-                .filter_map(|fid| media_map.get(fid).cloned())
+                .filter_map(|file| media_map.get(file).cloned())
                 .collect()
         } else {
             Vec::new()
         };
 
-        let is_video_note = matches!(special, Some(QuoteSpecialCard::VideoNote { .. }))
-            || msg.media_type == "video_note";
-        let media_rgba = if !opts.text_only
-            && album_media.len() < 2
-            && (opts.include_media || (msg.chat_id < 0 && is_video_note))
-            && msg.media_type != "text"
-        {
-            msg.file_id
-                .as_deref()
-                .and_then(|fid| media_map.get(fid).cloned())
+        let media_rgba = if album_media.len() < 2 {
+            primary_preview
+                .as_ref()
+                .and_then(|file| media_map.get(file).cloned())
         } else {
             None
         };
@@ -933,7 +1050,7 @@ async fn fetch_custom_emojis_batch(
                             };
                             (cid, img)
                         })
-                        .buffer_unordered(8)
+                        .buffer_unordered(2)
                         .collect()
                         .await;
 
@@ -1082,5 +1199,40 @@ fn media_placeholder_label(media_type: &str) -> &'static str {
         "story" => "[История]",
         "service" => "[Событие]",
         _ => "[Сообщение]",
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn document_previews_only_decode_supported_raster_formats() {
+        let raster = image::DynamicImage::new_rgba8(2, 2);
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        raster
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        assert!(
+            decode_quote_attachment(bytes.into_inner(), 768)
+                .await
+                .is_some()
+        );
+
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        raster
+            .write_to(&mut bytes, image::ImageFormat::Gif)
+            .unwrap();
+        assert!(
+            decode_quote_attachment(bytes.into_inner(), 768)
+                .await
+                .is_none()
+        );
+        assert!(!image_document_hint("book.pdf", Some("application/pdf")));
+        assert!(!image_document_hint("book.png", Some("application/pdf")));
+        assert!(image_document_hint(
+            "photo.PNG",
+            Some("application/octet-stream")
+        ));
     }
 }

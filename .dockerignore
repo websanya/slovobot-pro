@@ -9,6 +9,7 @@ deploy
 data
 config.toml
 *.md
+!CHANGELOG.md
 LICENSE
 Makefile
 deny.toml

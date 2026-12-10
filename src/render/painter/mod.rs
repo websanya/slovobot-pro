@@ -642,6 +642,11 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
         .iter()
         .map(|b| b.bubble_w)
         .fold(min_bubble_w, f32::max);
+    let message_width = prepared
+        .iter()
+        .filter(|bubble| !bubble.is_service)
+        .map(|bubble| bubble.bubble_w)
+        .fold(min_bubble_w, f32::max);
     let total_w = if has_non_service {
         (canvas_pad * 2.0 + avatar_size + avatar_gap + max_bw).ceil() as u32
     } else {
@@ -714,7 +719,7 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
 
         let bx = bubble_x;
         let by = pb.y_offset;
-        let bw = pb.bubble_w;
+        let bw = message_width;
         let bh = pb.bubble_h;
         let accent = author_color_rgb(pb.input.sender_id);
 

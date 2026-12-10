@@ -8,6 +8,7 @@ use tokio::task::AbortHandle;
 use tokio::time::Instant;
 use tracing::{Instrument, Span, field, info_span, warn};
 
+use crate::bot::telegram::send_html;
 use crate::bot::{AppBot, AppState};
 use crate::db::archive::ArchivedMessage;
 use crate::db::quotes::{self, QuoteSettings};
@@ -116,7 +117,7 @@ pub async fn enqueue_dm_forwarded_quote(
         let bot_c = bot;
         let state_c = state.clone();
         state.tasks.spawn(async move {
-            render_dm_batch(&bot_c, &state_c, chat_id, batch).await;
+            render_dm_batch(&bot_c, &state_c, chat_id, batch, false).await;
         });
     }
 
@@ -141,7 +142,7 @@ fn spawn_dm_flush_timer(
                 .dm_forward_batches
                 .remove_if(&key, |_, batch| batch.last_msg_id == last_msg_id)
             {
-                render_dm_batch(&bot, &state, chat_id, batch).await;
+                render_dm_batch(&bot, &state, chat_id, batch, false).await;
             }
         })
         .abort_handle()
@@ -161,7 +162,7 @@ pub async fn flush_all_dm_batches(bot: &AppBot, state: &AppState) {
         .for_each_concurrent(4, |key| async move {
             if let Some((_, batch)) = state.dm_forward_batches.remove(&key) {
                 batch.timer.abort();
-                render_dm_batch(bot, state, ChatId(key.0), batch).await;
+                render_dm_batch(bot, state, ChatId(key.0), batch, true).await;
             }
         })
         .await;
@@ -172,10 +173,29 @@ async fn render_dm_batch(
     state: &AppState,
     chat_id: ChatId,
     batch: PendingForwardBatch,
+    draining: bool,
 ) {
     if batch.items.is_empty() {
         return;
     }
+    let permit = if draining {
+        state.renderer.admit().await.ok()
+    } else {
+        state.renderer.try_admit().ok()
+    };
+    let Some(_permit) = permit else {
+        let _ = send_html(
+            bot,
+            &state.metrics,
+            chat_id,
+            None,
+            Some(batch.last_msg_id),
+            super::render::QUOTE_BUSY,
+        )
+        .await;
+        return;
+    };
+
     let span = info_span!(
         "dm.batch.render",
         otel.kind = "internal",

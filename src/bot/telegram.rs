@@ -433,16 +433,25 @@ pub async fn download_file_bytes(
     metrics: &Metrics,
     file_id: &str,
 ) -> Option<Vec<u8>> {
+    download_file_bytes_limited(bot, metrics, file_id, MAX_TELEGRAM_DOWNLOAD_BYTES).await
+}
+
+pub async fn download_file_bytes_limited(
+    bot: &AppBot,
+    metrics: &Metrics,
+    file_id: &str,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
     let file = bot
         .get_file(teloxide::types::FileId(file_id.to_owned()))
         .await
         .inspect_err(|err| metrics.record_telegram_error(err))
         .ok()?;
-    if (file.size as usize) > MAX_TELEGRAM_DOWNLOAD_BYTES {
+    if (file.size as usize) > max_bytes {
         debug!(size = file.size, "skipping oversized Telegram file");
         return None;
     }
-    let mut writer = BoundedWriter::with_capacity(file.size as usize, MAX_TELEGRAM_DOWNLOAD_BYTES);
+    let mut writer = BoundedWriter::with_capacity(file.size as usize, max_bytes);
     bot.inner()
         .download_file(&file.path, &mut writer)
         .await
@@ -541,6 +550,7 @@ pub fn extract_special_card(msg: &Message) -> Option<QuoteSpecialCard> {
             title,
             performer: audio.performer.clone(),
             duration_secs: audio.duration.seconds(),
+            thumbnail_file_id: audio.thumbnail.as_ref().map(|t| t.file.id.0.clone()),
         });
     }
     if let Some(vn) = msg.video_note() {
@@ -583,6 +593,7 @@ pub fn extract_special_card(msg: &Message) -> Option<QuoteSpecialCard> {
                 .unwrap_or_else(|| "Файл".to_owned()),
             size_bytes: doc.file.size,
             mime: doc.mime_type.as_ref().map(|m| m.to_string()),
+            thumbnail_file_id: doc.thumbnail.as_ref().map(|t| t.file.id.0.clone()),
         });
     }
     if let Some(gw) = msg.giveaway() {

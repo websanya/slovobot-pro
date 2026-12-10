@@ -16,6 +16,7 @@ use crate::render::encode::resize_rgba;
 
 use crate::observability::{Metrics, TwemojiOutcome};
 
+static IMAGE_DECODE_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 const MAX_TWEMOJI_BYTES: usize = 1024 * 1024;
 const MAX_DECODE_DIM: u32 = 4096;
 const MAX_DECODE_ALLOC_BYTES: u64 = 64 * 1024 * 1024;
@@ -35,9 +36,21 @@ pub enum CachedImageLookup {
 /// Decode an untrusted image buffer with strict dimension and allocation limits
 /// to prevent PNG/WebP decompression bombs from OOM-killing the container.
 pub fn decode_rgba_bounded(bytes: &[u8]) -> Option<RgbaImage> {
+    decode_rgba(bytes, false)
+}
+
+fn decode_rgba(bytes: &[u8], raster_only: bool) -> Option<RgbaImage> {
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
+    if raster_only
+        && !matches!(
+            reader.format(),
+            Some(image::ImageFormat::Jpeg | image::ImageFormat::Png | image::ImageFormat::WebP)
+        )
+    {
+        return None;
+    }
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_DECODE_DIM);
     limits.max_image_height = Some(MAX_DECODE_DIM);
@@ -52,8 +65,22 @@ pub async fn decode_rgba_bounded_async(bytes: Vec<u8>) -> Option<RgbaImage> {
 }
 
 pub async fn decode_and_cap_rgba_async(bytes: Vec<u8>, max_edge: Option<u32>) -> Option<RgbaImage> {
+    decode_and_cap(bytes, max_edge, false).await
+}
+
+pub(crate) async fn decode_quote_attachment(bytes: Vec<u8>, max_edge: u32) -> Option<RgbaImage> {
+    decode_and_cap(bytes, Some(max_edge), true).await
+}
+
+async fn decode_and_cap(
+    bytes: Vec<u8>,
+    max_edge: Option<u32>,
+    raster_only: bool,
+) -> Option<RgbaImage> {
+    let permit = IMAGE_DECODE_SLOTS.acquire().await.ok()?;
     tokio::task::spawn_blocking(move || {
-        let img = decode_rgba_bounded(&bytes)?;
+        let _permit = permit;
+        let img = decode_rgba(&bytes, raster_only)?;
         let Some(cap) = max_edge else {
             return Some(img);
         };

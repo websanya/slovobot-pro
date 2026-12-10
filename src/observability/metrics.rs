@@ -112,7 +112,7 @@ pub struct Metrics {
     command_duration: FixedHistogram<12>,
     db_duration: FixedHistogram<11>,
     updates: [AtomicU64; 4],
-    commands: [AtomicU64; 26],
+    commands: [AtomicU64; BotCommand::ALL.len()],
     handler_errors: [[AtomicU64; 6]; 6],
     twemoji: [AtomicU64; 6],
     anekdot: [AtomicU64; 3],

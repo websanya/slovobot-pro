@@ -82,6 +82,32 @@ pub(super) async fn dispatch_command(
     .await
 }
 
+fn changelog_reply() -> String {
+    let changelog = include_str!("../../../CHANGELOG.md");
+    let mut reply = String::new();
+    for release in changelog
+        .split("\n## [")
+        .skip(1)
+        .filter(|section| section.starts_with(|c: char| c.is_ascii_digit()))
+        .take(2)
+    {
+        let (heading, notes) = release.split_once('\n').unwrap_or((release, ""));
+        let version = heading.split(']').next().unwrap_or(heading);
+        reply.push_str(&format!("<b>v{}</b>\n", escape_html(version)));
+        for note in notes
+            .lines()
+            .filter_map(|line| line.strip_prefix("- "))
+            .take(5)
+        {
+            let note: String = note.chars().take(240).collect();
+            reply.push_str(&format!("• {}\n", escape_html(&note)));
+        }
+        reply.push('\n');
+    }
+    reply.push_str("<a href=\"https://github.com/websanya/slovobot-pro/blob/main/CHANGELOG.md\">Полный список изменений</a>");
+    reply
+}
+
 async fn run_command(
     bot: &AppBot,
     state: &AppState,
@@ -127,6 +153,17 @@ async fn run_command(
                 dm_commands_text()
             };
             send_html(bot, &state.metrics, chat_id, thread_id, Some(msg.id), &text).await?;
+        }
+        BotCommand::Changelog => {
+            send_html(
+                bot,
+                &state.metrics,
+                chat_id,
+                thread_id,
+                Some(msg.id),
+                &changelog_reply(),
+            )
+            .await?;
         }
         BotCommand::Stat => {
             if !is_group {

@@ -30,10 +30,11 @@ pub enum BotCommand {
     QuotePosition,
     QuoteTop,
     QuoteSettings,
+    Changelog,
 }
 
 impl BotCommand {
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 27] = [
         Self::Start,
         Self::Help,
         Self::Commands,
@@ -60,12 +61,14 @@ impl BotCommand {
         Self::QuotePosition,
         Self::QuoteTop,
         Self::QuoteSettings,
+        Self::Changelog,
     ];
 
     pub fn metric_name(&self) -> &'static str {
         match self {
             Self::Start => "start",
             Self::Help => "help",
+            Self::Changelog => "changelog",
             Self::Commands => "commands",
             Self::Stat => "stat",
             Self::Me => "me",
@@ -129,6 +132,7 @@ pub fn parse_command(text: &str, bot_username: &str) -> Option<ParsedCommand> {
     let kind = match cmd.as_str() {
         "start" => BotCommand::Start,
         "help" => BotCommand::Help,
+        "changelog" => BotCommand::Changelog,
         "commands" => BotCommand::Commands,
         "stat" => BotCommand::Stat,
         "me" => BotCommand::Me,

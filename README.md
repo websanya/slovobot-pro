@@ -1,5 +1,11 @@
 # slovobot-pro
 
+[![CI](https://github.com/websanya/slovobot-pro/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/websanya/slovobot-pro/actions/workflows/ci.yml)
+[![Security](https://github.com/websanya/slovobot-pro/actions/workflows/security.yml/badge.svg?branch=main)](https://github.com/websanya/slovobot-pro/actions/workflows/security.yml)
+[![Release](https://img.shields.io/github/v/release/websanya/slovobot-pro)](https://github.com/websanya/slovobot-pro/releases/latest)
+[![Container](https://img.shields.io/badge/GHCR-container-2188ff)](https://github.com/websanya/slovobot-pro/pkgs/container/slovobot-pro)
+[![License](https://img.shields.io/github/license/websanya/slovobot-pro)](LICENSE)
+
 Telegram-бот на Rust (`teloxide` + PostgreSQL 19 + нативный рендер `tiny-skia` / `cosmic-text` / `webp`), объединяющий возможности **Словобот** (`@Slov0bot`) и генератор цитат **QuotLy** (`@QuotLyBot`) в одном контейнере.
 
 ## Возможности
@@ -12,7 +18,7 @@ Telegram-бот на Rust (`teloxide` + PostgreSQL 19 + нативный рен�
 ### Репутация, токсик и «Без мата»
 - Чтобы изменить репутацию, отправьте `+`, `-` или целое число от `-10` до `10` в ответ на сообщение. Ноль пропускается. Слова и эмодзи добавляют администраторы через `/rating_commands`. При понижении столько же баллов списывается у отправителя.
   - `/rating`, `/rating_commands`, `/rating_switch` (админ), `/rating_mute`.
-- Команда `/toxic` и ответ «Токсик» передают или перехватывают титул. Вероятность осечки составляет 15%, пассивного заражения 10%, сброса короны 1%. Вероятности и кулдауны задаются в `config.toml`.
+- Команда `/toxic` и ответ «Токсик» передают или перехватывают титул. Вероятность осечки при ручной передаче составляет 15%. После успешного снижения репутации текущему токсику шанс заражения составляет 10%, шанс сброса короны 1%. Вероятности и кулдауны задаются в `config.toml`.
 - `/nofuck_challenge` ведет личные серии и рекорды группы. Детектор проверяет новые сообщения и правки, включая транслит, маски и слова, разбитые пробелами. Уведомления приходят в группу.
 
 ### Цитаты (нативный QuotLy на Rust)

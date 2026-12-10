@@ -885,6 +885,76 @@ fn album_photo(chat_id: i64, id: i32, from: i64, album: &str) -> Value {
 }
 
 #[tokio::test]
+async fn changelog_returns_two_releases_without_appearing_in_help() {
+    const GROUP: i64 = -1008880143;
+    const USER: i64 = 880045;
+    let Some(ctx) = TestContext::new(&[GROUP], &[USER]).await else {
+        return;
+    };
+    ctx.send(message(GROUP, 1, USER, "/changelog")).await;
+    let reply = only_request(&ctx.mock, "sendMessage");
+    let text = reply.fields["text"].as_str().unwrap();
+    assert_eq!(text.matches("<b>v").count(), 2);
+    assert!(text.contains("https://github.com/websanya/slovobot-pro/blob/main/CHANGELOG.md"));
+    ctx.mock.take_requests();
+    ctx.send(message(GROUP, 2, USER, "/commands")).await;
+    let commands = only_request(&ctx.mock, "sendMessage");
+    assert!(
+        !commands.fields["text"]
+            .as_str()
+            .unwrap()
+            .contains("/changelog")
+    );
+}
+
+#[tokio::test]
+async fn quoting_documents_renders_a_card_without_fetching_the_file() {
+    const GROUP: i64 = -1008880141;
+    const USER: i64 = 880041;
+    let Some(ctx) = TestContext::new(&[GROUP, USER], &[USER]).await else {
+        return;
+    };
+    let mut document = message(GROUP, 1, USER, "");
+    document.as_object_mut().unwrap().remove("text");
+    document["document"] = json!({
+        "file_id": "quote_document",
+        "file_unique_id": "unique_quote_document",
+        "file_name": "example.pdf",
+        "mime_type": "application/pdf",
+        "file_size": 1024
+    });
+    ctx.send(document.clone()).await;
+    sqlx::query("UPDATE messages SET special_payload = NULL WHERE chat_id = $1 AND message_id = 1")
+        .bind(GROUP)
+        .execute(ctx.pool())
+        .await
+        .unwrap();
+    ctx.mock.take_requests();
+    ctx.send(reply(message(GROUP, 2, USER, "/q"), document.clone()))
+        .await;
+    ctx.drain().await;
+    let original_card = sent_quote_sticker(&ctx.mock, GROUP);
+    assert!(
+        !ctx.mock
+            .requests("getFile")
+            .iter()
+            .any(|request| { request.fields.get("file_id") == Some(&json!("quote_document")) })
+    );
+    ctx.mock.take_requests();
+    document["document"]["file_name"] = json!("renamed.pdf");
+    ctx.send(reply(message(GROUP, 3, USER, "/q"), document))
+        .await;
+    ctx.drain().await;
+    assert_ne!(original_card, sent_quote_sticker(&ctx.mock, GROUP));
+    assert!(
+        !ctx.mock
+            .requests("getFile")
+            .iter()
+            .any(|request| { request.fields.get("file_id") == Some(&json!("quote_document")) })
+    );
+}
+
+#[tokio::test]
 async fn quote_rendering_and_forward_batch() {
     const GROUP: i64 = -1008880131;
     const USER: i64 = 880031;
@@ -1203,6 +1273,41 @@ async fn reputation_balance(pool: &PgPool, chat_id: i64, user_id: i64) -> i64 {
         .fetch_one(pool)
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn passive_toxic_roll_requires_an_applied_reputation_decrease() {
+    const CHAT: i64 = -1008880142;
+    const ALICE: i64 = 880042;
+    const BOB: i64 = 880043;
+    const CAROL: i64 = 880044;
+    let Some(mut ctx) = TestContext::new(&[CHAT], &[ALICE, BOB, CAROL]).await else {
+        return;
+    };
+    let cfg = Arc::make_mut(&mut ctx.state.cfg);
+    cfg.toxic.backfire_bps = 0;
+    cfg.toxic.contagion_bps = 10_000;
+    cfg.toxic.knockoff_bps = 0;
+    let original = message(CHAT, 1, ALICE, "Привет");
+    ctx.send(original.clone()).await;
+    ctx.send(reply(message(CHAT, 2, BOB, "Токсик"), original.clone()))
+        .await;
+    for (id, actor, text, holder) in [
+        (3, BOB, "обычный ответ", ALICE),
+        (4, BOB, "+", ALICE),
+        (5, BOB, "-", ALICE),
+        (6, CAROL, "-", CAROL),
+    ] {
+        ctx.send(reply(message(CHAT, id, actor, text), original.clone()))
+            .await;
+        let actual: Option<i64> =
+            sqlx::query_scalar("SELECT current_user_id FROM toxic_state WHERE chat_id = $1")
+                .bind(CHAT)
+                .fetch_one(ctx.pool())
+                .await
+                .unwrap();
+        assert_eq!(actual, Some(holder), "reply {text:?} from {actor}");
+    }
 }
 
 #[tokio::test]

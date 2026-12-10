@@ -29,6 +29,10 @@ pub(super) async fn prepare_sticker_source(
     replied: &Message,
     settings: &QuoteSettings,
 ) -> Result<(Vec<u8>, Option<String>), String> {
+    let _permit = state
+        .renderer
+        .try_admit()
+        .map_err(|_| super::render::QUOTE_BUSY.to_owned())?;
     if let Some(sticker) = replied.sticker() {
         if sticker.is_animated() || sticker.is_video() {
             return Err(

@@ -158,6 +158,8 @@ pub enum QuoteSpecialCard {
         title: String,
         performer: Option<String>,
         duration_secs: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thumbnail_file_id: Option<String>,
     },
     VideoNote {
         duration_secs: u32,
@@ -176,6 +178,8 @@ pub enum QuoteSpecialCard {
         file_name: String,
         size_bytes: u32,
         mime: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thumbnail_file_id: Option<String>,
     },
     Giveaway {
         title: String,
@@ -242,13 +246,27 @@ pub struct RenderedQuote {
 #[derive(Clone)]
 pub struct QuoteRenderer {
     semaphore: Arc<Semaphore>,
+    admission: Arc<Semaphore>,
 }
 
 impl QuoteRenderer {
     pub fn new(max_workers: usize) -> Self {
         Self {
             semaphore: Arc::new(Semaphore::new(max_workers.max(1))),
+            admission: Arc::new(Semaphore::new(2)),
         }
+    }
+
+    pub(crate) fn try_admit(
+        &self,
+    ) -> Result<tokio::sync::SemaphorePermit<'_>, tokio::sync::TryAcquireError> {
+        self.admission.try_acquire()
+    }
+
+    pub(crate) async fn admit(
+        &self,
+    ) -> Result<tokio::sync::SemaphorePermit<'_>, tokio::sync::AcquireError> {
+        self.admission.acquire().await
     }
 
     pub async fn render(&self, job: QuoteRenderJob) -> AppResult<RenderedQuote> {

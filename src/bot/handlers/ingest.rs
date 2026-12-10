@@ -131,6 +131,7 @@ async fn process_message(bot: &AppBot, msg: &Message, state: &AppState) -> AppRe
             return Ok(());
         }
 
+        let mut applied_negative_rating = false;
         if let Some(text) = text_opt {
             // 5a. Rating a bot-sent GIF or sticker with "+" / "-"
             if replied.from.as_ref().map(|u| u.id.0 as i64) == Some(state.bot_user_id) {
@@ -228,12 +229,19 @@ async fn process_message(bot: &AppBot, msg: &Message, state: &AppState) -> AppRe
                             .inspect_err(|err| state.metrics.record_app_error(err));
                         }
                     }
-                    return Ok(());
+                    applied_negative_rating = matches!(
+                        outcome,
+                        rep::RepChangeOutcome::Applied { delta, .. } if delta < 0
+                    );
                 }
             }
         }
 
-        // 5d. Passive hidden toxic mechanics (1% crown knockoff / 10% contagion) when replying to current toxic
+        // Passive rolls follow a successful reputation decrease.
+        if !applied_negative_rating {
+            return Ok(());
+        }
+
         if let Some(target) = replied.from.as_ref()
             && !target.is_bot
         {

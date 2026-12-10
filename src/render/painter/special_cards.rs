@@ -261,6 +261,7 @@ pub(super) fn prepare_special_card(
             title,
             performer,
             duration_secs,
+            ..
         } => {
             let card_w = (276.0 * s).min(max_content_w);
             let text_w = (card_w - 58.0 * s).max(100.0 * s);
@@ -404,6 +405,7 @@ pub(super) fn prepare_special_card(
             file_name,
             size_bytes,
             mime,
+            ..
         } => {
             let card_w = (280.0 * s).min(max_content_w);
             let text_w = (card_w - 60.0 * s).max(100.0 * s);

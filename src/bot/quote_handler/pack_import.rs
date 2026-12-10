@@ -56,6 +56,13 @@ pub(super) async fn import_external_pack_locked(
     source_pack_name: &str,
     caller_uid: Option<u64>,
 ) -> Result<PackImportReport, PackImportError> {
+    let _permit = state.renderer.try_admit().map_err(|_| {
+        PackImportError::Friendly(format!(
+            "{} Для повтора отправьте <code>/qpack import {}</code>.",
+            super::render::QUOTE_BUSY,
+            escape_html(source_pack_name),
+        ))
+    })?;
     let result = async {
     let set = bot.get_sticker_set(source_pack_name).await.inspect_err(|err| state.metrics.record_telegram_error(err)).map_err(|_| {
         PackImportError::Friendly(format!(
@@ -127,7 +134,7 @@ pub(super) async fn import_external_pack_locked(
             .ok()?;
             Some(PreparedImportSticker { idx, webp, emojis })
         })
-        .buffer_unordered(4)
+        .buffer_unordered(1)
         .collect()
         .await;
 
