@@ -9,6 +9,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 ### Added
 
 - `/changelog` shows the two most recent releases and links to the full changelog.
+- Group admins can opt in to release posts. The bot announces new versions when it starts after a deployment.
+- `/service` lists release commands and settings separately from everyday commands.
 - Quotes can display document thumbnails, JPEG, PNG, and WebP files, and audio cover art.
 
 ### Changed

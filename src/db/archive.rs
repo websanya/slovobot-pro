@@ -679,11 +679,13 @@ pub async fn migrate_chat_id(pool: &PgPool, old_chat_id: i64, new_chat_id: i64) 
         INSERT INTO chats (
             chat_id, chat_type, title, username, is_forum,
             rating_enabled, gif_enabled, custom_rep_triggers, created_at, updated_at,
-            bot_status, bot_is_admin, bot_status_updated_at
+            bot_status, bot_is_admin, bot_status_updated_at,
+            release_notifications, release_notification_version
         )
         SELECT $2, 'supergroup', title, username, is_forum,
                rating_enabled, gif_enabled, custom_rep_triggers, created_at, NOW(),
-               bot_status, bot_is_admin, bot_status_updated_at
+               bot_status, bot_is_admin, bot_status_updated_at,
+               release_notifications, release_notification_version
         FROM chats
         WHERE chat_id = $1
         ON CONFLICT (chat_id) DO UPDATE SET
@@ -698,6 +700,9 @@ pub async fn migrate_chat_id(pool: &PgPool, old_chat_id: i64, new_chat_id: i64) 
             bot_is_admin = CASE WHEN chats.bot_status_updated_at IS NULL
                                 THEN EXCLUDED.bot_is_admin ELSE chats.bot_is_admin END,
             bot_status_updated_at = COALESCE(chats.bot_status_updated_at, EXCLUDED.bot_status_updated_at),
+            release_notifications = CASE WHEN chats.release_notification_version IS NULL
+                                         THEN EXCLUDED.release_notifications ELSE chats.release_notifications END,
+            release_notification_version = GREATEST(chats.release_notification_version, EXCLUDED.release_notification_version),
             created_at = LEAST(chats.created_at, EXCLUDED.created_at),
             updated_at = NOW()
         "#,

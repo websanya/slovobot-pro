@@ -9,7 +9,9 @@ use teloxide::prelude::*;
 use teloxide::types::{ChatAction, InputFile, ReplyParameters};
 use tracing::{Instrument, debug, field, info_span, warn};
 
-use crate::bot::commands::{BotCommand, dm_commands_text, group_commands_text, parse_batch_count};
+use crate::bot::commands::{
+    BotCommand, dm_commands_text, group_commands_text, parse_batch_count, service_commands_text,
+};
 use crate::bot::quote_handler::{
     handle_qsettings_command, handle_quote_command, handle_quote_delete, handle_quote_pack_command,
     handle_quote_position, handle_quote_save, handle_sticker_top_command,
@@ -17,7 +19,7 @@ use crate::bot::quote_handler::{
 use crate::bot::telegram::{
     is_group_chat, is_message_from_chat_admin, is_thread_not_found, send_chat_action, send_html,
 };
-use crate::bot::{AppBot, AppState};
+use crate::bot::{AppBot, AppState, releases};
 use crate::db::archive;
 use crate::db::media_pool;
 use crate::db::nofuck::{self, ChallengeStartOutcome};
@@ -82,32 +84,6 @@ pub(super) async fn dispatch_command(
     .await
 }
 
-fn changelog_reply() -> String {
-    let changelog = include_str!("../../../CHANGELOG.md");
-    let mut reply = String::new();
-    for release in changelog
-        .split("\n## [")
-        .skip(1)
-        .filter(|section| section.starts_with(|c: char| c.is_ascii_digit()))
-        .take(2)
-    {
-        let (heading, notes) = release.split_once('\n').unwrap_or((release, ""));
-        let version = heading.split(']').next().unwrap_or(heading);
-        reply.push_str(&format!("<b>v{}</b>\n", escape_html(version)));
-        for note in notes
-            .lines()
-            .filter_map(|line| line.strip_prefix("- "))
-            .take(5)
-        {
-            let note: String = note.chars().take(240).collect();
-            reply.push_str(&format!("• {}\n", escape_html(&note)));
-        }
-        reply.push('\n');
-    }
-    reply.push_str("<a href=\"https://github.com/websanya/slovobot-pro/blob/main/CHANGELOG.md\">Полный список изменений</a>");
-    reply
-}
-
 async fn run_command(
     bot: &AppBot,
     state: &AppState,
@@ -154,6 +130,53 @@ async fn run_command(
             };
             send_html(bot, &state.metrics, chat_id, thread_id, Some(msg.id), &text).await?;
         }
+        BotCommand::Service => {
+            send_html(
+                bot,
+                &state.metrics,
+                chat_id,
+                thread_id,
+                Some(msg.id),
+                service_commands_text(is_group),
+            )
+            .await?;
+        }
+        BotCommand::ChangelogPost => {
+            let text = if !is_group {
+                "Уведомления о релизах можно настроить в группе."
+            } else if !is_message_from_chat_admin(bot, &state.metrics, msg).await {
+                "Только администраторы группы могут настроить уведомления о релизах."
+            } else {
+                let pool = state.db.pool();
+                match args {
+                    "" | "on" => {
+                        releases::set_subscription(pool, chat_id, true).await?;
+                        "Буду сообщать о новых релизах в этой группе."
+                    }
+                    "off" => {
+                        releases::set_subscription(pool, chat_id, false).await?;
+                        "Уведомления о релизах выключены."
+                    }
+                    "status" => {
+                        if sqlx::query_scalar::<_, bool>(
+                            "SELECT release_notifications FROM chats WHERE chat_id = $1",
+                        )
+                        .bind(chat_id.0)
+                        .fetch_one(pool)
+                        .await?
+                        {
+                            "Уведомления о релизах включены."
+                        } else {
+                            "Уведомления о релизах выключены."
+                        }
+                    }
+                    _ => {
+                        "Используйте <code>/changelog_post</code> для включения, <code>/changelog_post off</code> для выключения или <code>/changelog_post status</code> для проверки."
+                    }
+                }
+            };
+            send_html(bot, &state.metrics, chat_id, thread_id, Some(msg.id), text).await?;
+        }
         BotCommand::Changelog => {
             send_html(
                 bot,
@@ -161,7 +184,7 @@ async fn run_command(
                 chat_id,
                 thread_id,
                 Some(msg.id),
-                &changelog_reply(),
+                &releases::changelog_reply(),
             )
             .await?;
         }

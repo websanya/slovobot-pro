@@ -1306,6 +1306,15 @@ async fn full_postgres_integration_suite() {
     let (bot, state) = test_bot_state(&db);
     let membership = verify_membership_updates(&bot, &state, old_group_id, alice).await;
 
+    use slovobot_pro::bot::releases::set_subscription;
+    use teloxide::types::ChatId;
+    set_subscription(pool, ChatId(old_group_id), true)
+        .await
+        .unwrap();
+    set_subscription(pool, ChatId(new_supergroup_id), false)
+        .await
+        .unwrap();
+
     // Perform atomic group -> supergroup migration
     assert!(
         archive::migrate_chat_id(pool, old_group_id, new_supergroup_id)
@@ -1333,6 +1342,17 @@ async fn full_postgres_integration_suite() {
             .unwrap()
             .is_empty()
     );
+    let release_notifications: bool =
+        sqlx::query_scalar("SELECT release_notifications FROM chats WHERE chat_id = $1")
+            .bind(new_supergroup_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert!(
+        !release_notifications,
+        "migration must preserve an explicit opt-out"
+    );
+
     // Chat settings & chat_members FK survived migration
     assert!(
         !rep::is_rating_enabled(pool, new_supergroup_id)

@@ -899,12 +899,113 @@ async fn changelog_returns_two_releases_without_appearing_in_help() {
     ctx.mock.take_requests();
     ctx.send(message(GROUP, 2, USER, "/commands")).await;
     let commands = only_request(&ctx.mock, "sendMessage");
+    let normal = commands.fields["text"].as_str().unwrap();
+    assert!(normal.contains("/service"));
+    ctx.mock.take_requests();
+    ctx.send(message(GROUP, 3, USER, "/service")).await;
+    let service = only_request(&ctx.mock, "sendMessage");
+    let service = service.fields["text"].as_str().unwrap();
+    for cmd in [
+        "changelog",
+        "changelog_post",
+        "rating_commands",
+        "qsettings",
+        "gif_off",
+        "qpack",
+    ] {
+        let cmd = format!("/{cmd} ");
+        assert!(!normal.contains(&cmd), "{cmd}");
+        assert!(service.contains(&cmd), "{cmd}");
+    }
+}
+
+#[tokio::test]
+async fn release_announcements_respect_opt_in_and_concurrent_startup() {
+    use slovobot_pro::bot::releases::announce_releases;
+
+    const GROUP: i64 = -1008880144;
+    const OTHER_GROUP: i64 = -1008880145;
+    const ADMIN: i64 = 880046;
+    const USER: i64 = 880047;
+    let Some(ctx) = TestContext::new(&[GROUP, OTHER_GROUP], &[ADMIN, USER]).await else {
+        return;
+    };
+    ctx.mock
+        .set_response("getChatMember", member(USER, "member"));
+    ctx.send(message(OTHER_GROUP, 1, USER, "/changelog_post"))
+        .await;
+    let response = only_request(&ctx.mock, "sendMessage");
     assert!(
-        !commands.fields["text"]
+        response.fields["text"]
             .as_str()
             .unwrap()
-            .contains("/changelog")
+            .contains("Только администраторы")
     );
+
+    ctx.mock
+        .set_response("getChatMember", member(ADMIN, "administrator"));
+    ctx.send(message(GROUP, 1, ADMIN, "/changelog_post")).await;
+    ctx.mock.take_requests();
+    announce_releases(&ctx.bot, &ctx.state).await.unwrap();
+    assert!(
+        ctx.mock.take_requests().is_empty(),
+        "opt-in starts at the installed release"
+    );
+
+    // Simulate the checkpoint retained from the previous deployment.
+    let previous: Vec<i32> = include_str!("../CHANGELOG.md")
+        .split("\n## [")
+        .skip(1)
+        .filter_map(|section| section.split_once(']').map(|(version, _)| version))
+        .filter(|version| version.starts_with(|c: char| c.is_ascii_digit()))
+        .nth(1)
+        .unwrap()
+        .split('.')
+        .map(|part| part.parse().unwrap())
+        .collect();
+    sqlx::query("UPDATE chats SET release_notification_version = $1, bot_status = 'administrator' WHERE chat_id = $2")
+        .bind(&previous).bind(GROUP).execute(ctx.pool()).await.unwrap();
+    sqlx::query("UPDATE chats SET release_notification_version = $1 WHERE chat_id = $2")
+        .bind(&previous)
+        .bind(OTHER_GROUP)
+        .execute(ctx.pool())
+        .await
+        .unwrap();
+
+    let (a, b) = tokio::join!(
+        announce_releases(&ctx.bot, &ctx.state),
+        announce_releases(&ctx.bot, &ctx.state)
+    );
+    a.unwrap();
+    b.unwrap();
+    let post = only_request(&ctx.mock, "sendMessage");
+    assert_eq!(post.fields["chat_id"].as_i64(), Some(GROUP));
+    assert!(post.fields["text"].as_str().unwrap().contains(concat!(
+        "<b>v",
+        env!("CARGO_PKG_VERSION"),
+        "</b>"
+    )));
+    ctx.mock.take_requests();
+
+    ctx.send(message(GROUP, 2, ADMIN, "/changelog_post off"))
+        .await;
+    let response = only_request(&ctx.mock, "sendMessage");
+    assert!(
+        response.fields["text"]
+            .as_str()
+            .unwrap()
+            .contains("выключены")
+    );
+    ctx.mock.take_requests();
+    announce_releases(&ctx.bot, &ctx.state).await.unwrap();
+    assert!(ctx.mock.take_requests().is_empty());
+    let enabled: bool =
+        sqlx::query_scalar("SELECT release_notifications FROM chats WHERE chat_id = $1")
+            .bind(GROUP)
+            .fetch_one(ctx.pool())
+            .await
+            .unwrap();
+    assert!(!enabled);
 }
 
 #[tokio::test]

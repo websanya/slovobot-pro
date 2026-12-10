@@ -30,11 +30,13 @@ pub enum BotCommand {
     QuotePosition,
     QuoteTop,
     QuoteSettings,
+    Service,
     Changelog,
+    ChangelogPost,
 }
 
 impl BotCommand {
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 29] = [
         Self::Start,
         Self::Help,
         Self::Commands,
@@ -61,14 +63,18 @@ impl BotCommand {
         Self::QuotePosition,
         Self::QuoteTop,
         Self::QuoteSettings,
+        Self::Service,
         Self::Changelog,
+        Self::ChangelogPost,
     ];
 
     pub fn metric_name(&self) -> &'static str {
         match self {
             Self::Start => "start",
             Self::Help => "help",
+            Self::Service => "service",
             Self::Changelog => "changelog",
+            Self::ChangelogPost => "changelog_post",
             Self::Commands => "commands",
             Self::Stat => "stat",
             Self::Me => "me",
@@ -132,7 +138,9 @@ pub fn parse_command(text: &str, bot_username: &str) -> Option<ParsedCommand> {
     let kind = match cmd.as_str() {
         "start" => BotCommand::Start,
         "help" => BotCommand::Help,
+        "service" => BotCommand::Service,
         "changelog" => BotCommand::Changelog,
+        "changelog_post" => BotCommand::ChangelogPost,
         "commands" => BotCommand::Commands,
         "stat" => BotCommand::Stat,
         "me" => BotCommand::Me,
@@ -323,28 +331,20 @@ pub fn group_commands_text() -> String {
          /me ваша активность и слова в чате\n\
          /top 100 частых слов чата\n\n\
          <b>Репутация</b>\n\
-         Ответьте на сообщение знаком «+», «-» или числом от -10 до 10. Свои слова и эмодзи админы настраивают через /rating_commands. За минус списывается своя репутация, кулдаун растет от шага.\n\
-         /rating рейтинг участников\n\
-         /rating_switch уведомления о репутации (админ)\n\
-         /rating_commands слова и эмодзи для репутации\n\
-         /rating_mute скрыть или вернуть ваши упоминания\n\n\
+         Ответьте на сообщение знаком «+», «-» или числом от -10 до 10. За минус списывается своя репутация, кулдаун растет от шага.\n\
+         /rating рейтинг участников\n\n\
          <b>Токсик и «Без мата»</b>\n\
          /toxic у кого сейчас корона. Чтобы передать ее, ответьте «Токсик» на сообщение.\n\
          /nofuck_challenge серия «Без мата» и рекорды чата\n\n\
          <b>Цитаты и стикерпаки</b>\n\
          {QUOTE_EXAMPLES}\n\
-         /qtop [7d|30d|pack|packs] частые стикеры и паки группы\n\
-         /qs [эмодзи] сохранить стикер, фото или цитату в пак чата (админ)\n\
-         /qd удалить стикер из пака чата (админ)\n\
-         /qpos &lt;номер&gt; переместить стикер в паке (админ)\n\
-         /qpack управление паками (админ): <code>rename</code>, <code>use</code>, <code>new</code>, <code>link</code>, <code>import</code>\n\
-         /qsettings настройки цитат (админ)\n\n\
+         /qtop [7d|30d|pack|packs] частые стикеры и паки группы\n\n\
          <b>Анекдоты, гифки и стикеры</b>\n\
          /anek [fresh|best|old|2004|тема] или /анек с теми же аргументами\n\
          /ia [тема] или /иа [тема] анекдот от нейросети\n\
          /gif [1-12] одобренные гифки, /gfi [1-12] непросмотренные. Оценка ответом «+» или «-».\n\
-         /gif_off вкл/выкл гифки в чате (админ)\n\
-         /sfi [1-12] неоцененные стикеры, /sif [1-12] частые"
+         /sfi [1-12] неоцененные стикеры, /sif [1-12] частые\n\n\
+         /service служебные команды"
     )
 }
 
@@ -353,10 +353,32 @@ pub fn dm_commands_text() -> String {
          /me ваша статистика по общим чатам\n\
          /top 100 ваших частых слов\n\
          /anek [fresh|best|old|2004|тема] или /анек с теми же аргументами\n\
-         /ia [тема] или /иа [тема] анекдот от нейросети\n\
-         /qsettings личные настройки цитат\n\n\
-         Перешлите сюда сообщения для цитаты."
+         /ia [тема] или /иа [тема] анекдот от нейросети\n\n\
+         Перешлите сюда сообщения для цитаты.\n\n\
+         /service служебные команды"
         .to_owned()
+}
+
+pub fn service_commands_text(is_group: bool) -> &'static str {
+    if !is_group {
+        return "<b>Служебные команды</b>\n\n\
+                /changelog последние релизы\n\
+                /qsettings личные настройки цитат";
+    }
+    "<b>Служебные команды</b>\n\n\
+     /changelog последние релизы\n\
+     /rating_mute скрыть или вернуть ваши упоминания\n\
+     /rating_commands посмотреть слова и эмодзи для репутации\n\n\
+     <b>Для администраторов</b>\n\
+     /changelog_post включить посты о релизах, <code>/changelog_post off</code> или <code>/changelog_post status</code>\n\
+     /rating_switch переключить уведомления о репутации\n\
+     /rating_commands настроить слова и эмодзи для репутации\n\
+     /gif_off переключить гифки в чате\n\
+     /qsettings настройки цитат\n\
+     /qs [эмодзи] сохранить стикер, фото или цитату в пак чата\n\
+     /qd удалить стикер из пака чата\n\
+     /qpos &lt;номер&gt; переместить стикер в паке\n\
+     /qpack управление паками"
 }
 
 #[cfg(test)]
