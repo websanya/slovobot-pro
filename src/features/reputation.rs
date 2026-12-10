@@ -182,9 +182,13 @@ fn parse_op(s: &str) -> Option<TriggerEditOp> {
 pub fn format_triggers_message(triggers: &ChatRepTriggers, updated_banner: bool) -> String {
     let display = |items: &[String]| {
         if items.is_empty() {
-            "—".to_owned()
+            "нет".to_owned()
         } else {
-            items.join(", ")
+            items
+                .iter()
+                .map(|s| escape_html(s))
+                .collect::<Vec<_>>()
+                .join(", ")
         }
     };
     let prefix = if updated_banner {
@@ -193,17 +197,19 @@ pub fn format_triggers_message(triggers: &ChatRepTriggers, updated_banner: bool)
         ""
     };
     format!(
-        "{prefix}Настройки реакций этого чата:\n\n\
-         + команды: {}\n\
-         + эмодзи: {}\n\n\
-         - команды: {}\n\
-         - эмодзи: {}\n\n\
-         Изменение (только админ):\n\
-         /rating_commands + set слово, другое слово\n\
-         /rating_commands - add слово\n\
-         /rating_commands emoji + set 👍, 🔥\n\
-         /rating_commands emoji - remove 👎\n\
-         /rating_commands reset +|-",
+        "{prefix}<b>Слова и эмодзи рейтинга</b>\n\n\
+         <b>За плюс (+)</b>\n\
+         Слова: {}\n\
+         Эмодзи: {}\n\n\
+         <b>За минус (-)</b>\n\
+         Слова: {}\n\
+         Эмодзи: {}\n\n\
+         <b>Управление (админ)</b>\n\
+         Добавить: <code>/rating_commands + add база, топ</code>\n\
+         Убрать: <code>/rating_commands - remove кринж</code>\n\
+         Заменить список: <code>/rating_commands + set спасибо</code>\n\
+         Для эмодзи добавьте <code>emoji</code>: <code>/rating_commands emoji + add 🔥</code>\n\
+         Сбросить: <code>/rating_commands reset</code> (или <code>reset +</code> / <code>reset -</code>)",
         display(&triggers.pos_words),
         display(&triggers.pos_emojis),
         display(&triggers.neg_words),
@@ -298,8 +304,7 @@ pub fn format_rep_outcome(
 
 pub fn format_leaderboard(chat_title: &str, entries: &[RatingEntry]) -> String {
     if entries.is_empty() {
-        return "Рейтинг чата пока пуст. Ответьте «+» или числом на сообщение участника!"
-            .to_owned();
+        return "Рейтинг пока пуст. Ответьте «+» или числом на любое сообщение в чате.".to_owned();
     }
     let mut out = format!("<b>Рейтинг {}</b>\n\n", escape_html(chat_title));
     for (idx, e) in entries.iter().enumerate() {
@@ -391,5 +396,17 @@ mod tests {
             parse_rating_commands_args("reset -"),
             RatingCommandsAction::Reset { delta: Some(-1) }
         );
+    }
+
+    #[test]
+    fn formats_triggers_message_with_escaped_html() {
+        let mut t = sample_triggers();
+        t.pos_words.push("<ток> & ок".into());
+        t.neg_emojis.clear();
+        let html = format_triggers_message(&t, true);
+        assert!(html.starts_with("Настройки рейтинга обновлены."));
+        assert!(html.contains("&lt;ток&gt; &amp; ок"));
+        assert!(html.contains("Эмодзи: нет"));
+        assert!(html.contains("<code>/rating_commands + add база, топ</code>"));
     }
 }

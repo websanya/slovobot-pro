@@ -75,7 +75,7 @@ pub async fn handle_sticker_top_command(
             chat_id,
             thread_id,
             Some(msg.id),
-            "Команда <code>/qtop</code> работает только в групповых чатах.",
+            "Команда <code>/qtop</code> работает только в группах.",
         )
         .await?;
         return Ok(());
@@ -314,7 +314,7 @@ fn render_qtop_stickers_html(filter: StickerTopFilter, rows: &[StickerUsageRow])
         return format!("{title}\n\n{empty}");
     }
 
-    let mut out = format!("{title}\n<i>Ранжирование только по числу отправок в группе</i>\n\n");
+    let mut out = format!("{title}\n<i>По числу отправок в чате</i>\n\n");
     for (idx, row) in rows.iter().enumerate() {
         let rank = match idx {
             0 => "🥇".to_owned(),

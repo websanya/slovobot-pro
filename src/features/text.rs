@@ -262,7 +262,7 @@ pub fn format_number(n: i64) -> String {
     let mut out = String::with_capacity(digits.len() + digits.len() / 3 + 1);
     for (i, ch) in digits.chars().rev().enumerate() {
         if i > 0 && i % 3 == 0 {
-            out.push(',');
+            out.push(' ');
         }
         out.push(ch);
     }
@@ -335,5 +335,14 @@ mod tests {
         assert_eq!(format_ru_duration(300), "5 минут");
         assert_eq!(format_ru_duration(4 * 86_400), "4 дня");
         assert_eq!(format_ru_duration(35 * 86_400), "месяц");
+    }
+
+    #[test]
+    fn formats_numbers_with_russian_spaces() {
+        assert_eq!(format_number(0), "0");
+        assert_eq!(format_number(999), "999");
+        assert_eq!(format_number(1_234), "1 234");
+        assert_eq!(format_number(1_234_567), "1 234 567");
+        assert_eq!(format_number(-42_000), "-42 000");
     }
 }
