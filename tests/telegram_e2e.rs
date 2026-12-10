@@ -1,0 +1,950 @@
+#[path = "common/telegram_mock.rs"]
+mod telegram_mock;
+
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+use moka::sync::Cache;
+use serde_json::{Value, json};
+use sqlx::{PgPool, postgres::PgPoolOptions};
+use teloxide::adaptors::throttle::Limits;
+use teloxide::prelude::*;
+
+use slovobot_pro::bot::handlers::{
+    handle_callback_query, handle_edited_message, handle_message, handle_my_chat_member,
+};
+use slovobot_pro::bot::{AppBot, AppState};
+use slovobot_pro::config::AppConfig;
+use slovobot_pro::db::Database;
+use slovobot_pro::render::{QuoteRenderer, assets::AssetCache};
+
+use telegram_mock::{CapturedRequest, MockTelegram};
+
+const BOT_ID: i64 = 880099;
+
+struct TestContext {
+    mock: MockTelegram,
+    bot: AppBot,
+    state: AppState,
+}
+
+impl TestContext {
+    async fn new(chats: &[i64], users: &[i64]) -> Option<Self> {
+        let Ok(url) = std::env::var("DATABASE_URL") else {
+            eprintln!("DATABASE_URL not set; skipping Telegram E2E test");
+            return None;
+        };
+        let pool = PgPoolOptions::new()
+            .max_connections(4)
+            .connect(&url)
+            .await
+            .expect("connect to test PostgreSQL");
+        let db = Database::from_pool(pool);
+        db.migrate().await.expect("run migrations");
+        clean_rows(db.pool(), chats, users).await;
+
+        let mock = MockTelegram::start().await;
+        let http = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let bot = Bot::with_client("test-token", http.clone())
+            .set_api_url(mock.url())
+            .throttle(Limits {
+                messages_per_sec_chat: 100,
+                messages_per_min_chat: 100,
+                messages_per_min_channel_or_supergroup: 100,
+                messages_per_sec_overall: 100,
+            });
+
+        let mut cfg = AppConfig::default();
+        cfg.quotes.dm_forward_debounce_ms = 60_000;
+        cfg.storage.cache_dir = std::env::temp_dir().join(format!(
+            "slovobot-test-{}-{}",
+            std::process::id(),
+            mock.url().port().unwrap()
+        ));
+        cfg.storage.twemoji_base_url = mock.url().join("twemoji").unwrap().to_string();
+
+        let state = AppState {
+            assets: AssetCache::new(
+                cfg.storage.cache_dir.clone(),
+                cfg.storage.twemoji_base_url.clone(),
+                http.clone(),
+            ),
+            cfg: Arc::new(cfg),
+            db,
+            llm_http: http.clone(),
+            http,
+            renderer: QuoteRenderer::new(1),
+            metrics: Default::default(),
+            bot_username: Arc::new("e2etestbot".to_owned()),
+            bot_user_id: BOT_ID,
+            llm_cooldowns: Cache::new(100),
+            dm_forward_batches: Default::default(),
+            tasks: Default::default(),
+            shutdown: Default::default(),
+            active_nofuck: Default::default(),
+            pending_bot_memberships: Default::default(),
+            known_chats: Cache::new(100),
+            known_users: Cache::new(100),
+            rep_triggers: Cache::new(100),
+            rating_enabled: Cache::new(100),
+            gif_enabled: Cache::new(100),
+            toxic_holders: Cache::new(100),
+            chat_ranks: Cache::new(100),
+            pack_locks: Default::default(),
+            pending_pack_creations: Cache::new(100),
+            pending_pack_imports: Cache::new(100),
+        };
+        Some(Self { mock, bot, state })
+    }
+
+    fn pool(&self) -> &PgPool {
+        self.state.db.pool()
+    }
+
+    async fn send(&self, raw: Value) -> Message {
+        let msg: Message = serde_json::from_value(raw).expect("deserialize Telegram message");
+        handle_message(self.bot.clone(), msg.clone(), self.state.clone())
+            .await
+            .unwrap();
+        msg
+    }
+
+    async fn edit(&self, raw: Value) -> Message {
+        let msg: Message =
+            serde_json::from_value(raw).expect("deserialize Telegram edited message");
+        handle_edited_message(self.bot.clone(), msg.clone(), self.state.clone())
+            .await
+            .unwrap();
+        msg
+    }
+
+    async fn callback(&self, id: &str, from: i64, data: &str, panel: Value) {
+        let query = serde_json::from_value(json!({
+            "id": id, "from": user(from), "data": data, "message": panel, "chat_instance": "test"
+        }))
+        .expect("deserialize Telegram callback query");
+        handle_callback_query(self.bot.clone(), query, self.state.clone())
+            .await
+            .unwrap();
+    }
+
+    async fn drain(&self) {
+        self.state.tasks.close();
+        tokio::time::timeout(Duration::from_secs(20), self.state.tasks.wait())
+            .await
+            .expect("offloaded Telegram commands finished");
+        self.state.tasks.reopen();
+    }
+}
+
+async fn clean_rows(pool: &PgPool, chats: &[i64], users: &[i64]) {
+    let mut tx = pool.begin().await.unwrap();
+    for statement in [
+        "DELETE FROM messages WHERE chat_id = ANY($1)",
+        "DELETE FROM word_stats WHERE chat_id = ANY($1)",
+        "DELETE FROM chat_word_stats WHERE chat_id = ANY($1)",
+        "DELETE FROM user_chat_counters WHERE chat_id = ANY($1)",
+        "DELETE FROM rep_balances WHERE chat_id = ANY($1)",
+        "DELETE FROM rep_cooldowns WHERE chat_id = ANY($1)",
+        "DELETE FROM rep_triggers WHERE chat_id = ANY($1)",
+        "DELETE FROM rep_ledger WHERE chat_id = ANY($1)",
+        "DELETE FROM toxic_state WHERE chat_id = ANY($1)",
+        "DELETE FROM toxic_user_stats WHERE chat_id = ANY($1)",
+        "DELETE FROM toxic_events WHERE chat_id = ANY($1)",
+        "DELETE FROM nofuck_challenges WHERE chat_id = ANY($1)",
+        "DELETE FROM sticker_packs WHERE chat_id = ANY($1)",
+        "DELETE FROM sticker_usage WHERE chat_id = ANY($1)",
+        "DELETE FROM bot_sent_media WHERE chat_id = ANY($1)",
+        "DELETE FROM chats WHERE chat_id = ANY($1)",
+        "DELETE FROM quote_settings WHERE scope_id = ANY($1)",
+        "DELETE FROM media_pool WHERE source_chat_id = ANY($1)",
+    ] {
+        sqlx::query(statement)
+            .bind(chats)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    for statement in [
+        "DELETE FROM user_word_stats WHERE user_id = ANY($1)",
+        "DELETE FROM users WHERE user_id = ANY($1)",
+    ] {
+        sqlx::query(statement)
+            .bind(users)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+}
+
+fn user(id: i64) -> Value {
+    if id == BOT_ID {
+        json!({"id": id, "is_bot": true, "first_name": "Quote bot", "username": "e2etestbot"})
+    } else {
+        json!({"id": id, "is_bot": false, "first_name": format!("Tester {id}")})
+    }
+}
+
+fn chat(id: i64) -> Value {
+    if id < 0 {
+        json!({"id": id, "type": "supergroup", "title": "Telegram E2E"})
+    } else {
+        json!({"id": id, "type": "private", "first_name": "Tester"})
+    }
+}
+
+fn message(chat_id: i64, id: i32, from: i64, text: &str) -> Value {
+    json!({
+        "message_id": id, "date": 1_767_225_600, "chat": chat(chat_id),
+        "from": user(from), "text": text,
+    })
+}
+
+fn reply(mut request: Value, target: Value) -> Value {
+    request["reply_to_message"] = target;
+    request
+}
+
+fn member(id: i64, status: &str) -> Value {
+    match status {
+        "member" | "left" => json!({"status": status, "user": user(id)}),
+        "kicked" => json!({"status": status, "user": user(id), "until_date": 0}),
+        "administrator" => json!({
+            "status": status, "user": user(id), "is_anonymous": false, "can_be_edited": true,
+            "can_manage_chat": true, "can_change_info": true, "can_delete_messages": true,
+            "can_manage_video_chats": false, "can_invite_users": true, "can_restrict_members": true,
+            "can_promote_members": false
+        }),
+        _ => panic!("unsupported fixture membership {status}"),
+    }
+}
+
+fn only_request(mock: &MockTelegram, method: &str) -> CapturedRequest {
+    let [request]: [CapturedRequest; 1] = mock.requests(method).try_into().unwrap();
+    request
+}
+
+fn assert_membership_lookup(mock: &MockTelegram, chat_id: i64, user_id: i64) {
+    let request = only_request(mock, "getChatMember");
+    assert_eq!(request.fields["chat_id"], chat_id);
+    assert_eq!(request.fields["user_id"], user_id);
+}
+
+async fn chat_settings(pool: &PgPool, chat_id: i64) -> (bool, bool, bool, bool) {
+    sqlx::query_as(
+        "SELECT rating_enabled, gif_enabled, custom_rep_triggers, include_reply \
+         FROM chats JOIN quote_settings ON chat_id = scope_id WHERE chat_id = $1",
+    )
+    .bind(chat_id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn admin_commands_fail_closed_and_callbacks_are_chat_bound() {
+    const GROUP: i64 = -1008880111;
+    const OTHER_GROUP: i64 = -1008880112;
+    const ADMIN: i64 = 880011;
+    const NON_ADMIN: i64 = 880012;
+    let Some(ctx) = TestContext::new(&[GROUP, OTHER_GROUP], &[ADMIN, NON_ADMIN]).await else {
+        return;
+    };
+    let source = message(GROUP, 1, NON_ADMIN, "Sample message");
+    ctx.send(source.clone()).await;
+    sqlx::query("INSERT INTO quote_settings (scope_id) VALUES ($1)")
+        .bind(GROUP)
+        .execute(ctx.pool())
+        .await
+        .unwrap();
+
+    let original = (true, true, false, false);
+    assert_eq!(chat_settings(ctx.pool(), GROUP).await, original);
+    ctx.mock
+        .set_response("getChatMember", member(NON_ADMIN, "member"));
+    for (i, (command, denial)) in [
+        (
+            "/rating_switch",
+            "Переключать уведомления о репутации могут только администраторы чата.",
+        ),
+        (
+            "/rating_commands + add foo",
+            "Менять команды и эмодзи рейтинга могут только администраторы чата.",
+        ),
+        (
+            "/gif_off",
+            "Управлять гифками могут только администраторы чата.",
+        ),
+        (
+            "/qsettings",
+            "Менять настройки цитат в группе могут только администраторы.",
+        ),
+        (
+            "/qs",
+            "Сохранять стикеры в стикерпак чата могут только администраторы группы.",
+        ),
+        (
+            "/qd",
+            "Удалять стикеры из пака чата могут только администраторы.",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let command_message = message(GROUP, 2 + i as i32, NON_ADMIN, command);
+        ctx.send(reply(command_message, source.clone())).await;
+        ctx.drain().await;
+        assert_membership_lookup(&ctx.mock, GROUP, NON_ADMIN);
+        let notice = only_request(&ctx.mock, "sendMessage");
+        assert_eq!(notice.fields["chat_id"], GROUP);
+        assert_eq!(notice.fields["text"], denial);
+        assert_eq!(chat_settings(ctx.pool(), GROUP).await, original);
+        assert!(ctx.mock.requests("createNewStickerSet").is_empty());
+        assert!(ctx.mock.requests("deleteStickerFromSet").is_empty());
+        ctx.mock.take_requests();
+    }
+    let custom_triggers: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM rep_triggers WHERE chat_id = $1")
+            .bind(GROUP)
+            .fetch_one(ctx.pool())
+            .await
+            .unwrap();
+    assert_eq!(custom_triggers, 0);
+
+    ctx.mock.enqueue_error(
+        "getChatMember",
+        500,
+        "Internal Server Error: injected failure",
+    );
+    ctx.send(message(GROUP, 10, ADMIN, "/rating_switch")).await;
+    assert_membership_lookup(&ctx.mock, GROUP, ADMIN);
+    assert_eq!(
+        only_request(&ctx.mock, "sendMessage").fields["text"],
+        "Переключать уведомления о репутации могут только администраторы чата."
+    );
+    assert_eq!(chat_settings(ctx.pool(), GROUP).await, original);
+    ctx.mock.take_requests();
+
+    let data = format!("qset:{GROUP}:reply");
+    ctx.callback(
+        "non-admin",
+        NON_ADMIN,
+        &data,
+        message(GROUP, 40, BOT_ID, "Настройки цитат"),
+    )
+    .await;
+    assert_membership_lookup(&ctx.mock, GROUP, NON_ADMIN);
+    let answer = only_request(&ctx.mock, "answerCallbackQuery");
+    assert_eq!(answer.fields["callback_query_id"], "non-admin");
+    assert_eq!(answer.fields["show_alert"], true);
+    assert_eq!(
+        answer.fields["text"],
+        "Менять настройки цитат могут только администраторы чата."
+    );
+    assert!(ctx.mock.requests("editMessageText").is_empty());
+    assert_eq!(chat_settings(ctx.pool(), GROUP).await, original);
+    ctx.mock.take_requests();
+
+    ctx.mock
+        .set_response("getChatMember", member(ADMIN, "administrator"));
+    let mut forwarded_panel = message(OTHER_GROUP, 40, ADMIN, "Пересланные настройки");
+    forwarded_panel["forward_origin"] = json!({
+        "type": "user", "sender_user": user(BOT_ID), "date": 1_767_225_600,
+    });
+    ctx.callback("forwarded", ADMIN, &data, forwarded_panel)
+        .await;
+    let answer = only_request(&ctx.mock, "answerCallbackQuery");
+    assert_eq!(answer.fields["callback_query_id"], "forwarded");
+    assert_eq!(answer.fields["show_alert"], true);
+    assert_eq!(
+        answer.fields["text"],
+        "Эта панель настроек относится к другому чату."
+    );
+    assert!(ctx.mock.requests("getChatMember").is_empty());
+    assert!(ctx.mock.requests("editMessageText").is_empty());
+    assert_eq!(chat_settings(ctx.pool(), GROUP).await, original);
+    let other_settings: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM quote_settings WHERE scope_id = $1)")
+            .bind(OTHER_GROUP)
+            .fetch_one(ctx.pool())
+            .await
+            .unwrap();
+    assert!(!other_settings);
+    ctx.mock.take_requests();
+
+    ctx.send(message(GROUP, 11, ADMIN, "/rating_switch")).await;
+    assert_membership_lookup(&ctx.mock, GROUP, ADMIN);
+    assert_eq!(
+        chat_settings(ctx.pool(), GROUP).await,
+        (false, true, false, false)
+    );
+    assert!(
+        only_request(&ctx.mock, "sendMessage").fields["text"]
+            .as_str()
+            .unwrap()
+            .contains("выключены")
+    );
+    ctx.mock.take_requests();
+    ctx.send(message(GROUP, 12, ADMIN, "/gif_off")).await;
+    assert_membership_lookup(&ctx.mock, GROUP, ADMIN);
+    assert_eq!(
+        chat_settings(ctx.pool(), GROUP).await,
+        (false, false, false, false)
+    );
+    assert_eq!(
+        only_request(&ctx.mock, "sendMessage").fields["text"],
+        "Гифки в этом чате отключены 🚫"
+    );
+    ctx.mock.take_requests();
+
+    ctx.mock
+        .enqueue_ok("sendMessage", message(GROUP, 40, BOT_ID, "Настройки цитат"));
+    ctx.send(message(GROUP, 13, ADMIN, "/qsettings")).await;
+    assert_membership_lookup(&ctx.mock, GROUP, ADMIN);
+    let panel = only_request(&ctx.mock, "sendMessage");
+    let button = panel.fields["reply_markup"]["inline_keyboard"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|row| row.as_array().unwrap())
+        .find_map(|button| {
+            let value = button["callback_data"].as_str()?;
+            (value == data).then_some(value)
+        })
+        .expect("panel contains the quote reply toggle");
+    ctx.mock.take_requests();
+    ctx.callback(
+        "admin",
+        ADMIN,
+        button,
+        message(GROUP, 40, BOT_ID, panel.fields["text"].as_str().unwrap()),
+    )
+    .await;
+    assert_membership_lookup(&ctx.mock, GROUP, ADMIN);
+    let edit = only_request(&ctx.mock, "editMessageText");
+    assert_eq!(edit.fields["chat_id"], GROUP);
+    assert_eq!(edit.fields["message_id"], 40);
+    let answer = only_request(&ctx.mock, "answerCallbackQuery");
+    assert_eq!(answer.fields["callback_query_id"], "admin");
+    assert_eq!(answer.fields["text"], "Сохранено");
+    assert_eq!(
+        chat_settings(ctx.pool(), GROUP).await,
+        (false, false, false, true)
+    );
+}
+
+#[tokio::test]
+async fn bot_membership_evicts_and_reloads_active_challenges() {
+    const GROUP: i64 = -1008880151;
+    const ADMIN: i64 = 880051;
+    let Some(ctx) = TestContext::new(&[GROUP], &[ADMIN]).await else {
+        return;
+    };
+
+    let mut previous = "left";
+    for (index, (next, admin, active)) in [
+        ("member", false, false),
+        ("administrator", true, true),
+        ("kicked", false, false),
+        ("member", false, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let update = serde_json::from_value(json!({
+            "chat": chat(GROUP),
+            "from": user(ADMIN),
+            "date": 1_767_225_600 + index,
+            "old_chat_member": member(BOT_ID, previous),
+            "new_chat_member": member(BOT_ID, next)
+        }))
+        .expect("deserialize Telegram bot membership update");
+        handle_my_chat_member(ctx.bot.clone(), update, ctx.state.clone())
+            .await
+            .unwrap();
+
+        let stored: (String, bool) =
+            sqlx::query_as("SELECT bot_status, bot_is_admin FROM chats WHERE chat_id = $1")
+                .bind(GROUP)
+                .fetch_one(ctx.pool())
+                .await
+                .unwrap();
+        assert_eq!(stored, (next.to_owned(), admin));
+        assert_eq!(ctx.state.active_nofuck.contains(&(GROUP, ADMIN)), active);
+
+        if index == 0 {
+            ctx.send(message(GROUP, 1, ADMIN, "/nofuck_challenge"))
+                .await;
+            assert!(ctx.state.active_nofuck.contains(&(GROUP, ADMIN)));
+        }
+        previous = next;
+    }
+}
+
+fn is_webp(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP")
+}
+
+fn sent_quote_sticker(mock: &MockTelegram, chat_id: i64) -> Vec<u8> {
+    let request = only_request(mock, "sendSticker");
+    assert_eq!(request.fields["chat_id"], chat_id);
+    let [file] = request.files.as_slice() else {
+        panic!("expected one sticker upload, got {:?}", request.fields);
+    };
+    assert_eq!(file.filename, "quote.webp");
+    assert!(
+        file.field == "sticker" || request.fields["sticker"] == format!("attach://{}", file.field)
+    );
+    assert!(is_webp(&file.bytes), "quote sticker must be WebP");
+    request.files.into_iter().next().unwrap().bytes
+}
+
+#[tokio::test]
+async fn quote_rendering_and_forward_batch() {
+    const GROUP: i64 = -1008880131;
+    const USER: i64 = 880031;
+    let Some(ctx) = TestContext::new(&[GROUP, USER], &[USER]).await else {
+        return;
+    };
+
+    let original = message(GROUP, 1, USER, "Original message");
+    ctx.send(original.clone()).await;
+    ctx.send(reply(message(GROUP, 2, USER, "/q"), original.clone()))
+        .await;
+    ctx.drain().await;
+    let before_edit = sent_quote_sticker(&ctx.mock, GROUP);
+    ctx.mock.take_requests();
+
+    let mut edited = message(GROUP, 1, USER, "Edited message");
+    edited["edit_date"] = json!(edited["date"].as_i64().unwrap() + 1);
+    ctx.edit(edited).await;
+    let archived: String =
+        sqlx::query_scalar("SELECT text FROM messages WHERE chat_id = $1 AND message_id = 1")
+            .bind(GROUP)
+            .fetch_one(ctx.pool())
+            .await
+            .unwrap();
+    assert_eq!(archived, "Edited message");
+
+    ctx.send(reply(message(GROUP, 3, USER, "/q"), original.clone()))
+        .await;
+    ctx.drain().await;
+    assert_ne!(
+        sent_quote_sticker(&ctx.mock, GROUP),
+        before_edit,
+        "rendering the same reply must use the edited archive text"
+    );
+    ctx.mock.take_requests();
+
+    ctx.send(reply(message(GROUP, 4, USER, "/q s"), original))
+        .await;
+    ctx.drain().await;
+    let mut images = ctx.mock.requests("sendPhoto");
+    images.extend(ctx.mock.requests("sendDocument"));
+    assert_eq!(images.len(), 1);
+    assert_eq!(images[0].fields["chat_id"], GROUP);
+    assert!(
+        images[0].files.iter().any(|file| {
+            let bytes = &file.bytes;
+            bytes.len() >= 24
+                && &bytes[..8] == b"\x89PNG\r\n\x1a\n"
+                && &bytes[12..16] == b"IHDR"
+                && u32::from_be_bytes(bytes[16..20].try_into().unwrap()) == 1080
+                && u32::from_be_bytes(bytes[20..24].try_into().unwrap()) == 1920
+        }),
+        "story must be a 1080x1920 PNG"
+    );
+    ctx.mock.take_requests();
+
+    for id in 10..=11 {
+        let mut forwarded = message(USER, id, USER, &format!("Forwarded message {id}"));
+        forwarded["forward_origin"] = json!({
+            "type": "user", "date": 1_700_000_000, "sender_user": user(USER)
+        });
+        ctx.send(forwarded).await;
+    }
+    assert!(ctx.mock.requests("sendSticker").is_empty());
+    assert_eq!(
+        ctx.state
+            .dm_forward_batches
+            .get(&(USER, USER))
+            .unwrap()
+            .items
+            .len(),
+        2
+    );
+    slovobot_pro::bot::quote_handler::flush_all_dm_batches(&ctx.bot, &ctx.state).await;
+    ctx.drain().await;
+    sent_quote_sticker(&ctx.mock, USER);
+    assert!(ctx.state.dm_forward_batches.is_empty());
+}
+
+fn sticker(file_id: &str, set_name: Option<&str>) -> Value {
+    json!({
+        "file_id": file_id, "file_unique_id": format!("{file_id}-unique"),
+        "type": "regular", "width": 512, "height": 512, "is_animated": false, "is_video": false,
+        "set_name": set_name, "emoji": "😀"
+    })
+}
+
+fn sticker_set(name: &str, title: &str, stickers: &[Value]) -> Value {
+    json!({"name": name, "title": title, "sticker_type": "regular", "stickers": stickers})
+}
+
+#[tokio::test]
+async fn group_sticker_pack_lifecycle() {
+    const GROUP: i64 = -1008880141;
+    const ADMIN: i64 = 880041;
+    const USER: i64 = 880042;
+    const PACK: &str = "g1008880141_p1_by_e2etestbot";
+    let Some(ctx) = TestContext::new(&[GROUP], &[ADMIN, USER]).await else {
+        return;
+    };
+    ctx.mock
+        .set_response("getChatMember", member(ADMIN, "administrator"));
+
+    let stickers = (1..=120)
+        .map(|index| sticker(&format!("pack-sticker-{index}"), Some(PACK)))
+        .collect::<Vec<_>>();
+    ctx.mock.enqueue_ok(
+        "getStickerSet",
+        sticker_set(PACK, "Test pack", &stickers[..1]),
+    );
+    let source = message(GROUP, 1, USER, "A quote for the pack");
+    ctx.send(source.clone()).await;
+    ctx.send(reply(message(GROUP, 2, ADMIN, "/qs"), source.clone()))
+        .await;
+    ctx.drain().await;
+    let create = only_request(&ctx.mock, "createNewStickerSet");
+    assert_eq!(create.fields["user_id"], ADMIN);
+    assert_eq!(create.fields["name"], PACK);
+    assert_eq!(create.files.len(), 1);
+    assert_eq!(create.files[0].filename, "quote.webp");
+    assert_eq!(
+        create.fields["stickers"][0]["sticker"],
+        format!("attach://{}", create.files[0].field)
+    );
+    assert!(is_webp(&create.files[0].bytes));
+    assert!(
+        only_request(&ctx.mock, "sendMessage").fields["text"]
+            .as_str()
+            .unwrap()
+            .contains("(1/120)")
+    );
+    ctx.mock.take_requests();
+
+    ctx.mock.enqueue_ok(
+        "getStickerSet",
+        sticker_set(PACK, "Test pack", &stickers[..2]),
+    );
+    ctx.send(reply(message(GROUP, 3, ADMIN, "/qs"), source.clone()))
+        .await;
+    ctx.drain().await;
+    let add = only_request(&ctx.mock, "addStickerToSet");
+    assert_eq!(add.fields["user_id"], ADMIN);
+    assert_eq!(add.fields["name"], PACK);
+    assert_eq!(add.files.len(), 1);
+    assert_eq!(
+        add.fields["sticker"]["sticker"],
+        format!("attach://{}", add.files[0].field)
+    );
+    assert!(is_webp(&add.files[0].bytes));
+    assert!(
+        only_request(&ctx.mock, "sendMessage").fields["text"]
+            .as_str()
+            .unwrap()
+            .contains("(2/120)")
+    );
+    ctx.mock.take_requests();
+
+    sqlx::query(
+        "UPDATE sticker_packs SET sticker_count = 118 WHERE chat_id = $1 AND pack_index = 1",
+    )
+    .bind(GROUP)
+    .execute(ctx.pool())
+    .await
+    .unwrap();
+    ctx.mock
+        .enqueue_ok("getStickerSet", sticker_set(PACK, "Test pack", &stickers));
+    ctx.send(reply(message(GROUP, 4, ADMIN, "/qs"), source))
+        .await;
+    ctx.drain().await;
+    assert_eq!(
+        only_request(&ctx.mock, "getStickerSet").fields["name"],
+        PACK
+    );
+    assert!(ctx.mock.requests("createNewStickerSet").is_empty());
+    assert!(ctx.mock.requests("addStickerToSet").is_empty());
+    let overflow = only_request(&ctx.mock, "sendMessage");
+    assert!(
+        overflow.fields["text"]
+            .as_str()
+            .unwrap()
+            .contains("заполнен (120/120)")
+    );
+    assert!(
+        overflow.fields["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+            .as_str()
+            .unwrap()
+            .starts_with("qpack:new:")
+    );
+    ctx.mock.take_requests();
+
+    ctx.send(message(GROUP, 5, ADMIN, "/qpack rename #1 Новое название"))
+        .await;
+    ctx.drain().await;
+    let rename = only_request(&ctx.mock, "setStickerSetTitle");
+    assert_eq!(rename.fields["name"], PACK);
+    assert_eq!(rename.fields["title"], "Новое название");
+    ctx.mock.take_requests();
+
+    let mut sticker_message = message(GROUP, 6, USER, "");
+    sticker_message.as_object_mut().unwrap().remove("text");
+    sticker_message["sticker"] = stickers[0].clone();
+    ctx.send(sticker_message.clone()).await;
+    ctx.mock.enqueue_ok(
+        "getStickerSet",
+        sticker_set(PACK, "Новое название", &stickers[1..]),
+    );
+    ctx.send(reply(message(GROUP, 7, ADMIN, "/qd"), sticker_message))
+        .await;
+    ctx.drain().await;
+    assert_eq!(
+        only_request(&ctx.mock, "deleteStickerFromSet").fields["sticker"],
+        "pack-sticker-1"
+    );
+    let (title, count): (String, i32) = sqlx::query_as(
+        "SELECT pack_title, sticker_count FROM sticker_packs WHERE chat_id = $1 AND pack_index = 1",
+    )
+    .bind(GROUP)
+    .fetch_one(ctx.pool())
+    .await
+    .unwrap();
+    assert_eq!((title.as_str(), count), ("Новое название", 119));
+    ctx.mock.take_requests();
+
+    ctx.send(message(GROUP, 8, USER, "/qtop")).await;
+    ctx.drain().await;
+    let top = only_request(&ctx.mock, "sendMessage");
+    assert!(top.fields["text"].as_str().unwrap().contains("1 раз"));
+    assert!(top.fields["reply_markup"]["inline_keyboard"].is_array());
+}
+
+async fn reputation_balance(pool: &PgPool, chat_id: i64, user_id: i64) -> i64 {
+    sqlx::query_scalar("SELECT balance FROM rep_balances WHERE chat_id = $1 AND user_id = $2")
+        .bind(chat_id)
+        .bind(user_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn reputation_media_toxic_and_edited_nofuck() {
+    const CHAT: i64 = -1008880121;
+    const ALICE: i64 = 880021;
+    const BOB: i64 = 880022;
+    const ADMIN: i64 = 880023;
+    let Some(mut ctx) = TestContext::new(&[CHAT], &[ALICE, BOB, ADMIN]).await else {
+        return;
+    };
+    let cfg = Arc::make_mut(&mut ctx.state.cfg);
+    cfg.toxic.backfire_bps = 0;
+    cfg.toxic.contagion_bps = 0;
+    cfg.toxic.knockoff_bps = 0;
+
+    let alice_message = |id, text| {
+        let mut msg = message(CHAT, id, ALICE, text);
+        msg["from"]["first_name"] = json!("Алиса");
+        msg
+    };
+    let original = alice_message(1, "Привет");
+    ctx.send(original.clone()).await;
+    ctx.send(reply(message(CHAT, 2, BOB, "+"), original.clone()))
+        .await;
+    let notification = only_request(&ctx.mock, "sendMessage");
+    assert_eq!(notification.fields["chat_id"], CHAT);
+    assert!(
+        notification.fields["text"]
+            .as_str()
+            .unwrap()
+            .contains("повысил репутацию Алиса (1)")
+    );
+    assert_eq!(reputation_balance(ctx.pool(), CHAT, ALICE).await, 1);
+
+    ctx.mock.take_requests();
+    ctx.send(reply(alice_message(3, "+"), original.clone()))
+        .await;
+    assert!(ctx.mock.requests("sendMessage").is_empty());
+    assert_eq!(reputation_balance(ctx.pool(), CHAT, ALICE).await, 1);
+
+    ctx.mock
+        .set_response("getChatMember", member(ADMIN, "administrator"));
+    ctx.send(message(CHAT, 4, ADMIN, "/rating_commands + add годнейше"))
+        .await;
+    let custom: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM rep_triggers WHERE chat_id = $1 AND trigger_text = 'годнейше' AND delta = 1)",
+    )
+    .bind(CHAT)
+    .fetch_one(ctx.pool())
+    .await
+    .unwrap();
+    assert!(custom);
+    sqlx::query("UPDATE rep_cooldowns SET cooldown_until = NOW() - INTERVAL '1 second' WHERE chat_id = $1 AND giver_id = $2")
+        .bind(CHAT)
+        .bind(BOB)
+        .execute(ctx.pool())
+        .await
+        .unwrap();
+    ctx.mock.take_requests();
+    ctx.send(reply(message(CHAT, 5, BOB, "годнейше"), original.clone()))
+        .await;
+    assert_eq!(reputation_balance(ctx.pool(), CHAT, ALICE).await, 2);
+    assert!(
+        only_request(&ctx.mock, "sendMessage").fields["text"]
+            .as_str()
+            .unwrap()
+            .contains("повысил репутацию Алиса (2)")
+    );
+    ctx.mock.take_requests();
+    ctx.send(message(CHAT, 6, BOB, "/rating")).await;
+    let leaderboard = only_request(&ctx.mock, "sendMessage");
+    let text = leaderboard.fields["text"].as_str().unwrap();
+    assert!(text.contains("Рейтинг") && text.contains("1. Алиса — 2"));
+
+    for (n, kind, vote, status, expected, score) in [
+        (
+            10,
+            "gif",
+            "+",
+            "approved",
+            "Гифка одобрена ✅ (рейтинг: 1)",
+            1,
+        ),
+        (
+            11,
+            "sticker",
+            "+",
+            "approved",
+            "Стикер одобрен ✅ (рейтинг: 1)",
+            1,
+        ),
+        (
+            12,
+            "sticker",
+            "-",
+            "banned",
+            "Стикер скрыт из пула 🚫 (рейтинг: -1)",
+            -1,
+        ),
+    ] {
+        let file_id = format!("stage2-media-{n}");
+        let unique_id = format!("{file_id}-unique");
+        let media_id: i64 = sqlx::query_scalar(
+            "INSERT INTO media_pool (pool_kind, file_unique_id, file_id, source_chat_id) VALUES ($1, $2, $3, $4) RETURNING id",
+        )
+        .bind(kind)
+        .bind(&unique_id)
+        .bind(&file_id)
+        .bind(CHAT)
+        .fetch_one(ctx.pool())
+        .await
+        .unwrap();
+        slovobot_pro::db::media_pool::record_bot_sent_media(ctx.pool(), CHAT, n, media_id)
+            .await
+            .unwrap();
+        let mut sent = message(CHAT, n, BOT_ID, "");
+        sent.as_object_mut().unwrap().remove("text");
+        if kind == "gif" {
+            sent["animation"] = json!({
+                "file_id": file_id, "file_unique_id": unique_id,
+                "duration": 1, "width": 200, "height": 200,
+            });
+        } else {
+            sent["sticker"] = sticker(&file_id, None);
+        }
+        ctx.mock.take_requests();
+        ctx.send(reply(message(CHAT, n + 20, BOB, vote), sent))
+            .await;
+        let response = only_request(&ctx.mock, "sendMessage");
+        assert_eq!(response.fields["chat_id"], CHAT);
+        assert_eq!(response.fields["text"], expected);
+        let actual: (String, i32) =
+            sqlx::query_as("SELECT status, score FROM media_pool WHERE id = $1")
+                .bind(media_id)
+                .fetch_one(ctx.pool())
+                .await
+                .unwrap();
+        assert_eq!(actual, (status.to_owned(), score));
+    }
+
+    ctx.mock.take_requests();
+    ctx.send(message(CHAT, 40, BOB, "/toxic")).await;
+    assert!(ctx.mock.requests("sendMessage").iter().any(|r| {
+        r.fields["text"]
+            .as_str()
+            .is_some_and(|s| s.contains("Ответьте на сообщение словом «Токсик»"))
+    }));
+    ctx.mock.take_requests();
+    ctx.send(reply(message(CHAT, 41, BOB, "Токсик"), original))
+        .await;
+    let toxic: Option<i64> =
+        sqlx::query_scalar("SELECT current_user_id FROM toxic_state WHERE chat_id = $1")
+            .bind(CHAT)
+            .fetch_one(ctx.pool())
+            .await
+            .unwrap();
+    assert_eq!(toxic, Some(ALICE));
+    assert!(!ctx.mock.requests("sendMessage").is_empty());
+
+    ctx.send(alice_message(50, "/nofuck_challenge")).await;
+    assert!(ctx.state.active_nofuck.contains(&(CHAT, ALICE)));
+    let clean = alice_message(51, "Добрый день");
+    ctx.send(clean.clone()).await;
+    let before = ctx
+        .state
+        .metrics
+        .nofuck_violations_total
+        .load(Ordering::Relaxed);
+    ctx.mock.take_requests();
+    let mut edited = clean;
+    edited["text"] = json!("блять");
+    edited["edit_date"] = json!(edited["date"].as_i64().unwrap() + 1);
+    ctx.edit(edited).await;
+    let responses = ctx.mock.requests("sendMessage");
+    assert_eq!(responses.len(), 1);
+    assert_eq!(responses[0].fields["chat_id"], CHAT);
+    assert!(
+        responses[0].fields["text"]
+            .as_str()
+            .unwrap()
+            .contains("нарушил условия вызова")
+    );
+    let dm_count = responses
+        .iter()
+        .filter(|r| r.fields["chat_id"] == ALICE)
+        .count();
+    assert_eq!(dm_count, 0);
+    assert_eq!(
+        ctx.state
+            .metrics
+            .nofuck_violations_total
+            .load(Ordering::Relaxed),
+        before + 1
+    );
+    let challenge: (bool, i32) = sqlx::query_as(
+        "SELECT active, violations FROM nofuck_challenges WHERE chat_id = $1 AND user_id = $2",
+    )
+    .bind(CHAT)
+    .bind(ALICE)
+    .fetch_one(ctx.pool())
+    .await
+    .unwrap();
+    assert_eq!(challenge, (false, 1));
+}

@@ -6,6 +6,9 @@ description = "Rust Telegram bot combining Slovobot analytics, reputation, toxic
 license = "MIT"
 rust-version = "1.94"
 
+[lints.rust]
+unsafe_code = "forbid"
+
 [dependencies]
 teloxide = { version = "0.17.0", default-features = false, features = ["macros", "rustls", "throttle"] }
 

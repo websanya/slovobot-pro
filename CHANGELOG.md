@@ -6,6 +6,19 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Changed
+
+- Decomposed `src/bot/handlers.rs`, `src/bot/quote_handler.rs`, and `src/render/painter.rs` into focused submodules without altering public APIs or log targets.
+- Enabled `[lints.rust] unsafe_code = "forbid"` in `Cargo.toml`.
+
+### Fixed
+
+- Fixed Russian grammatical gender agreement in media pool rating replies (sticker vs GIF) and pluralization in `/me` and `/qpack link`.
+
+### Testing
+
+- Added a zero-dependency loopback HTTP/1.1 Telegram Bot API mock server (`tests/common/telegram_mock.rs`) and full handler E2E integration suite (`tests/telegram_e2e.rs`) covering fail-closed admin checks, callback tampering, reputation, media rating, `/toxic`, edited-message `/nofuck_challenge` enforcement, QuotLy WebP/Stories/DM batching, sticker packs, and `my_chat_member` lifecycle.
+
 ## [0.3.0] - 2026-12-10
 
 ### Added

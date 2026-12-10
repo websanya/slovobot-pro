@@ -60,7 +60,7 @@ pub fn format_user_chat_me(
 
     format!(
         "<b>{}</b>\n\n\
-         Вы написали {} сообщений\n\
+         Вы написали {} {}\n\
          ({}% от общего количества сообщений чата).\n\n\
          Самый используемый тип медиа:\n\
          {}\n\
@@ -78,6 +78,7 @@ pub fn format_user_chat_me(
          #статистикаСловоБот",
         escape_html(display_name),
         format_number(stat.user_messages),
+        plural_ru(stat.user_messages, "сообщение", "сообщения", "сообщений"),
         msg_pct,
         fav_media,
         words_block,
@@ -120,25 +121,27 @@ pub fn format_user_dm_me(mention: &str, stat: &UserGlobalStatSummary) -> String 
                 format_number(w.cnt)
             ));
         }
-        top_block.push_str("Топ 100 самых используемых вами слов — /top\n");
+        top_block.push_str("Топ-100 самых используемых вами слов — /top\n");
     }
 
     format!(
         "{}, на данный момент:\n\
-         Вы отправили {} сообщений. ✉️\n\
-         Суммарное количество слов в которых: {}.\n\
+         Вы отправили {} {}. ✉️\n\
+         Суммарное количество слов: {}.\n\
          В том числе {} Emoji. 😉\n\
          В среднем слов в каждом сообщении: {}.\n\
-         Запас вашего лексикона насчитывает {} слов. 📙\n\
+         Запас вашего лексикона насчитывает {} {}. 📙\n\
          Общих чатов: {}.\n\
          {}\n\
          #МояСтатистикаСловоБот",
         escape_html(mention),
         format_number(stat.total_messages),
+        plural_ru(stat.total_messages, "сообщение", "сообщения", "сообщений"),
         format_number(stat.total_words),
         format_number(stat.total_emojis),
         avg_words,
         format_number(stat.lexicon_size),
+        plural_ru(stat.lexicon_size, "слово", "слова", "слов"),
         stat.common_chats,
         top_block,
     )
