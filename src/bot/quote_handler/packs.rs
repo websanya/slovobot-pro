@@ -44,6 +44,14 @@ pub struct PendingPackCreation {
 
 pub(super) const MAX_REGULAR_STICKERS_PER_PACK: i32 = 120;
 
+const QPACK_COMMANDS_HELP: &str = "\
+• <code>/qpack link &lt;ссылка&gt;</code>: привязать пак (или ответом на стикер)\n\
+• <code>/qpack import &lt;ссылка&gt;</code>: скопировать чужой пак в пак чата\n\
+• <code>/qpack rename [#номер] &lt;название&gt;</code>: переименовать пак\n\
+• <code>/qpack use &lt;номер&gt;</code>: сделать пак активным для <code>/qs</code>\n\
+• <code>/qpack new [название]</code>: создать новый пак (ответом на стикер или сообщение)\n\
+• <code>/qpos &lt;номер&gt;</code>: переместить стикер в паке (ответом на стикер)";
+
 /// Handle `/qpack` — list, rename, switch active pack, or explicitly create a new pack volume
 /// (strictly group administrators).
 pub async fn handle_quote_pack_command(
@@ -62,7 +70,7 @@ pub async fn handle_quote_pack_command(
             chat_id,
             thread_id,
             Some(msg.id),
-            "Управление стикерпаками работает только в групповых чатах.",
+            "Управление стикерпаками работает только в группах.",
         )
         .await?;
         return Ok(());
@@ -479,7 +487,7 @@ pub async fn handle_quote_pack_command(
                     )]]);
                     let html = format!(
                         "Telegram не позволяет назначить анонимного администратора владельцем стикерпака.\n\
-                         Нажмите /start в ЛС с @{} и подтвердите создание кнопкой ниже.",
+                         Откройте ЛС с @{}, нажмите /start и подтвердите создание кнопкой ниже.",
                         escape_html(&state.bot_username),
                     );
                     send_html_with_kb(
@@ -721,8 +729,8 @@ pub async fn handle_quote_pack_command(
                         thread_id,
                         Some(msg.id),
                         &format!(
-                            "Telegram Bot API запрещает ботам добавлять стикеры в чужие паки (созданные @Stickers, @QuotLyBot или другим ботом).\n\
-                             Пак <a href=\"https://t.me/addstickers/{}\">{}</a> состоит только из анимированных стикеров или видеостикеров, поэтому импортировать его в статический стикерпак цитат нельзя.",
+                            "Telegram не дает ботам добавлять стикеры в чужие паки.\n\
+                             В паке <a href=\"https://t.me/addstickers/{}\">{}</a> только анимированные или видеостикеры, скопировать его в статический пак чата нельзя.",
                             escape_html(&set.name),
                             escape_html(&set.title),
                         ),
@@ -755,10 +763,9 @@ pub async fn handle_quote_pack_command(
                     "статических стикеров",
                 );
                 let html = format!(
-                    "Telegram Bot API разрешает добавлять стикеры только в паки, созданные этим ботом (оканчиваются на <code>_by_{}</code>).\n\
-                     Напрямую пополнять <a href=\"https://t.me/addstickers/{}\">{}</a> нельзя, но можно скопировать в новый привязанный пак чата <b>{import_cnt}</b> {sticker_form} с сохранением названия, порядка и эмодзи{skipped_note}.\n\n\
-                     После импорта все новые <code>/qs</code> будут добавляться сразу в него.",
-                    escape_html(&state.bot_username),
+                    "Бот может пополнять только паки, которые сам создал.\n\
+                     Напрямую добавить стикеры в <a href=\"https://t.me/addstickers/{}\">{}</a> нельзя, но можно скопировать <b>{import_cnt}</b> {sticker_form} в новый пак чата{skipped_note}. Название, порядок и эмодзи сохранятся.\n\n\
+                     После импорта новые <code>/qs</code> пойдут в него.",
                     escape_html(&set.name),
                     escape_html(&set.title),
                 );
@@ -858,7 +865,7 @@ pub async fn handle_quote_pack_command(
                     )]]);
                     let html = format!(
                         "Telegram не позволяет назначить анонимного администратора владельцем нового пака.\n\
-                         Нажмите /start в ЛС с @{} и подтвердите импорт кнопкой ниже.",
+                         Откройте ЛС с @{}, нажмите /start и подтвердите импорт кнопкой ниже.",
                         escape_html(&state.bot_username),
                     );
                     let _ = bot
@@ -896,15 +903,11 @@ pub async fn handle_quote_pack_command(
                 chat_id,
                 thread_id,
                 Some(msg.id),
-                "<b>Управление стикерпаками чата</b>\n\
-                 • <code>/qpack</code>: список всех стикерпаков чата\n\
-                 • <code>/qpack link &lt;ссылка_или_имя&gt;</code>: привязать существующий пак (или ответом на стикер)\n\
-                 • <code>/qpack import &lt;ссылка_или_имя&gt;</code>: скопировать чужой пак в новый привязанный пак чата\n\
-                 • <code>/qpack rename &lt;название&gt;</code>: переименовать активный пак (или ответом на стикер)\n\
-                 • <code>/qpack rename #2 &lt;название&gt;</code>: переименовать конкретный пак по номеру\n\
-                 • <code>/qpack use &lt;номер&gt;</code>: переключить активный пак для <code>/qs</code>\n\
-                 • <code>/qpack new [название]</code>: создать следующий пак (ответом на первый стикер/сообщение)\n\
-                 • <code>/qpos &lt;номер&gt;</code>: переместить стикер на позицию (ответом на стикер)",
+                &format!(
+                    "<b>Управление стикерпаками</b>\n\
+                     • <code>/qpack</code>: список паков чата\n\
+                     {QPACK_COMMANDS_HELP}"
+                ),
             )
             .await?;
         }
@@ -1544,15 +1547,8 @@ fn render_qpack_list_ui(
         rows.push(current_row);
     }
 
-    text.push_str(
-        "\nКоманды:\n\
-         • <code>/qpack link &lt;ссылка_или_имя&gt;</code>: привязать пак (или ответом на стикер)\n\
-         • <code>/qpack import &lt;ссылка_или_имя&gt;</code>: импортировать чужой пак в новый пак чата\n\
-         • <code>/qpack rename [#номер] &lt;название&gt;</code>: переименовать пак\n\
-         • <code>/qpack use &lt;номер&gt;</code>: сделать активным для <code>/qs</code>\n\
-         • <code>/qpack new [название]</code>: создать новый том (ответом на стикер/сообщение)\n\
-         • <code>/qpos &lt;номер&gt;</code>: переместить стикер в паке",
-    );
+    text.push_str("\nКоманды:\n");
+    text.push_str(QPACK_COMMANDS_HELP);
 
     (text, InlineKeyboardMarkup::new(rows))
 }

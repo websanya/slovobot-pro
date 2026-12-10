@@ -32,7 +32,7 @@ use crate::features::reputation::{
 use crate::features::stats::{
     format_chat_stat, format_top_words, format_user_chat_me, format_user_dm_me,
 };
-use crate::features::text::{escape_html, format_ru_duration};
+use crate::features::text::{escape_html, format_ru_duration, format_ru_duration_accusative};
 use crate::features::toxic::format_nomination_outcome;
 use crate::observability::record_span_error;
 
@@ -40,6 +40,14 @@ use super::{
     get_cached_gif_enabled, get_cached_rep_triggers, spawn_heavy_command, user_display_name,
     user_mention,
 };
+
+const AI_UPSTREAM_ERROR_REPLIES: &[&str] = &[
+    "ИИ решил устроить глобальный шатдаун, лишь бы не придумывать этот анекдот.",
+    "Нейросеть увидела запрос и выдернула вилку из розетки. Попробуйте позже.",
+    "ИИ притворился, что его нет дома. Постучите еще раз попозже.",
+    "Нейросеть ушла на перекур вместо того, чтобы шутить. Попробуйте чуть позже.",
+    "Нейросеть предпочла упасть, но не рассказывать этот анекдот. Попробуйте еще раз.",
+];
 
 pub(super) async fn dispatch_command(
     bot: &AppBot,
@@ -95,7 +103,7 @@ async fn run_command(
                     chat_id,
                     thread_id,
                     Some(msg.id),
-                    "Готов к работе! Статистика, репутация, токсик, цитаты <code>/q</code> и анекдоты уже активны.\nСписок команд — /commands",
+                    "Готов к работе. Статистика, репутация, токсик, цитаты <code>/q</code> и анекдоты уже работают.\nСписок команд: /commands",
                 )
                 .await?;
             } else if args.eq_ignore_ascii_case("me") {
@@ -128,7 +136,7 @@ async fn run_command(
                     chat_id,
                     None,
                     Some(msg.id),
-                    "Команда /stat работает в групповых чатах. В ЛС используйте /me и /top.",
+                    "Команда /stat работает только в группах. В ЛС используйте /me и /top.",
                 )
                 .await?;
                 return Ok(());
@@ -199,7 +207,7 @@ async fn run_command(
                     chat_id,
                     None,
                     Some(msg.id),
-                    "Команда /toxic работает в групповых чатах.",
+                    "Команда /toxic работает только в группах.",
                 )
                 .await?;
                 return Ok(());
@@ -246,7 +254,7 @@ async fn run_command(
                     chat_id,
                     None,
                     Some(msg.id),
-                    "Вызов «Без мата» работает в групповых чатах (уведомления приходят только в чат, без спама в ЛС).",
+                    "Вызов «Без мата» работает только в группах (уведомления приходят в чат, без спама в ЛС).",
                 )
                 .await?;
                 return Ok(());
@@ -311,7 +319,7 @@ async fn run_command(
                     chat_id,
                     None,
                     Some(msg.id),
-                    "Команда /rating работает в группах.",
+                    "Команда /rating работает только в группах.",
                 )
                 .await?;
                 return Ok(());
@@ -382,7 +390,7 @@ async fn run_command(
                         chat_id,
                         thread_id,
                         Some(msg.id),
-                        &escape_html(&format_triggers_message(&triggers, false)),
+                        &format_triggers_message(&triggers, false),
                     )
                     .await?;
                 }
@@ -396,7 +404,7 @@ async fn run_command(
                         Some(msg.id),
                         &format!(
                             "Неверный формат команды.\n\n{}",
-                            escape_html(&format_triggers_message(&triggers, false))
+                            format_triggers_message(&triggers, false)
                         ),
                     )
                     .await?;
@@ -437,7 +445,7 @@ async fn run_command(
                         chat_id,
                         thread_id,
                         Some(msg.id),
-                        &escape_html(&format_triggers_message(&updated, true)),
+                        &format_triggers_message(&updated, true),
                     )
                     .await?;
                 }
@@ -465,7 +473,7 @@ async fn run_command(
                         chat_id,
                         thread_id,
                         Some(msg.id),
-                        &escape_html(&format_triggers_message(&updated, true)),
+                        &format_triggers_message(&updated, true),
                     )
                     .await?;
                 }
@@ -580,7 +588,7 @@ async fn run_command(
                             chat_id,
                             thread_id,
                             Some(msg_id),
-                            "ИИ-анекдоты пока не настроены (не задан LLM_API_KEY).",
+                            "Разработчик зажал денег на нейросеть. Пока остается только бесплатный /anek.",
                         )
                         .await?;
                     }
@@ -591,7 +599,10 @@ async fn run_command(
                             chat_id,
                             thread_id,
                             Some(msg_id),
-                            &format!("Подождите {secs} сек. перед следующим ИИ-анекдотом ⏳"),
+                            &format!(
+                                "Подождите еще {} перед следующим ИИ-анекдотом. ⏳",
+                                format_ru_duration_accusative(secs as i64)
+                            ),
                         )
                         .await?;
                     }
@@ -601,13 +612,15 @@ async fn run_command(
                             .llm_errors_total
                             .fetch_add(1, Ordering::Relaxed);
                         warn!(target: super::LOG_TARGET, error = %err, "LLM joke request failed");
+                        let reply = AI_UPSTREAM_ERROR_REPLIES
+                            [rand::rng().random_range(0..AI_UPSTREAM_ERROR_REPLIES.len())];
                         send_html(
                             &bot_c,
                             &state_c.metrics,
                             chat_id,
                             thread_id,
                             Some(msg_id),
-                            "Нейросеть временно не ответила, попробуйте еще раз позже.",
+                            reply,
                         )
                         .await?;
                     }
@@ -645,7 +658,7 @@ async fn run_command(
                     let empty_msg = if approved_only {
                         "Одобренных гифок пока нет. Используйте /gfi и оцените понравившиеся ответом «+»."
                     } else {
-                        "Непросмотренных гифок пока нет — отправьте пару GIF в чат, и пул начнет наполняться!"
+                        "Непросмотренных гифок пока нет. Отправьте пару GIF в чат, чтобы пополнить пул."
                     };
                     send_html(
                         &bot_c,
@@ -760,7 +773,7 @@ async fn run_command(
                         chat_id,
                         thread_id,
                         Some(msg_id),
-                        "Подходящих стикеров в пуле пока нет — отправляйте стикеры в чат!",
+                        "Подходящих стикеров пока нет. Отправляйте стикеры в чат, чтобы пополнить пул.",
                     )
                     .await?;
                     return Ok(());

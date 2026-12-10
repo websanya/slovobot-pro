@@ -115,7 +115,7 @@ pub fn format_user_dm_me(mention: &str, stat: &UserGlobalStatSummary) -> String 
                 format_number(w.cnt)
             ));
         }
-        top_block.push_str("Топ-100 самых используемых вами слов — /top\n");
+        top_block.push_str("Топ-100 ваших частых слов: /top\n");
     }
 
     format!(

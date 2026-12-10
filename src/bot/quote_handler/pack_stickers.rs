@@ -48,7 +48,7 @@ pub async fn handle_quote_save(
             chat_id,
             thread_id,
             Some(msg.id),
-            "Команда <code>/qs</code> работает только в групповых чатах.",
+            "Команда <code>/qs</code> работает только в группах.",
         )
         .await?;
         return Ok(());
@@ -605,7 +605,7 @@ pub async fn handle_quote_save(
             )]]);
             let html = format!(
                 "Telegram не позволяет назначить анонимного администратора владельцем стикерпака.\n\
-                 Нажмите /start в ЛС с @{} и подтвердите создание кнопкой ниже (она передаст ваш личный ID).",
+                 Откройте ЛС с @{}, нажмите /start и подтвердите создание кнопкой ниже.",
                 escape_html(&state.bot_username),
             );
             send_html_with_kb(
@@ -628,7 +628,7 @@ pub async fn handle_quote_save(
                 thread_id,
                 Some(msg.id),
                 &format!(
-                    "Чтобы создать стикерпак группы, сначала откройте личный чат с @{} и нажмите /start (требование Telegram), затем повторите <code>/qs</code>.",
+                    "Чтобы создать стикерпак группы, сначала откройте ЛС с @{} и нажмите /start (требование Telegram), затем повторите <code>/qs</code>.",
                     escape_html(&state.bot_username)
                 ),
             )
@@ -669,7 +669,7 @@ pub async fn handle_quote_delete(bot: &AppBot, state: &AppState, msg: &Message) 
             chat_id,
             thread_id,
             Some(msg.id),
-            "Команда <code>/qd</code> работает только в групповых чатах.",
+            "Команда <code>/qd</code> работает только в группах.",
         )
         .await?;
         return Ok(());
@@ -708,7 +708,7 @@ pub async fn handle_quote_delete(bot: &AppBot, state: &AppState, msg: &Message) 
             chat_id,
             thread_id,
             Some(msg.id),
-            "Этот стикер не принадлежит стикерпаку чата.",
+            "Этот стикер не из пака этого чата.",
         )
         .await?;
         return Ok(());
@@ -729,7 +729,7 @@ pub async fn handle_quote_delete(bot: &AppBot, state: &AppState, msg: &Message) 
             chat_id,
             thread_id,
             Some(msg.id),
-            "Этот стикер не относится к стикерпакам этого чата.",
+            "Этот стикер не из пака этого чата.",
         )
         .await?;
         return Ok(());
@@ -830,7 +830,7 @@ pub async fn handle_quote_delete(bot: &AppBot, state: &AppState, msg: &Message) 
             .await;
             let _ = quotes::mark_pack_deleted(state.db.pool(), pack.id).await;
             format!(
-                "Удален последний стикер из «{}» — Telegram автоматически удалил пустой пак. Следующий <code>/qs</code> создаст новый. 🗑",
+                "Удален последний стикер из «{}», поэтому Telegram удалил пустой пак. Следующий <code>/qs</code> создаст новый. 🗑",
                 escape_html(&pack.pack_title),
             )
         }
@@ -873,7 +873,7 @@ pub async fn handle_quote_position(
             chat_id,
             thread_id,
             Some(msg.id),
-            "Команда <code>/qpos</code> работает только в групповых чатах.",
+            "Команда <code>/qpos</code> работает только в группах.",
         )
         .await?;
         return Ok(());
@@ -928,7 +928,7 @@ pub async fn handle_quote_position(
             chat_id,
             thread_id,
             Some(msg.id),
-            "Этот стикер не принадлежит стикерпаку чата.",
+            "Этот стикер не из пака этого чата.",
         )
         .await?;
         return Ok(());
@@ -941,7 +941,7 @@ pub async fn handle_quote_position(
             chat_id,
             thread_id,
             Some(msg.id),
-            "Этот стикер не относится к стикерпакам этого чата.",
+            "Этот стикер не из пака этого чата.",
         )
         .await?;
         return Ok(());

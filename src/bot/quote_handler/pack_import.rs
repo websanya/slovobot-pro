@@ -151,7 +151,9 @@ pub(super) async fn import_external_pack_locked(
     let pack_index = quotes::next_pack_index(state.db.pool(), chat_id.0)
         .await
         .map_err(|_| {
-            PackImportError::Friendly("Ошибка базы данных при создании стикерпака.".to_owned())
+            PackImportError::Friendly(
+                "Не удалось создать стикерпак. Попробуйте еще раз позже.".to_owned(),
+            )
         })?;
     let pack_name = make_pack_name(chat_id.0, i64::from(pack_index), &state.bot_username);
     let pack_title =
@@ -273,9 +275,10 @@ pub(super) async fn import_external_pack_locked(
     )
     .await
     .map_err(|_| {
-        PackImportError::Friendly(
-            "Стикерпак создан в Telegram, но не удалось сохранить запись в базе данных.".to_owned(),
-        )
+        PackImportError::Friendly(format!(
+            "Стикерпак создан в Telegram, но не привязался к чату. Привяжите его командой <code>/qpack link {}</code>.",
+            escape_html(&pack_name),
+        ))
     })?;
 
     Ok(PackImportReport {

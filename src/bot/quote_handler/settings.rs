@@ -212,7 +212,7 @@ fn render_qsettings_ui(
     let fmt_label = match s.output_format.as_str() {
         "png" => "PNG без фона",
         "img" | "image" => "Фото на фоне",
-        _ => "Стикер WebP",
+        _ => "Стикер",
     };
     let style_label = match QuoteBubbleStyle::from_db(&s.bubble_style) {
         QuoteBubbleStyle::Glass => "Стекло",
@@ -228,10 +228,17 @@ fn render_qsettings_ui(
         PartialQuoteMode::Plain => "Текст",
         PartialQuoteMode::Off => "Выкл.",
     };
+    let scope_note = if is_group {
+        "Действуют на новые цитаты в этом чате."
+    } else {
+        "Действуют на ваши личные цитаты."
+    };
     let text = format!(
         "⚙️ <b>Настройки цитат</b>\n\
-         Изменения действуют на каждую новую цитату в этом чате.\n\
-         Стиль: <i>{style_label}</i> · Фон (/q i, /q s): <i>{bg_label}</i> · Эмодзи: <i>Twemoji + Telegram Custom</i>"
+         <i>{scope_note}</i>\n\n\
+         <b>Формат:</b> {fmt_label}\n\
+         <b>Стиль:</b> {style_label}\n\
+         <b>Фон</b> (<code>/q i</code>, <code>/q s</code>): {bg_label}"
     );
 
     let sc = s.scope_id;

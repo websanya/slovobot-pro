@@ -39,7 +39,7 @@ pub async fn handle_quote_command(
 
     let Some(replied) = msg.reply_to_message() else {
         let intro = if msg.chat.is_private() {
-            "Перешлите сообщения или ответьте на сообщение командой."
+            "Ответьте командой на сообщение или перешлите сообщения сюда."
         } else {
             "Ответьте командой на сообщение. Для частичной цитаты выделите текст."
         };
@@ -229,7 +229,7 @@ pub(super) async fn render_and_send_quote(
                 chat_id,
                 thread_id,
                 reply_to,
-                "Не удалось отрендерить цитату. Попробуйте еще раз.",
+                "Не удалось сделать цитату. Попробуйте еще раз.",
             )
             .await
             .inspect_err(|err| state.metrics.record_app_error(err));

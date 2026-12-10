@@ -39,16 +39,15 @@ pub(super) async fn prepare_sticker_source(
         let raw = download_file_bytes(bot, &state.metrics, &sticker.file.id.0)
             .await
             .ok_or_else(|| "Не удалось скачать стикер.".to_owned())?;
-        let img = decode_rgba_bounded_async(raw).await.ok_or_else(|| {
-            "Не удалось декодировать стикер (неподдерживаемый формат или слишком большой размер)."
-                .to_owned()
-        })?;
+        let img = decode_rgba_bounded_async(raw)
+            .await
+            .ok_or_else(|| "Стикер слишком большой или в неподдерживаемом формате.".to_owned())?;
         let bytes = tokio::task::spawn_blocking(move || {
             crate::render::encode::encode_webp_sticker(&img, true, false)
         })
         .await
-        .map_err(|_| "Не удалось перекодировать стикер.".to_owned())?
-        .map_err(|_| "Не удалось перекодировать стикер в WebP.".to_owned())?
+        .map_err(|_| "Не удалось обработать стикер.".to_owned())?
+        .map_err(|_| "Не удалось обработать стикер.".to_owned())?
         .0;
         return Ok((bytes, sticker.emoji.clone()));
     }
@@ -68,8 +67,8 @@ pub(super) async fn prepare_sticker_source(
                 crate::render::encode::encode_webp_sticker(&img, true, true)
             })
             .await
-            .map_err(|_| "Не удалось сконвертировать фото в стикер.".to_owned())?
-            .map_err(|_| "Не удалось закодировать фото в WebP.".to_owned())?
+            .map_err(|_| "Не удалось подготовить фото для стикерпака.".to_owned())?
+            .map_err(|_| "Не удалось подготовить фото для стикерпака.".to_owned())?
             .0;
             return Ok((bytes, replied.caption().map(str::to_owned)));
         }
@@ -88,8 +87,8 @@ pub(super) async fn prepare_sticker_source(
                 crate::render::encode::encode_webp_sticker(&img, true, true)
             })
             .await
-            .map_err(|_| "Не удалось сконвертировать файл в стикер.".to_owned())?
-            .map_err(|_| "Не удалось закодировать файл в WebP.".to_owned())?
+            .map_err(|_| "Не удалось подготовить файл для стикерпака.".to_owned())?
+            .map_err(|_| "Не удалось подготовить файл для стикерпака.".to_owned())?
             .0;
             return Ok((bytes, replied.caption().map(str::to_owned)));
         }
@@ -148,7 +147,7 @@ pub(super) async fn prepare_sticker_source(
         }
         Err(_) => {
             state.metrics.record_quote_render_failure();
-            return Err("Не удалось отрендерить цитату для стикерпака.".to_owned());
+            return Err("Не удалось сделать цитату для стикерпака.".to_owned());
         }
     };
     Ok((rendered.bytes, None))
