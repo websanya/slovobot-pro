@@ -1,3 +1,5 @@
+use rand::RngExt;
+
 use crate::db::rep::{ChatRepTriggers, RatingEntry, RepChangeOutcome, TriggerEditOp};
 use crate::features::text::{escape_html, format_ru_duration_accusative, plural_ru};
 
@@ -6,6 +8,17 @@ pub fn match_rep_trigger(
     text: &str,
     triggers: &ChatRepTriggers,
     max_delta: i32,
+) -> Option<(i32, String)> {
+    match_rep_trigger_with(text, triggers, max_delta, || {
+        rand::rng().random_range(0..2) == 0
+    })
+}
+
+fn match_rep_trigger_with(
+    text: &str,
+    triggers: &ChatRepTriggers,
+    max_delta: i32,
+    choose_positive: impl FnOnce() -> bool,
 ) -> Option<(i32, String)> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -20,34 +33,39 @@ pub fn match_rep_trigger(
         return Some((val, trimmed.to_owned()));
     }
 
-    // 2. Exact match on configured emojis (including multi-emoji strings like "❤️🔥")
-    for e in &triggers.pos_emojis {
-        if trimmed == e {
-            return Some((1, e.clone()));
-        }
-    }
-    for e in &triggers.neg_emojis {
-        if trimmed == e {
-            return Some((-1, e.clone()));
-        }
-    }
-
-    // 3. Normalized lowercase text match (stripping trailing punctuation like ! or .)
     let norm = normalize_trigger_word(trimmed);
-    if !norm.is_empty() {
-        for w in &triggers.pos_words {
-            if norm == normalize_trigger_word(w) {
-                return Some((1, w.clone()));
-            }
+    let positive = find_trigger(trimmed, &norm, &triggers.pos_emojis, &triggers.pos_words);
+    let negative = find_trigger(trimmed, &norm, &triggers.neg_emojis, &triggers.neg_words);
+    match (positive, negative) {
+        (Some(pos), Some(neg)) => {
+            let (delta, trigger) = if choose_positive() {
+                (1, pos)
+            } else {
+                (-1, neg)
+            };
+            Some((delta, trigger.to_owned()))
         }
-        for w in &triggers.neg_words {
-            if norm == normalize_trigger_word(w) {
-                return Some((-1, w.clone()));
-            }
-        }
+        (Some(pos), None) => Some((1, pos.to_owned())),
+        (None, Some(neg)) => Some((-1, neg.to_owned())),
+        (None, None) => None,
     }
+}
 
-    None
+fn find_trigger<'a>(
+    text: &str,
+    normalized: &str,
+    emojis: &'a [String],
+    words: &'a [String],
+) -> Option<&'a str> {
+    emojis
+        .iter()
+        .find(|emoji| emoji.as_str() == text)
+        .or_else(|| {
+            words
+                .iter()
+                .find(|word| !normalized.is_empty() && normalize_trigger_word(word) == normalized)
+        })
+        .map(String::as_str)
 }
 
 fn normalize_trigger_word(s: &str) -> String {
@@ -321,6 +339,23 @@ mod tests {
         assert_eq!(match_rep_trigger("Кринж.", &t, 10).map(|x| x.0), Some(-1));
         assert_eq!(match_rep_trigger("👍", &t, 10).map(|x| x.0), Some(1));
         assert_eq!(match_rep_trigger("🤮", &t, 10).map(|x| x.0), Some(-1));
+    }
+
+    #[test]
+    fn matches_either_sign_when_both_are_configured() {
+        let mut triggers = sample_triggers();
+        triggers.neg_words.push("база".into());
+        triggers.neg_emojis.push("👍".into());
+        for (text, trigger) in [("База!", "база"), ("👍", "👍")] {
+            assert_eq!(
+                match_rep_trigger_with(text, &triggers, 10, || true),
+                Some((1, trigger.into()))
+            );
+            assert_eq!(
+                match_rep_trigger_with(text, &triggers, 10, || false),
+                Some((-1, trigger.into()))
+            );
+        }
     }
 
     #[test]
