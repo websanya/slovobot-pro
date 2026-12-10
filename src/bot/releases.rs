@@ -60,6 +60,11 @@ pub fn changelog_reply() -> String {
 
 pub async fn set_subscription(pool: &PgPool, chat_id: ChatId, enabled: bool) -> AppResult<()> {
     let current = current_version()?;
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(chat_id.0)
+        .execute(&mut *tx)
+        .await?;
     let updated = sqlx::query(
         "UPDATE chats
          SET release_notifications = $2,
@@ -71,8 +76,9 @@ pub async fn set_subscription(pool: &PgPool, chat_id: ChatId, enabled: bool) -> 
     .bind(chat_id.0)
     .bind(enabled)
     .bind(&current[..])
-    .execute(pool)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
     if updated.rows_affected() == 0 {
         return Err(sqlx::Error::RowNotFound.into());
     }
