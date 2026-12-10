@@ -430,16 +430,23 @@ fn resident_memory_bytes() -> u64 {
     static PAGE_SIZE: OnceLock<u64> = OnceLock::new();
     let page_size = *PAGE_SIZE.get_or_init(|| {
         let auxv = std::fs::read("/proc/self/auxv").unwrap_or_default();
-        auxv.chunks_exact(2 * std::mem::size_of::<usize>())
-            .find_map(|entry| {
-                let (key, value) = entry.split_at(std::mem::size_of::<usize>());
-                let key = usize::from_ne_bytes(key.try_into().ok()?);
-                let value = usize::from_ne_bytes(value.try_into().ok()?);
-                (key == 6 && value != 0).then_some(value as u64)
-            })
-            .unwrap_or(4096)
+        parse_auxv_page_size(&auxv)
     });
     parse_resident_memory(&statm, page_size)
+}
+#[cfg(any(target_os = "linux", test))]
+fn parse_auxv_page_size(auxv: &[u8]) -> u64 {
+    const ENTRY_SIZE: usize = 2 * std::mem::size_of::<usize>();
+    auxv.as_chunks::<ENTRY_SIZE>()
+        .0
+        .iter()
+        .find_map(|entry| {
+            let (key, value) = entry.split_at(std::mem::size_of::<usize>());
+            let key = usize::from_ne_bytes(key.try_into().ok()?);
+            let value = usize::from_ne_bytes(value.try_into().ok()?);
+            (key == 6 && value != 0).then_some(value as u64)
+        })
+        .unwrap_or(4096)
 }
 #[cfg(any(target_os = "linux", test))]
 fn parse_resident_memory(statm: &str, page_size: u64) -> u64 {
@@ -529,5 +536,13 @@ mod tests {
     fn statm_uses_resident_pages() {
         assert_eq!(parse_resident_memory("100 7 3", 4096), 28672);
         assert_eq!(parse_resident_memory("invalid", 4096), 0);
+
+        let mut auxv = Vec::new();
+        auxv.extend_from_slice(&1usize.to_ne_bytes());
+        auxv.extend_from_slice(&999usize.to_ne_bytes());
+        auxv.extend_from_slice(&6usize.to_ne_bytes());
+        auxv.extend_from_slice(&16384usize.to_ne_bytes());
+        assert_eq!(parse_auxv_page_size(&auxv), 16384);
+        assert_eq!(parse_auxv_page_size(&[]), 4096);
     }
 }
