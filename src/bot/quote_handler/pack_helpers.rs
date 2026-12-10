@@ -128,7 +128,7 @@ pub(super) async fn prepare_sticker_source(
         .renderer
         .render(QuoteRenderJob {
             messages: bubbles,
-            scale: settings.scale,
+            scale: state.cfg.quotes.default_scale.clamp(1.0, 4.0),
             style: QuoteBubbleStyle::from_db(&settings.bubble_style),
             output_format: QuoteOutputFormat::WebpSticker {
                 exact_512_edge: true,

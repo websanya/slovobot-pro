@@ -1,16 +1,16 @@
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use teloxide::prelude::*;
 use teloxide::types::{ChatMemberKind, ChatMemberUpdated};
-use tracing::{info, warn};
+use tracing::{Instrument, info, warn};
 
 use crate::bot::telegram::{chat_type_str, is_forum_chat};
 use crate::bot::{AppBot, AppState};
 use crate::db::archive;
 use crate::db::nofuck;
 use crate::error::AppResult;
+use crate::observability::{HandlerKind, UpdateKind, record_span_error};
 
 fn classify_bot_membership(kind: &ChatMemberKind) -> (&'static str, bool) {
     match kind {
@@ -96,7 +96,18 @@ pub async fn handle_my_chat_member(
     update: ChatMemberUpdated,
     state: AppState,
 ) -> ResponseResult<()> {
-    let seq = state.metrics.updates_total.fetch_add(1, Ordering::Relaxed);
+    let seq = state.metrics.record_update(UpdateKind::MyChatMember);
+    let span = super::update_span("my_chat_member", Some(&update.chat));
+    process_my_chat_member(update, state, seq)
+        .instrument(span)
+        .await
+}
+
+async fn process_my_chat_member(
+    update: ChatMemberUpdated,
+    state: AppState,
+    seq: u64,
+) -> ResponseResult<()> {
     let chat_id = update.chat.id.0;
     let member_user_id = update.new_chat_member.user.id.0 as i64;
     if member_user_id != state.bot_user_id {
@@ -124,17 +135,18 @@ pub async fn handle_my_chat_member(
         reload_nofuck,
     };
     state.pending_bot_memberships.insert(chat_id, pending);
+    let mut last_error = None;
     for delay in [Some(1), Some(2), Some(4), Some(8), None] {
         match retry_bot_membership_with_lock(&state, chat_id, Some(seq)).await {
-            Ok(()) => break,
+            Ok(()) => return Ok(()),
             Err(err) => {
-                state.metrics.record_app_error(&err);
                 warn!(
                     target: super::LOG_TARGET,
                     error = %err,
                     chat_id,
                     "error updating bot chat membership"
-                )
+                );
+                last_error = Some(err);
             }
         }
         let Some(delay) = delay.filter(|_| inactive) else {
@@ -144,6 +156,12 @@ pub async fn handle_my_chat_member(
             _ = state.shutdown.cancelled() => break,
             _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
         }
+    }
+    if let Some(err) = last_error {
+        record_span_error(&err);
+        state
+            .metrics
+            .record_handler_error(HandlerKind::MyChatMember, &err);
     }
     Ok(())
 }

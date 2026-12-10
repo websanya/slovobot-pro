@@ -12,6 +12,7 @@ use crate::bot::{AppBot, AppState};
 use crate::db::quotes;
 use crate::error::AppResult;
 use crate::features::text::escape_html;
+use crate::observability::{StickerPackOp, StickerPackOutcome};
 
 use super::pack_helpers::{
     extract_emoji_list, is_owner_unavailable, is_sticker_not_found, is_stickerset_full,
@@ -162,6 +163,9 @@ pub async fn handle_quote_save(
                     pack.pack_title = set.title;
                 }
                 Err(err) if is_stickerset_invalid(&err.to_string()) => {
+                    state
+                        .metrics
+                        .record_sticker_pack_op(StickerPackOp::Add, StickerPackOutcome::Error);
                     let _ = quotes::mark_pack_deleted(state.db.pool(), pack.id).await;
                     let next_idx = quotes::next_pack_index(state.db.pool(), chat_id.0).await?;
                     let token = store_pending_pack(
@@ -201,6 +205,9 @@ pub async fn handle_quote_save(
         }
 
         if pack.sticker_count >= MAX_REGULAR_STICKERS_PER_PACK {
+            state
+                .metrics
+                .record_sticker_pack_op(StickerPackOp::Add, StickerPackOutcome::PackFull);
             let next_idx = quotes::next_pack_index(state.db.pool(), chat_id.0).await?;
             let token = store_pending_pack(
                 state,
@@ -241,6 +248,9 @@ pub async fn handle_quote_save(
             .await
         {
             Ok(_) => {
+                state
+                    .metrics
+                    .record_sticker_pack_op(StickerPackOp::Add, StickerPackOutcome::Ok);
                 let mut live_count = pack.sticker_count + 1;
                 if let Ok(set) = bot
                     .get_sticker_set(&pack.pack_name)
@@ -295,6 +305,9 @@ pub async fn handle_quote_save(
                 state.metrics.record_telegram_error(&err);
                 let err_str = err.to_string();
                 if is_stickerset_full(&err_str) {
+                    state
+                        .metrics
+                        .record_sticker_pack_op(StickerPackOp::Add, StickerPackOutcome::PackFull);
                     let live_count = match bot
                         .get_sticker_set(&pack.pack_name)
                         .await
@@ -349,6 +362,10 @@ pub async fn handle_quote_save(
                         .inspect_err(|err| state.metrics.record_telegram_error(err))
                     {
                         Err(e) if is_stickerset_invalid(&e.to_string()) => {
+                            state.metrics.record_sticker_pack_op(
+                                StickerPackOp::Add,
+                                StickerPackOutcome::Error,
+                            );
                             let _ = quotes::mark_pack_deleted(state.db.pool(), pack.id).await;
                             let next_idx =
                                 quotes::next_pack_index(state.db.pool(), chat_id.0).await?;
@@ -407,6 +424,10 @@ pub async fn handle_quote_save(
                                     .inspect_err(|err| state.metrics.record_telegram_error(err))
                                     .is_ok()
                                 {
+                                    state.metrics.record_sticker_pack_op(
+                                        StickerPackOp::Add,
+                                        StickerPackOutcome::Ok,
+                                    );
                                     let _ = quotes::update_pack_owner(
                                         state.db.pool(),
                                         pack.id,
@@ -470,6 +491,10 @@ pub async fn handle_quote_save(
                                 }
                             }
 
+                            state.metrics.record_sticker_pack_op(
+                                StickerPackOp::Add,
+                                StickerPackOutcome::NeedsStart,
+                            );
                             let _ =
                                 quotes::mark_pack_owner_unreachable(state.db.pool(), pack.id).await;
                             let next_idx =
@@ -501,6 +526,9 @@ pub async fn handle_quote_save(
                         }
                     }
                 }
+                state
+                    .metrics
+                    .record_sticker_pack_op(StickerPackOp::Add, StickerPackOutcome::Error);
                 warn!(
                     target: super::LOG_TARGET,
                     error = %err_str,
@@ -708,8 +736,15 @@ pub async fn handle_quote_delete(bot: &AppBot, state: &AppState, msg: &Message) 
     };
 
     match bot.delete_sticker_from_set(sticker.file.id.0.clone()).await {
-        Ok(_) => {}
+        Ok(_) => {
+            state
+                .metrics
+                .record_sticker_pack_op(StickerPackOp::Delete, StickerPackOutcome::Ok);
+        }
         Err(err) => {
+            state
+                .metrics
+                .record_sticker_pack_op(StickerPackOp::Delete, StickerPackOutcome::Error);
             state.metrics.record_telegram_error(&err);
             let err_str = err.to_string();
             if is_sticker_not_found(&err_str) {
@@ -917,6 +952,9 @@ pub async fn handle_quote_position(
         .await
     {
         Ok(_) => {
+            state
+                .metrics
+                .record_sticker_pack_op(StickerPackOp::Reorder, StickerPackOutcome::Ok);
             send_html(
                 bot,
                 &state.metrics,
@@ -932,6 +970,9 @@ pub async fn handle_quote_position(
             .await?;
         }
         Err(err) => {
+            state
+                .metrics
+                .record_sticker_pack_op(StickerPackOp::Reorder, StickerPackOutcome::Error);
             state.metrics.record_telegram_error(&err);
             warn!(
                 target: super::LOG_TARGET,

@@ -1,10 +1,11 @@
 use std::sync::atomic::Ordering;
+use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use rand::RngExt;
 use teloxide::prelude::*;
 use teloxide::types::MessageEntityKind;
-use tracing::warn;
+use tracing::{Instrument, Span, field, info_span, warn};
 
 use crate::bot::commands::parse_command;
 use crate::bot::quote_handler::{enqueue_dm_forwarded_quote, extract_forward_json};
@@ -25,28 +26,37 @@ use crate::features::profanity::contains_profanity;
 use crate::features::reputation::{format_rep_outcome, match_rep_trigger};
 use crate::features::text::{count_emojis, escape_html, format_ru_duration, tokenize_words};
 use crate::features::toxic::{format_passive_outcome, is_toxic_reply_trigger};
+use crate::observability::{HandlerKind, UpdateKind, record_span_error};
 use crate::render::QuoteEntity;
 
 use super::commands::{dispatch_command, handle_toxic_nomination};
 use super::lifecycle::{handle_chat_migration, retry_bot_membership_with_lock};
 use super::{
-    format_user_label, get_cached_rating_enabled, get_cached_rep_triggers, user_display_name,
-    user_mention,
+    format_user_label, get_cached_rating_enabled, get_cached_rep_triggers, update_span,
+    user_display_name, user_mention,
 };
 
 pub async fn handle_message(bot: AppBot, msg: Message, state: AppState) -> ResponseResult<()> {
-    state.metrics.updates_total.fetch_add(1, Ordering::Relaxed);
-    if let Err(err) = process_message(&bot, &msg, &state).await {
-        state.metrics.record_app_error(&err);
-        warn!(
-            target: super::LOG_TARGET,
-            error = %err,
-            chat_id = msg.chat.id.0,
-            msg_id = msg.id.0,
-            "error handling incoming message"
-        );
+    state.metrics.record_update(UpdateKind::Message);
+    let span = update_span("message", Some(&msg.chat));
+    async {
+        if let Err(err) = process_message(&bot, &msg, &state).await {
+            record_span_error(&err);
+            state
+                .metrics
+                .record_handler_error(HandlerKind::Message, &err);
+            warn!(
+                target: super::LOG_TARGET,
+                error = %err,
+                chat_id = msg.chat.id.0,
+                msg_id = msg.id.0,
+                "error handling incoming message"
+            );
+        }
+        Ok(())
     }
-    Ok(())
+    .instrument(span)
+    .await
 }
 
 pub async fn handle_edited_message(
@@ -54,18 +64,26 @@ pub async fn handle_edited_message(
     msg: Message,
     state: AppState,
 ) -> ResponseResult<()> {
-    state.metrics.updates_total.fetch_add(1, Ordering::Relaxed);
-    if let Err(err) = process_edited_message(&bot, &msg, &state).await {
-        state.metrics.record_app_error(&err);
-        warn!(
-            target: super::LOG_TARGET,
-            error = %err,
-            chat_id = msg.chat.id.0,
-            msg_id = msg.id.0,
-            "error handling message edit"
-        );
+    state.metrics.record_update(UpdateKind::EditedMessage);
+    let span = update_span("edited_message", Some(&msg.chat));
+    async {
+        if let Err(err) = process_edited_message(&bot, &msg, &state).await {
+            record_span_error(&err);
+            state
+                .metrics
+                .record_handler_error(HandlerKind::EditedMessage, &err);
+            warn!(
+                target: super::LOG_TARGET,
+                error = %err,
+                chat_id = msg.chat.id.0,
+                msg_id = msg.id.0,
+                "error handling message edit"
+            );
+        }
+        Ok(())
     }
-    Ok(())
+    .instrument(span)
+    .await
 }
 
 async fn process_message(bot: &AppBot, msg: &Message, state: &AppState) -> AppResult<()> {
@@ -96,11 +114,10 @@ async fn process_message(bot: &AppBot, msg: &Message, state: &AppState) -> AppRe
         return enqueue_dm_forwarded_quote(bot.clone(), state.clone(), msg).await;
     }
 
-    // 4. Unified command dispatch (ASCII + Cyrillic /анек /иа + Emoji /🔥)
+    // 4. Unified command dispatch (ASCII + Cyrillic /анек /иа)
     if let Some(text) = text_opt
         && let Some(cmd) = parse_command(text, &state.bot_username)
     {
-        state.metrics.commands_total.fetch_add(1, Ordering::Relaxed);
         return dispatch_command(bot, state, msg, cmd.kind, &cmd.args).await;
     }
 
@@ -393,6 +410,42 @@ async fn ingest_message(
     edited_at: Option<DateTime<Utc>>,
     state: &AppState,
 ) -> AppResult<()> {
+    let started = Instant::now();
+    let span = info_span!(
+        "db.ingest",
+        otel.kind = "client",
+        db.system = "postgresql",
+        db.operation = if edited_at.is_some() {
+            "update"
+        } else {
+            "insert"
+        },
+        telegram.media_type = field::Empty,
+        error.kind = field::Empty,
+    );
+    async {
+        let result = persist_message(msg, text, entities, edited_at, state).await;
+        state
+            .metrics
+            .record_db_ingest_duration_ms(started.elapsed().as_millis() as u64);
+        if let Err(err) = &result {
+            record_span_error(err);
+        }
+        result
+    }
+    .instrument(span)
+    .await
+}
+
+async fn persist_message(
+    msg: &Message,
+    text: Option<&str>,
+    entities: &[QuoteEntity],
+    edited_at: Option<DateTime<Utc>>,
+    state: &AppState,
+) -> AppResult<()> {
+    let (media_type, file_id, file_unique_id) = extract_media_info(msg);
+    Span::current().record("telegram.media_type", media_type);
     let pool = state.db.pool();
     let chat_id = msg.chat.id.0;
     if state.pending_bot_memberships.contains_key(&chat_id) {
@@ -465,7 +518,6 @@ async fn ingest_message(
         sender_name_cache = sc.title().map(str::to_owned);
     }
 
-    let (media_type, file_id, file_unique_id) = extract_media_info(msg);
     let entities_json = if entities.is_empty() {
         None
     } else {

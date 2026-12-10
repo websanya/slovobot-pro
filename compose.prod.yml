@@ -71,7 +71,7 @@ services:
   bot:
     image: ${SLOVOBOT_IMAGE:?SLOVOBOT_IMAGE must be set to an immutable ghcr.io digest}
     restart: unless-stopped
-    stop_grace_period: 30s
+    stop_grace_period: 40s
     depends_on:
       postgres:
         condition: service_healthy
@@ -93,13 +93,19 @@ services:
       LLM_BASE_URL: ${LLM_BASE_URL:-https://api.openai.com/v1}
       LLM_API_KEY: ${LLM_API_KEY:-}
       LLM_MODEL: ${LLM_MODEL:-gpt-4o-mini}
-      RULE_AUDIO_DIR: ${RULE_AUDIO_DIR:-}
       CACHE_DIR: /var/lib/slovobot/cache
       LOG_FORMAT: ${LOG_FORMAT:-json}
       RUST_LOG: ${RUST_LOG:-info,slovobot_pro=info}
       METRICS_BIND: 0.0.0.0:9095
+      OTEL_EXPORTER_OTLP_ENDPOINT: ${OTEL_EXPORTER_OTLP_ENDPOINT:-}
+      OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: ${OTEL_EXPORTER_OTLP_TRACES_ENDPOINT:-}
+      OTEL_ENVIRONMENT: ${OTEL_ENVIRONMENT:-}
+      DEPLOYMENT_ENVIRONMENT: ${DEPLOYMENT_ENVIRONMENT:-}
+      OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-slovobot-pro}
     ports:
       - "127.0.0.1:9095:9095"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     volumes:
       - bot_cache:/var/lib/slovobot/cache
     logging:

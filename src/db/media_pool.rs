@@ -375,35 +375,3 @@ pub async fn is_gif_enabled(pool: &PgPool, chat_id: i64) -> AppResult<bool> {
         .unwrap_or(true);
     Ok(enabled)
 }
-
-pub async fn find_next_unseen_rule_episode(
-    pool: &PgPool,
-    user_id: i64,
-    available_files: &[String],
-) -> AppResult<Option<String>> {
-    if available_files.is_empty() {
-        return Ok(None);
-    }
-    let seen = sqlx::query_scalar::<_, String>(
-        "SELECT filename FROM rule_episodes_sent WHERE user_id = $1",
-    )
-    .bind(user_id)
-    .fetch_all(pool)
-    .await?;
-
-    Ok(available_files
-        .iter()
-        .find(|f| !seen.iter().any(|s| s == *f))
-        .cloned())
-}
-
-pub async fn mark_rule_episode_sent(pool: &PgPool, user_id: i64, filename: &str) -> AppResult<()> {
-    sqlx::query(
-        "INSERT INTO rule_episodes_sent (user_id, filename) VALUES ($1, $2) ON CONFLICT DO NOTHING",
-    )
-    .bind(user_id)
-    .bind(filename)
-    .execute(pool)
-    .await?;
-    Ok(())
-}

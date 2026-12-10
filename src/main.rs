@@ -1,3 +1,4 @@
+use std::io::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,7 +22,10 @@ use slovobot_pro::bot::quote_handler::flush_all_dm_batches;
 use slovobot_pro::bot::{AppBot, AppState};
 use slovobot_pro::config::AppConfig;
 use slovobot_pro::db::{Database, media_pool, nofuck};
-use slovobot_pro::observability::{Metrics, init_tracing, run_healthcheck_probe, run_http_server};
+use slovobot_pro::observability::otel::{OtelConfig, OtelLayer};
+use slovobot_pro::observability::{
+    Metrics, RuntimeSnapshot, init_tracing, run_healthcheck_probe, run_http_server,
+};
 use slovobot_pro::render::QuoteRenderer;
 use slovobot_pro::render::assets::AssetCache;
 
@@ -29,6 +33,25 @@ use slovobot_pro::render::assets::AssetCache;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() -> Result<()> {
+    std::panic::set_hook(Box::new(|info| {
+        let payload = info.payload();
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("non-string panic payload");
+        let location = info
+            .location()
+            .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()));
+        let record = serde_json::json!({
+            "timestamp": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+            "level": "ERROR",
+            "target": "slovobot_pro::panic",
+            "panic.location": location,
+            "panic.message": message.chars().take(512).collect::<String>(),
+        });
+        let _ = writeln!(std::io::stderr().lock(), "{record}");
+    }));
     // nosemgrep: rust.lang.security.args.args -- argv[0] is skipped; only CLI flags --version/--healthcheck are inspected
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
@@ -61,11 +84,22 @@ async fn async_main(args: Vec<String>) -> Result<()> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let cfg = AppConfig::load()?;
-    init_tracing(&cfg.observability.log_format);
+    let metrics = Arc::new(Metrics::default());
+    let exporter = OtelConfig::from_env()
+        .map(|config| OtelLayer::new(config, Arc::clone(&metrics)))
+        .transpose();
+    let (otel_layer, otel_handle, otel_config_failed) = match exporter {
+        Ok(Some((layer, handle))) => (Some(layer), Some(handle), false),
+        Ok(None) => (None, None, false),
+        Err(_) => (None, None, true),
+    };
+    init_tracing(&cfg.observability.log_format, otel_layer);
+    if otel_config_failed {
+        warn!("OTLP configuration is invalid, tracing export is disabled");
+    }
     cfg.validate_for_runtime()?;
 
     let cfg = Arc::new(cfg);
-    let metrics = Arc::new(Metrics::default());
 
     let db = Database::connect_and_migrate(&cfg.database).await?;
     let db_pool_for_shutdown = db.pool().clone();
@@ -132,13 +166,14 @@ async fn async_main(args: Vec<String>) -> Result<()> {
     let bot_user_id = me.id.0 as i64;
     info!(bot_username = %bot_username, bot_user_id, "authenticated with Telegram Bot API");
 
-    register_bot_commands(&bot, &metrics, cfg.storage.rule_audio_dir.is_some()).await;
+    register_bot_commands(&bot, &metrics).await;
 
     let assets = AssetCache::new(
         cfg.storage.cache_dir.clone(),
         cfg.storage.twemoji_base_url.clone(),
         http.clone(),
-    );
+    )
+    .with_metrics(&metrics);
     if let Err(err) = assets.ensure_dirs() {
         warn!(error = %err, "failed creating cache directories (continuing)");
     }
@@ -254,6 +289,39 @@ async fn async_main(args: Vec<String>) -> Result<()> {
     };
     let bot_for_shutdown = bot.clone();
     let state_for_shutdown = state.clone();
+    {
+        let active_nofuck = state.active_nofuck.clone();
+        let dm_forward_batches = state.dm_forward_batches.clone();
+        let tasks = state.tasks.clone();
+        let known_chats = state.known_chats.clone();
+        let known_users = state.known_users.clone();
+        let rep_triggers = state.rep_triggers.clone();
+        let rating_enabled = state.rating_enabled.clone();
+        let gif_enabled = state.gif_enabled.clone();
+        let toxic_holders = state.toxic_holders.clone();
+        let chat_ranks = state.chat_ranks.clone();
+        let llm_cooldowns = state.llm_cooldowns.clone();
+        let pending_pack_creations = state.pending_pack_creations.clone();
+        let pending_pack_imports = state.pending_pack_imports.clone();
+        let assets = state.assets.clone();
+        metrics.set_runtime_probe(Arc::new(move || RuntimeSnapshot {
+            in_flight_tasks: tasks.len(),
+            dm_batches_pending: dm_forward_batches.len(),
+            active_nofuck_participants: active_nofuck.len(),
+            known_chats: known_chats.entry_count() as usize,
+            known_users: known_users.entry_count() as usize,
+            rep_triggers: rep_triggers.entry_count() as usize,
+            rating_enabled: rating_enabled.entry_count() as usize,
+            gif_enabled: gif_enabled.entry_count() as usize,
+            toxic_holders: toxic_holders.entry_count() as usize,
+            chat_ranks: chat_ranks.entry_count() as usize,
+            llm_cooldowns: llm_cooldowns.entry_count() as usize,
+            pending_pack_creations: pending_pack_creations.entry_count() as usize,
+            pending_pack_imports: pending_pack_imports.entry_count() as usize,
+            ram_images: assets.ram_cache_entries(),
+            ram_image_cache_bytes: assets.ram_cache_weighted_bytes(),
+        }));
+    }
 
     match bot.get_webhook_info().await {
         Ok(webhook) if webhook.url.is_some() => {
@@ -323,6 +391,10 @@ async fn async_main(args: Vec<String>) -> Result<()> {
         warn!("timed out waiting for background tasks to finish during shutdown");
     }
 
+    if let Some(handle) = otel_handle {
+        handle.shutdown(Duration::from_secs(2)).await;
+    }
+
     let _ = http_shutdown_tx.send(true);
     if let Some(task) = http_server_task {
         let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
@@ -355,7 +427,7 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
-async fn register_bot_commands(bot: &AppBot, metrics: &Metrics, rule_enabled: bool) {
+async fn register_bot_commands(bot: &AppBot, metrics: &Metrics) {
     let group_cmds = vec![
         TgBotCommand::new("commands", "Список всех команд"),
         TgBotCommand::new("stat", "Статистика чата"),
@@ -407,7 +479,7 @@ async fn register_bot_commands(bot: &AppBot, metrics: &Metrics, rule_enabled: bo
         warn!(error = %err, "failed registering group admin bot commands");
     }
 
-    let mut dm_cmds = vec![
+    let dm_cmds = vec![
         TgBotCommand::new("commands", "Список команд"),
         TgBotCommand::new("me", "Моя глобальная статистика"),
         TgBotCommand::new("top", "Мои топ-100 слов"),
@@ -415,9 +487,6 @@ async fn register_bot_commands(bot: &AppBot, metrics: &Metrics, rule_enabled: bo
         TgBotCommand::new("anek", "Анекдот с anekdot.ru"),
         TgBotCommand::new("ia", "Анекдот от нейросети"),
     ];
-    if rule_enabled {
-        dm_cmds.push(TgBotCommand::new("rule", "Выпуск «Говорим по-русски»"));
-    }
 
     if let Err(err) = bot
         .set_my_commands(dm_cmds)

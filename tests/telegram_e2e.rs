@@ -72,18 +72,20 @@ impl TestContext {
         ));
         cfg.storage.twemoji_base_url = mock.url().join("twemoji").unwrap().to_string();
 
+        let metrics = Arc::new(Metrics::default());
         let state = AppState {
             assets: AssetCache::new(
                 cfg.storage.cache_dir.clone(),
                 cfg.storage.twemoji_base_url.clone(),
                 http.clone(),
-            ),
+            )
+            .with_metrics(&metrics),
             cfg: Arc::new(cfg),
             db,
             llm_http: http.clone(),
             http,
             renderer: QuoteRenderer::new(1),
-            metrics: Default::default(),
+            metrics,
             bot_username: Arc::new("e2etestbot".to_owned()),
             bot_user_id: BOT_ID,
             llm_cooldowns: Cache::new(100),
@@ -240,9 +242,9 @@ fn assert_membership_lookup(mock: &MockTelegram, chat_id: i64, user_id: i64) {
     assert_eq!(request.fields["user_id"], user_id);
 }
 
-async fn chat_settings(pool: &PgPool, chat_id: i64) -> (bool, bool, bool, bool) {
+async fn chat_settings(pool: &PgPool, chat_id: i64) -> (bool, bool, bool, bool, bool) {
     sqlx::query_as(
-        "SELECT rating_enabled, gif_enabled, custom_rep_triggers, include_reply \
+        "SELECT rating_enabled, gif_enabled, custom_rep_triggers, include_reply, include_media \
          FROM chats JOIN quote_settings ON chat_id = scope_id WHERE chat_id = $1",
     )
     .bind(chat_id)
@@ -253,13 +255,26 @@ async fn chat_settings(pool: &PgPool, chat_id: i64) -> (bool, bool, bool, bool) 
 
 #[tokio::test]
 async fn observability_http_reports_liveness_and_readiness() {
-    let Some(ctx) = TestContext::new(&[], &[]).await else {
+    const USER: i64 = 880072;
+    let Some(ctx) = TestContext::new(&[USER], &[USER]).await else {
         return;
     };
     let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = reservation.local_addr().unwrap();
     drop(reservation);
-    let metrics = Arc::new(Metrics::default());
+    let metrics = Arc::clone(&ctx.state.metrics);
+    let known_chats = ctx.state.known_chats.clone();
+    metrics.set_runtime_probe(Arc::new(move || {
+        slovobot_pro::observability::RuntimeSnapshot {
+            known_chats: known_chats.entry_count() as usize,
+            ..Default::default()
+        }
+    }));
+    ctx.send(message(USER, 1, USER, "/help")).await;
+    let mut edited = message(USER, 1, USER, "edited");
+    edited["edit_date"] = json!(1_767_225_601);
+    ctx.edit(edited).await;
+    ctx.state.known_chats.run_pending_tasks();
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let server = tokio::spawn(run_http_server(
         address.to_string(),
@@ -339,10 +354,26 @@ async fn observability_http_reports_liveness_and_readiness() {
         "slovobot_telegram_api_429_total 0",
         "slovobot_telegram_api_network_errors_total 0",
         "slovobot_ready 1",
+        "slovobot_command_duration_ms_bucket{le=\"+Inf\"} 1",
+        "slovobot_db_ingest_duration_ms_bucket{le=\"+Inf\"} 2",
+        "slovobot_updates_by_kind_total{kind=\"message\"} 1",
+        "slovobot_updates_by_kind_total{kind=\"edited_message\"} 1",
+        "slovobot_commands_by_name_total{command=\"help\"} 1",
+        "slovobot_cache_entries{cache=\"known_chats\"} 1",
     ] {
         assert!(
             output.lines().any(|sample| sample == line),
             "missing {line}"
+        );
+    }
+    for family in [
+        "slovobot_uptime_seconds ",
+        "slovobot_build_info{version=",
+        "slovobot_db_pool_acquired ",
+    ] {
+        assert!(
+            output.lines().any(|sample| sample.starts_with(family)),
+            "missing {family}"
         );
     }
     assert_eq!(request(Method::POST, "/livez").await.0, 405);
@@ -398,7 +429,7 @@ async fn admin_commands_fail_closed_and_callbacks_are_chat_bound() {
         .await
         .unwrap();
 
-    let original = (true, true, false, false);
+    let original = (true, true, false, true, true);
     assert_eq!(chat_settings(ctx.pool(), GROUP).await, original);
     ctx.mock
         .set_response("getChatMember", member(NON_ADMIN, "member"));
@@ -537,7 +568,7 @@ async fn admin_commands_fail_closed_and_callbacks_are_chat_bound() {
     assert_membership_lookup(&ctx.mock, GROUP, ADMIN);
     assert_eq!(
         chat_settings(ctx.pool(), GROUP).await,
-        (false, true, false, false)
+        (false, true, false, true, true)
     );
     assert!(
         only_request(&ctx.mock, "sendMessage").fields["text"]
@@ -550,7 +581,7 @@ async fn admin_commands_fail_closed_and_callbacks_are_chat_bound() {
     assert_membership_lookup(&ctx.mock, GROUP, ADMIN);
     assert_eq!(
         chat_settings(ctx.pool(), GROUP).await,
-        (false, false, false, false)
+        (false, false, false, true, true)
     );
     assert_eq!(
         only_request(&ctx.mock, "sendMessage").fields["text"],
@@ -590,8 +621,131 @@ async fn admin_commands_fail_closed_and_callbacks_are_chat_bound() {
     assert_eq!(answer.fields["text"], "Сохранено");
     assert_eq!(
         chat_settings(ctx.pool(), GROUP).await,
-        (false, false, false, true)
+        (false, false, false, false, true)
     );
+}
+
+#[tokio::test]
+async fn quote_settings_menu_and_pack_emoji() {
+    const GROUP: i64 = -1008880161;
+    const FORUM: i64 = -1008880162;
+    const ADMIN: i64 = 880061;
+    let Some(ctx) = TestContext::new(&[GROUP, FORUM, ADMIN], &[ADMIN]).await else {
+        return;
+    };
+    ctx.mock
+        .set_response("getChatMember", member(ADMIN, "administrator"));
+
+    for scope in [ADMIN, GROUP, FORUM] {
+        let with_forum = |mut msg: Value| {
+            if scope == FORUM {
+                msg["chat"]["is_forum"] = json!(true);
+            }
+            msg
+        };
+        let panel = with_forum(message(scope, 40, BOT_ID, "Настройки цитат"));
+        ctx.mock.enqueue_ok("sendMessage", panel.clone());
+        ctx.send(with_forum(message(scope, 1, ADMIN, "/qsettings")))
+            .await;
+        assert_quote_settings_buttons(
+            &only_request(&ctx.mock, "sendMessage"),
+            scope,
+            scope == FORUM,
+        );
+        ctx.mock.take_requests();
+
+        ctx.callback(
+            "toggle",
+            ADMIN,
+            &format!("qset:{scope}:media"),
+            panel.clone(),
+        )
+        .await;
+        assert_quote_settings_buttons(
+            &only_request(&ctx.mock, "editMessageText"),
+            scope,
+            scope == FORUM,
+        );
+        ctx.mock.take_requests();
+
+        ctx.callback("stale", ADMIN, &format!("qset:{scope}:scale"), panel)
+            .await;
+        let answer = only_request(&ctx.mock, "answerCallbackQuery");
+        assert_eq!(answer.fields["text"], "Настройка масштаба отключена");
+        assert_eq!(answer.fields["show_alert"], true);
+        assert!(ctx.mock.requests("editMessageText").is_empty());
+        ctx.mock.take_requests();
+    }
+
+    let panel = message(GROUP, 41, BOT_ID, "Стикерпаки");
+    ctx.mock.enqueue_ok("sendMessage", panel.clone());
+    ctx.send(message(GROUP, 2, ADMIN, "/qpack")).await;
+    ctx.drain().await;
+    let data = format!("qpack:emoji:{GROUP}");
+    let button =
+        &only_request(&ctx.mock, "sendMessage").fields["reply_markup"]["inline_keyboard"][0][0];
+    assert_eq!(button["callback_data"], data);
+    assert_eq!(button["text"], "💟 Эмодзи пака (/qs): 💜");
+    ctx.mock.take_requests();
+
+    ctx.callback(
+        "wrong-chat",
+        ADMIN,
+        &format!("qpack:emoji:{FORUM}"),
+        panel.clone(),
+    )
+    .await;
+    assert_eq!(
+        only_request(&ctx.mock, "answerCallbackQuery").fields["show_alert"],
+        true
+    );
+    assert!(ctx.mock.requests("editMessageText").is_empty());
+    ctx.mock.take_requests();
+
+    ctx.callback("emoji", ADMIN, &data, panel).await;
+    let button =
+        &only_request(&ctx.mock, "editMessageText").fields["reply_markup"]["inline_keyboard"][0][0];
+    assert_eq!(button["text"], "💟 Эмодзи пака (/qs): 💬");
+    assert_eq!(
+        only_request(&ctx.mock, "answerCallbackQuery").fields["text"],
+        "Сохранено"
+    );
+    let emoji: String =
+        sqlx::query_scalar("SELECT sticker_emoji FROM quote_settings WHERE scope_id = $1")
+            .bind(GROUP)
+            .fetch_one(ctx.pool())
+            .await
+            .unwrap();
+    assert_eq!(emoji, "💬");
+}
+
+fn assert_quote_settings_buttons(request: &CapturedRequest, scope: i64, is_forum: bool) {
+    let mut expected = vec![
+        "fmt", "style", "bg", "partial", "reply", "media", "crop", "reset",
+    ];
+    if scope < 0 {
+        expected.push("role");
+    }
+    if is_forum {
+        expected.push("topic");
+    }
+    let prefix = format!("qset:{scope}:");
+    let mut actual: Vec<_> = request.fields["reply_markup"]["inline_keyboard"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|row| row.as_array().unwrap())
+        .map(|button| {
+            button["callback_data"]
+                .as_str()
+                .unwrap()
+                .strip_prefix(&prefix)
+                .unwrap()
+        })
+        .collect();
+    expected.sort_unstable();
+    actual.sort_unstable();
+    assert_eq!(actual, expected);
 }
 
 #[tokio::test]
@@ -660,11 +814,25 @@ fn sent_quote_sticker(mock: &MockTelegram, chat_id: i64) -> Vec<u8> {
     request.files.into_iter().next().unwrap().bytes
 }
 
+fn album_photo(chat_id: i64, id: i32, from: i64, album: &str) -> Value {
+    let mut msg = message(chat_id, id, from, "");
+    msg.as_object_mut().unwrap().remove("text");
+    msg["media_group_id"] = json!(album);
+    msg["photo"] = json!([{
+        "file_id": format!("photo_{id}"),
+        "file_unique_id": format!("unique_{id}"),
+        "width": 100,
+        "height": 100
+    }]);
+    msg["caption"] = json!("Album caption");
+    msg
+}
+
 #[tokio::test]
 async fn quote_rendering_and_forward_batch() {
     const GROUP: i64 = -1008880131;
     const USER: i64 = 880031;
-    let Some(ctx) = TestContext::new(&[GROUP, USER], &[USER]).await else {
+    let Some(mut ctx) = TestContext::new(&[GROUP, USER], &[USER]).await else {
         return;
     };
 
@@ -675,6 +843,8 @@ async fn quote_rendering_and_forward_batch() {
     ctx.drain().await;
     let before_edit = sent_quote_sticker(&ctx.mock, GROUP);
     let metrics = ctx.state.metrics.render_prometheus(ctx.pool());
+    assert!(metrics.contains("slovobot_command_duration_ms_count 1\n"));
+    assert!(metrics.contains("slovobot_commands_by_name_total{command=\"q\"} 1\n"));
     assert!(metrics.contains("slovobot_quote_render_duration_ms_bucket{le=\"+Inf\"} 1\n"));
     assert!(metrics.contains("slovobot_quote_render_duration_ms_count 1\n"));
     assert!(metrics.lines().any(|line| {
@@ -724,12 +894,51 @@ async fn quote_rendering_and_forward_batch() {
     );
     ctx.mock.take_requests();
 
-    for id in 10..=11 {
-        let mut forwarded = message(USER, id, USER, &format!("Forwarded message {id}"));
-        forwarded["forward_origin"] = json!({
-            "type": "user", "date": 1_700_000_000, "sender_user": user(USER)
-        });
-        ctx.send(forwarded).await;
+    let first = message(GROUP, 10, USER, "Before the album");
+    let last = message(GROUP, 14, USER, "After the album");
+    ctx.send(first.clone()).await;
+    for id in 11..=13 {
+        ctx.send(album_photo(GROUP, id, USER, "group-album")).await;
+    }
+    ctx.send(last.clone()).await;
+    ctx.send(message(GROUP, 15, USER, "Outside the quote"))
+        .await;
+    ctx.send(reply(message(GROUP, 50, USER, "/q 3 t"), first.clone()))
+        .await;
+    ctx.drain().await;
+    let forward = sent_quote_sticker(&ctx.mock, GROUP);
+    ctx.mock.take_requests();
+
+    ctx.send(reply(message(GROUP, 51, USER, "/q -3 t"), last))
+        .await;
+    ctx.drain().await;
+    assert_eq!(sent_quote_sticker(&ctx.mock, GROUP), forward);
+    ctx.mock.take_requests();
+
+    sqlx::query("DELETE FROM messages WHERE chat_id = $1 AND message_id = 10")
+        .bind(GROUP)
+        .execute(ctx.pool())
+        .await
+        .unwrap();
+    ctx.send(reply(message(GROUP, 52, USER, "/q 3 t"), first))
+        .await;
+    ctx.drain().await;
+    assert_eq!(sent_quote_sticker(&ctx.mock, GROUP), forward);
+    ctx.mock.take_requests();
+
+    Arc::make_mut(&mut ctx.state.cfg).quotes.max_messages = 2;
+    sqlx::query("INSERT INTO quote_settings (scope_id, include_media) VALUES ($1, FALSE)")
+        .bind(USER)
+        .execute(ctx.pool())
+        .await
+        .unwrap();
+    let forward_origin = json!({
+        "type": "user", "date": 1_700_000_000, "sender_user": user(USER)
+    });
+    for id in 20..=22 {
+        let mut photo = album_photo(USER, id, USER, "dm-album");
+        photo["forward_origin"] = forward_origin.clone();
+        ctx.send(photo).await;
     }
     assert!(ctx.mock.requests("sendSticker").is_empty());
     assert_eq!(
@@ -739,11 +948,44 @@ async fn quote_rendering_and_forward_batch() {
             .unwrap()
             .items
             .len(),
-        2
+        3
     );
-    slovobot_pro::bot::quote_handler::flush_all_dm_batches(&ctx.bot, &ctx.state).await;
-    ctx.drain().await;
+    let mut video_note = message(USER, 23, USER, "");
+    video_note.as_object_mut().unwrap().remove("text");
+    video_note["video_note"] = json!({
+        "file_id": "video-note",
+        "file_unique_id": "unique-video-note",
+        "length": 100,
+        "duration": 3,
+        "thumbnail": {
+            "file_id": "video-note-preview",
+            "file_unique_id": "unique-video-note-preview",
+            "width": 100,
+            "height": 100
+        }
+    });
+    video_note["forward_origin"] = forward_origin;
+    ctx.send(video_note).await;
+
+    let mut interleaved = album_photo(USER, 24, USER, "dm-album");
+    interleaved["forward_origin"] = json!({
+        "type": "user", "date": 1_700_000_000, "sender_user": user(USER)
+    });
+    ctx.send(interleaved).await;
+    assert_eq!(
+        ctx.state
+            .dm_forward_batches
+            .get(&(USER, USER))
+            .unwrap()
+            .items
+            .len(),
+        5
+    );
+    tokio::time::timeout(Duration::from_secs(8), ctx.drain())
+        .await
+        .expect("DM batch must flush at the six-second ceiling despite the longer debounce");
     sent_quote_sticker(&ctx.mock, USER);
+    assert!(ctx.mock.requests("getFile").is_empty());
     assert!(ctx.state.dm_forward_batches.is_empty());
 }
 
@@ -899,7 +1141,7 @@ async fn group_sticker_pack_lifecycle() {
 }
 
 async fn reputation_balance(pool: &PgPool, chat_id: i64, user_id: i64) -> i64 {
-    sqlx::query_scalar("SELECT balance FROM rep_balances WHERE chat_id = $1 AND user_id = $2")
+    sqlx::query_scalar("SELECT COALESCE((SELECT balance FROM rep_balances WHERE chat_id = $1 AND user_id = $2), 0)")
         .bind(chat_id)
         .bind(user_id)
         .fetch_one(pool)
@@ -928,6 +1170,12 @@ async fn reputation_media_toxic_and_edited_nofuck() {
     };
     let original = alice_message(1, "Привет");
     ctx.send(original.clone()).await;
+    for (id, input) in [(31, "молодец"), (32, "👍"), (33, "кринж")] {
+        ctx.send(reply(message(CHAT, id, BOB, input), original.clone()))
+            .await;
+    }
+    assert!(ctx.mock.requests("sendMessage").is_empty());
+    assert_eq!(reputation_balance(ctx.pool(), CHAT, ALICE).await, 0);
     ctx.send(reply(message(CHAT, 2, BOB, "+"), original.clone()))
         .await;
     let notification = only_request(&ctx.mock, "sendMessage");
@@ -1109,4 +1357,124 @@ async fn reputation_media_toxic_and_edited_nofuck() {
     .await
     .unwrap();
     assert_eq!(challenge, (false, 1));
+}
+
+#[tokio::test]
+async fn otlp_exports_correlated_spans_without_private_fields() {
+    use slovobot_pro::observability::otel::{OtelConfig, OtelLayer};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tracing::instrument::WithSubscriber;
+    use tracing_subscriber::prelude::*;
+
+    const GROUP: i64 = -1008880171;
+    const USER: i64 = 880071;
+    let Some(ctx) = TestContext::new(&[GROUP], &[USER]).await else {
+        return;
+    };
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (finished, mut finish) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let mut spans = Vec::new();
+        loop {
+            let (mut socket, _) = tokio::select! {
+                _ = &mut finish => break,
+                connection = listener.accept() => connection.unwrap(),
+            };
+            let mut bytes = Vec::new();
+            let mut chunk = [0; 4096];
+            let (header_end, length) = loop {
+                let count = socket.read(&mut chunk).await.unwrap();
+                assert_ne!(count, 0);
+                bytes.extend_from_slice(&chunk[..count]);
+                if let Some(end) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let headers = std::str::from_utf8(&bytes[..end]).unwrap();
+                    assert!(headers.starts_with("POST /v1/traces "));
+                    let length = headers
+                        .lines()
+                        .find_map(|line| {
+                            let (key, value) = line.split_once(':')?;
+                            key.eq_ignore_ascii_case("content-length")
+                                .then(|| value.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap();
+                    break (end + 4, length);
+                }
+            };
+            while bytes.len() < header_end + length {
+                let count = socket.read(&mut chunk).await.unwrap();
+                assert_ne!(count, 0);
+                bytes.extend_from_slice(&chunk[..count]);
+            }
+            let body: serde_json::Value =
+                serde_json::from_slice(&bytes[header_end..header_end + length]).unwrap();
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await
+                .unwrap();
+            let batch = body["resourceSpans"][0]["scopeSpans"][0]["spans"]
+                .as_array()
+                .unwrap();
+            assert_eq!(
+                body["resourceSpans"][0]["resource"]["attributes"][0]["value"]["stringValue"],
+                "test"
+            );
+            spans.extend(batch.iter().cloned());
+        }
+        spans
+    });
+    let config = OtelConfig::new(format!("http://{address}"), "test".into(), None);
+    let (layer, handle) = OtelLayer::new(config, Arc::clone(&ctx.state.metrics)).unwrap();
+    // Keep callsite interest scoped while other tests use the same commands without tracing.
+    let _untraced = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let subscriber = tracing_subscriber::registry().with(layer);
+    async {
+        let source = message(GROUP, 17, USER, "private text");
+        ctx.send(source.clone()).await;
+        ctx.send(reply(message(GROUP, 18, USER, "/q"), source))
+            .await;
+        ctx.drain().await;
+    }
+    .with_subscriber(subscriber)
+    .await;
+    sent_quote_sticker(&ctx.mock, GROUP);
+    handle.shutdown(Duration::from_secs(2)).await;
+    finished.send(()).unwrap();
+    let spans = tokio::time::timeout(Duration::from_secs(3), server)
+        .await
+        .unwrap()
+        .unwrap();
+    let command = spans
+        .iter()
+        .find(|s| s["name"] == "tg.command")
+        .unwrap_or_else(|| panic!("missing tg.command in {spans:?}"));
+    let quote = spans
+        .iter()
+        .find(|s| s["name"] == "quote.render")
+        .unwrap_or_else(|| panic!("missing quote.render in {spans:?}"));
+    assert!(
+        command["attributes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|attr| {
+                attr["key"] == "slovobot.offloaded" && attr["value"]["boolValue"] == true
+            })
+    );
+    assert!(
+        spans.iter().any(|span| {
+            span["name"] == "tg.update" && span["spanId"] == command["parentSpanId"]
+        }),
+        "missing update parent in {spans:?}"
+    );
+    assert!(spans.iter().any(|span| span["name"] == "db.ingest"));
+    assert_eq!(command["traceId"], quote["traceId"]);
+    assert_eq!(command["spanId"], quote["parentSpanId"]);
+    assert_eq!(command["traceId"].as_str().unwrap().len(), 32);
+    assert_eq!(quote["spanId"].as_str().unwrap().len(), 16);
+    let serialized = Value::Array(spans).to_string();
+    assert!(!serialized.contains("private text"));
+    assert!(!serialized.contains("chat_id"));
+    assert!(!serialized.contains("user_id"));
 }

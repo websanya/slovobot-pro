@@ -1,7 +1,8 @@
 use crate::db::quotes::QuoteSettings;
 use crate::render::{QuoteBackdrop, QuoteBubbleStyle};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
 pub enum BotCommand {
     Start,
     Help,
@@ -9,7 +10,6 @@ pub enum BotCommand {
     Stat,
     Me,
     Top,
-    HotThreads,
     Toxic,
     NofuckChallenge,
     Rating,
@@ -23,7 +23,6 @@ pub enum BotCommand {
     GifOff,
     Sfi,
     Sif,
-    Rule,
     Quote,
     QuoteSave,
     QuoteDelete,
@@ -33,13 +32,75 @@ pub enum BotCommand {
     QuoteSettings,
 }
 
+impl BotCommand {
+    pub const ALL: [Self; 26] = [
+        Self::Start,
+        Self::Help,
+        Self::Commands,
+        Self::Stat,
+        Self::Me,
+        Self::Top,
+        Self::Toxic,
+        Self::NofuckChallenge,
+        Self::Rating,
+        Self::RatingCommands,
+        Self::RatingSwitch,
+        Self::RatingMute,
+        Self::Anek,
+        Self::AiAnek,
+        Self::Gif,
+        Self::Gfi,
+        Self::GifOff,
+        Self::Sfi,
+        Self::Sif,
+        Self::Quote,
+        Self::QuoteSave,
+        Self::QuoteDelete,
+        Self::QuotePack,
+        Self::QuotePosition,
+        Self::QuoteTop,
+        Self::QuoteSettings,
+    ];
+
+    pub fn metric_name(&self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Help => "help",
+            Self::Commands => "commands",
+            Self::Stat => "stat",
+            Self::Me => "me",
+            Self::Top => "top",
+            Self::Toxic => "toxic",
+            Self::NofuckChallenge => "nofuck_challenge",
+            Self::Rating => "rating",
+            Self::RatingCommands => "rating_commands",
+            Self::RatingSwitch => "rating_switch",
+            Self::RatingMute => "rating_mute",
+            Self::Anek => "anek",
+            Self::AiAnek => "ia",
+            Self::Gif => "gif",
+            Self::Gfi => "gfi",
+            Self::GifOff => "gif_off",
+            Self::Sfi => "sfi",
+            Self::Sif => "sif",
+            Self::Quote => "q",
+            Self::QuoteSave => "qs",
+            Self::QuoteDelete => "qd",
+            Self::QuotePack => "qpack",
+            Self::QuotePosition => "qpos",
+            Self::QuoteTop => "qtop",
+            Self::QuoteSettings => "qsettings",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedCommand {
     pub kind: BotCommand,
     pub args: String,
 }
 
-/// Unified command parser supporting ASCII, Cyrillic (/анек, /иа), and emoji (/🔥) commands,
+/// Unified command parser supporting ASCII and Cyrillic (/анек, /иа) commands,
 /// plus optional `@bot_username` suffix filtering.
 pub fn parse_command(text: &str, bot_username: &str) -> Option<ParsedCommand> {
     let trimmed = text.trim();
@@ -72,7 +133,6 @@ pub fn parse_command(text: &str, bot_username: &str) -> Option<ParsedCommand> {
         "stat" => BotCommand::Stat,
         "me" => BotCommand::Me,
         "top" => BotCommand::Top,
-        "🔥" | "hot" => BotCommand::HotThreads,
         "toxic" => BotCommand::Toxic,
         "nofuck_challenge" => BotCommand::NofuckChallenge,
         "rating" => BotCommand::Rating,
@@ -88,7 +148,6 @@ pub fn parse_command(text: &str, bot_username: &str) -> Option<ParsedCommand> {
         "gif_off" => BotCommand::GifOff,
         "sfi" => BotCommand::Sfi,
         "sif" => BotCommand::Sif,
-        "rule" => BotCommand::Rule,
         "q" => BotCommand::Quote,
         "qs" => BotCommand::QuoteSave,
         "qd" => BotCommand::QuoteDelete,
@@ -121,12 +180,11 @@ pub struct QuoteFlags {
     pub output_mode: QuoteFlagOutput,
     pub style: QuoteBubbleStyle,
     pub backdrop: QuoteBackdrop,
-    pub scale: f32,
 }
 
 /// Parse `/q` command flags:
 /// - `N` / `-N` (multi-message forward/backward)
-/// - `r` / `reply`
+/// - `r` / `reply` or `nr` / `noreply` / `no_reply`
 /// - `m` / `media`
 /// - `t` / `text` (text only, force disable media)
 /// - `c` / `crop`
@@ -136,8 +194,7 @@ pub struct QuoteFlags {
 /// - `webp` / `sticker` (force WebP sticker)
 /// - `glass` / `classic` (bubble style override)
 /// - `aurora` / `mesh` / `doodle` (backdrop override)
-/// - `s<float>` (scale factor 1.0..=4.0)
-/// - Compact combinations like `rp`, `mr`, `rmc`, `rt`, `is`
+/// - Compact combinations like `rp`, `rmc`, `is`, `nrt`
 pub fn parse_quote_flags(args: &str, defaults: &QuoteSettings, max_messages: usize) -> QuoteFlags {
     let default_output = if defaults.output_format.eq_ignore_ascii_case("png") {
         QuoteFlagOutput::PngDocument
@@ -158,7 +215,6 @@ pub fn parse_quote_flags(args: &str, defaults: &QuoteSettings, max_messages: usi
         output_mode: default_output,
         style: QuoteBubbleStyle::from_db(&defaults.bubble_style),
         backdrop: QuoteBackdrop::from_db(&defaults.backdrop_style),
-        scale: defaults.scale.clamp(1.0, 4.0),
     };
 
     let max_n = (max_messages as i32).max(1);
@@ -174,16 +230,9 @@ pub fn parse_quote_flags(args: &str, defaults: &QuoteSettings, max_messages: usi
             flags.count = n.clamp(-max_n, max_n);
             continue;
         }
-        if let Some(rest) = tok.strip_prefix('s')
-            && !rest.is_empty()
-            && let Ok(sc) = rest.parse::<f32>()
-            && sc.is_finite()
-        {
-            flags.scale = sc.clamp(1.0, 4.0);
-            continue;
-        }
         match tok.as_str() {
             "r" | "reply" => flags.include_reply = true,
+            "nr" | "noreply" | "no_reply" => flags.include_reply = false,
             "m" | "media" => {
                 flags.include_media = true;
                 flags.text_only = false;
@@ -208,13 +257,17 @@ pub fn parse_quote_flags(args: &str, defaults: &QuoteSettings, max_messages: usi
             "mesh" => flags.backdrop = QuoteBackdrop::Mesh,
             "doodle" => flags.backdrop = QuoteBackdrop::Doodle,
             other => {
+                let compact = other.strip_prefix("nr").unwrap_or(other);
                 if other.len() >= 2
                     && other.len() <= 6
-                    && other
+                    && compact
                         .chars()
                         .all(|c| matches!(c, 'r' | 'm' | 'c' | 'p' | 'i' | 't' | 's'))
                 {
-                    for c in other.chars() {
+                    if compact.len() != other.len() {
+                        flags.include_reply = false;
+                    }
+                    for c in compact.chars() {
                         match c {
                             'r' => flags.include_reply = true,
                             'm' => {
@@ -253,21 +306,20 @@ pub fn parse_batch_count(args: &str) -> i64 {
         .unwrap_or(1)
 }
 
-pub fn group_commands_text(rule_enabled: bool) -> String {
-    let rule_line = if rule_enabled {
-        "\n/rule — аудиовыпуск «Говорим по-русски» (в ЛС)"
-    } else {
-        ""
-    };
+pub const QUOTE_EXAMPLES: &str = "<code>/q</code> делает цитату из сообщения.\n\
+    <code>/q 3</code> берет три сообщения, <code>/q -3</code> берет их в обратном направлении.\n\
+    <code>/q t</code> оставляет текст, <code>/q nr</code> скрывает исходный ответ.\n\
+    <code>/q s</code> делает Stories, <code>/q i</code> отправляет фото на фоне, <code>/q p</code> отправляет PNG.";
+
+pub fn group_commands_text() -> String {
     format!(
         "<b>В чате доступны следующие команды 📋</b>\n\n\
          <b>Статистика и история</b>\n\
          /stat — общая статистика чата\n\
          /me — моя активность и лексикон в чате\n\
-         /top — топ-100 самых частых слов чата\n\
-         /🔥 — самые обсуждаемые треды за последние 24 часа\n\n\
+         /top — топ-100 самых частых слов чата\n\n\
          <b>Репутация</b>\n\
-         Ответьте на сообщение участника: + / 👍 — повысить, - / 👎 — понизить; число от -10 до 10 (за минусование списывается своя репутация, кулдаун растет от шага).\n\
+         Ответьте на сообщение участника: + повысить, - понизить, число от -10 до 10. Дополнительные слова и эмодзи администраторы настраивают через /rating_commands. За минусование списывается своя репутация, кулдаун растет от шага.\n\
          /rating — рейтинг участников чата\n\
          /rating_switch — вкл/выкл уведомления о репутации (админ)\n\
          /rating_commands — посмотреть/настроить слова и эмодзи рейтинга\n\
@@ -276,7 +328,7 @@ pub fn group_commands_text(rule_enabled: bool) -> String {
          /toxic — кто сейчас токсик чата (ответьте «Токсик» на сообщение, чтобы передать корону; есть шанс осечки, заражения и 1% сбить корону)\n\
          /nofuck_challenge — вызов «Без мата» и таблица рекордов чата\n\n\
          <b>Цитаты и стикерпаки (QuotLy)</b>\n\
-         /q — сделать цитату в стиле glass (флаги: <code>N</code> / <code>-N</code>, <code>r</code> ответ, <code>m</code> медиа, <code>t</code> только текст, <code>c</code> обрезка, <code>p</code> PNG, <code>i</code> фото на фоне, <code>s</code> 9:16 Stories, <code>s2.5</code> масштаб; поддерживается частичное цитирование в рамке)\n\
+         {QUOTE_EXAMPLES}\n\
          /qtop [7d|30d|pack|packs] — топ самых используемых стикеров группы\n\
          /qs [эмодзи] — сохранить стикер, фото или цитату в стикерпак чата (админ)\n\
          /qd — удалить стикер из пака чата (админ)\n\
@@ -287,26 +339,20 @@ pub fn group_commands_text(rule_enabled: bool) -> String {
          /anek | /анек — анекдот с anekdot.ru\n\
          /ia [тема] | /иа [тема] — анекдот от нейросети\n\
          /gif [1-12] — одобренная гифка; /gfi [1-12] — непросмотренная; /gif_off — вкл/выкл гифки (админ); оценка ответом «+» / «-»\n\
-         /sfi [1-12] — неоцененный стикер; /sif [1-12] — частый стикер{rule_line}"
+         /sfi [1-12] — неоцененный стикер; /sif [1-12] — частый стикер"
     )
 }
 
-pub fn dm_commands_text(rule_enabled: bool) -> String {
-    let rule_line = if rule_enabled {
-        "\n/rule — аудиовыпуск «Говорим по-русски»"
-    } else {
-        ""
-    };
-    format!(
-        "<b>Команды в личном диалоге 📋</b>\n\n\
+pub fn dm_commands_text() -> String {
+    "<b>Команды в личном диалоге 📋</b>\n\n\
          /me — моя глобальная статистика по всем общим чатам\n\
          /top — топ-100 самых используемых вами слов\n\
          /anek | /анек — анекдот с anekdot.ru\n\
          /ia [тема] | /иа [тема] — анекдот от нейросети\n\
-         /qsettings — личные настройки цитат{rule_line}\n\n\
+         /qsettings — личные настройки цитат\n\n\
          <b>Цитаты в ЛС:</b> просто перешлите одно или несколько сообщений — я склею их в стикер-цитату 💬\n\
-         Добавьте меня в группу для статистики, репутации, токсика, тредов /🔥, пула гифок и стикерпака цитат!"
-    )
+         Добавьте меня в группу для статистики, репутации, токсика, пула гифок и стикерпака цитат!"
+        .to_owned()
 }
 
 #[cfg(test)]
@@ -329,13 +375,9 @@ mod tests {
                 args: "про Rust и кота".into()
             })
         );
-        assert_eq!(
-            parse_command("/🔥", "mybot"),
-            Some(ParsedCommand {
-                kind: BotCommand::HotThreads,
-                args: String::new()
-            })
-        );
+        assert!(parse_command("/🔥", "mybot").is_none());
+        assert!(parse_command("/hot", "mybot").is_none());
+        assert!(parse_command("/rule", "mybot").is_none());
         assert_eq!(
             parse_command("/stat@mybot", "mybot"),
             Some(ParsedCommand {
@@ -363,13 +405,12 @@ mod tests {
     #[test]
     fn parses_quote_flags_and_combos() {
         let defaults = QuoteSettings::default_for(1, 2.0);
-        let f = parse_quote_flags("-3 rmc p s3.2", &defaults, 10);
+        let f = parse_quote_flags("-3 rmc p", &defaults, 10);
         assert_eq!(f.count, -3);
         assert!(f.include_reply);
         assert!(f.include_media);
         assert!(f.smart_crop);
         assert_eq!(f.output_mode, QuoteFlagOutput::PngDocument);
-        assert!((f.scale - 3.2).abs() < 0.01);
 
         let text_story = parse_quote_flags("t s mesh", &defaults, 10);
         assert!(text_story.text_only);
@@ -381,8 +422,26 @@ mod tests {
         assert_eq!(img_classic.output_mode, QuoteFlagOutput::BackdropPhoto);
         assert_eq!(img_classic.style, QuoteBubbleStyle::Classic);
 
-        let clamped = parse_quote_flags("99 s99", &defaults, 10);
+        let clamped = parse_quote_flags("99 s2.5", &defaults, 10);
         assert_eq!(clamped.count, 10);
-        assert!((clamped.scale - 4.0).abs() < 0.01);
+        assert_eq!(clamped.output_mode, QuoteFlagOutput::Sticker);
+        assert!(clamped.include_reply);
+        assert!(clamped.include_media);
+
+        for arg in ["nr", "noreply", "no_reply"] {
+            assert!(!parse_quote_flags(arg, &defaults, 10).include_reply);
+        }
+        let no_reply_text = parse_quote_flags("nrt", &defaults, 10);
+        assert!(!no_reply_text.include_reply);
+        assert!(no_reply_text.text_only);
+        for (arg, output) in [
+            ("nrp", QuoteFlagOutput::PngDocument),
+            ("nri", QuoteFlagOutput::BackdropPhoto),
+            ("nrs", QuoteFlagOutput::StoryPhoto),
+        ] {
+            let flags = parse_quote_flags(arg, &defaults, 10);
+            assert!(!flags.include_reply);
+            assert_eq!(flags.output_mode, output);
+        }
     }
 }

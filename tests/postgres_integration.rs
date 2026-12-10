@@ -21,7 +21,7 @@ use slovobot_pro::db::quotes::{self, LinkPackOutcome, QuoteSettings};
 use slovobot_pro::db::rep::{self, RepChangeOutcome, TriggerEditOp};
 use slovobot_pro::db::stats::{self as db_stats, CounterIncrement};
 use slovobot_pro::db::toxic::{self, PassiveToxicOutcome, ToxicNominationOutcome};
-use slovobot_pro::features::stats::compute_hot_threads_24h;
+use slovobot_pro::features::reputation::match_rep_trigger;
 use slovobot_pro::features::text::tokenize_words;
 use slovobot_pro::render::{QuoteEntity, QuoteEntityKind, QuoteRenderer, assets::AssetCache};
 
@@ -155,7 +155,7 @@ async fn full_postgres_integration_suite() {
         .await
         .unwrap();
 
-    // 2. Indefinite message archive + Forum topic guard for /🔥 + /q N & /q -N
+    // 2. Indefinite message archive and Forum topic isolation for /q N and /q -N
     let now = Utc::now();
     let topic_id = 4349;
     let msgs = [
@@ -273,17 +273,6 @@ async fn full_postgres_integration_suite() {
         "Forum General topic /q N must not leak named-topic messages"
     );
 
-    let hot = compute_hot_threads_24h(pool, chat_id, now, 10)
-        .await
-        .unwrap();
-    assert_eq!(
-        hot.len(),
-        1,
-        "Forum implicit topic pointer must not create fake thread"
-    );
-    assert_eq!(hot[0].root_message_id, 100);
-    assert_eq!(hot[0].reply_count, 2);
-
     // 2b. Single-RTT atomic idempotent ingestion (duplicate redelivery must not double-count!)
     let (idem_tokens, idem_wc) = tokenize_words("идемпотентность postgres девятнадцать", 4);
     let idem_inc = CounterIncrement {
@@ -385,6 +374,20 @@ async fn full_postgres_integration_suite() {
     assert_eq!(alice_me.top_words[0].cnt, 8);
 
     // 4. Reputation: +5, progressive cooldown, negative self-cost (-3 costs bob -3!), custom triggers
+    let defaults = rep::get_chat_triggers(pool, chat_id).await.unwrap();
+    assert_eq!(defaults.pos_words, ["+"]);
+    assert_eq!(defaults.neg_words, ["-"]);
+    assert!(defaults.pos_emojis.is_empty());
+    assert!(defaults.neg_emojis.is_empty());
+    for (input, delta) in [("+", 1), ("-", -1), ("+10", 10), ("-10", -10)] {
+        assert_eq!(
+            match_rep_trigger(input, &defaults, 10).map(|m| m.0),
+            Some(delta)
+        );
+    }
+    for input in ["молодец", "👍", "кринж"] {
+        assert!(match_rep_trigger(input, &defaults, 10).is_none());
+    }
     let rep_cfg = ReputationConfig::default();
     let res1 = rep::apply_reputation_change(pool, chat_id, alice, bob, 200, 5, "5", &rep_cfg, now)
         .await
@@ -442,7 +445,30 @@ async fn full_postgres_integration_suite() {
     )
     .await
     .unwrap();
-    assert!(triggers.pos_words.iter().any(|w| w == "легенда"));
+    assert_eq!(triggers.pos_words, ["+", "легенда"]);
+    let triggers = rep::edit_chat_triggers(
+        pool,
+        chat_id,
+        true,
+        1,
+        TriggerEditOp::Add,
+        &["👍".to_owned()],
+    )
+    .await
+    .unwrap();
+    assert_eq!(triggers.pos_emojis, ["👍"]);
+    assert_eq!(match_rep_trigger("👍", &triggers, 10).map(|m| m.0), Some(1));
+
+    let custom: bool =
+        sqlx::query_scalar("SELECT custom_rep_triggers FROM chats WHERE chat_id = $1")
+            .bind(chat_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert!(custom);
+    let other = rep::get_chat_triggers(pool, chat_id - 1).await.unwrap();
+    assert!(match_rep_trigger("👍", &other, 10).is_none());
+    assert!(match_rep_trigger("легенда", &other, 10).is_none());
 
     // 5. Toxic hidden mechanics: assign, guard, backfire, contagion, 1% knockoff
     let toxic_cfg = ToxicConfig::default();
@@ -630,7 +656,8 @@ async fn full_postgres_integration_suite() {
 
     // 8. Quote settings persistence (including glass, backdrop, partial quote mode, topic badge)
     let mut qs = QuoteSettings::default_for(chat_id, 2.0);
-    qs.include_reply = true;
+    assert!(qs.include_reply && qs.include_media);
+    qs.output_format = "img".to_owned();
     qs.smart_crop = true;
     qs.bubble_style = "classic".to_owned();
     qs.backdrop_style = "doodle".to_owned();
@@ -640,7 +667,8 @@ async fn full_postgres_integration_suite() {
     let loaded_qs = quotes::get_or_default_settings(pool, chat_id, 2.0)
         .await
         .unwrap();
-    assert!(loaded_qs.include_reply);
+    assert!(loaded_qs.include_reply && loaded_qs.include_media);
+    assert_eq!(loaded_qs.output_format, "img");
     assert!(loaded_qs.smart_crop);
     assert_eq!(loaded_qs.bubble_style, "classic");
     assert_eq!(loaded_qs.backdrop_style, "doodle");
@@ -662,7 +690,8 @@ async fn full_postgres_integration_suite() {
         Some("Rust и Postgres")
     );
 
-    for i in 0..3i32 {
+    for i in 0..5i32 {
+        let is_photo = i < 3;
         archive::insert_message(
             pool,
             &NewMessage {
@@ -677,13 +706,13 @@ async fn full_postgres_integration_suite() {
                 text: if i == 0 {
                     Some("Альбом с митапа")
                 } else {
-                    None
+                    (!is_photo).then_some("Текст после альбома")
                 },
                 entities: None,
-                media_type: "photo",
-                file_id: Some(&format!("album_fid_{i}")),
-                file_unique_id: Some(&format!("album_uniq_{i}")),
-                media_group_id: Some("mg_test_001"),
+                media_type: if is_photo { "photo" } else { "text" },
+                file_id: is_photo.then_some("album_fid"),
+                file_unique_id: is_photo.then_some("album_uniq"),
+                media_group_id: Some(if is_photo { "mg_test_001" } else { "" }),
                 special_payload: None,
                 is_topic_message: true,
                 created_at: now,
@@ -698,6 +727,19 @@ async fn full_postgres_integration_suite() {
     assert_eq!(album_rows.len(), 3);
     assert_eq!(album_rows[0].message_id, 900);
     assert_eq!(album_rows[0].text.as_deref(), Some("Альбом с митапа"));
+
+    let forward = archive::get_messages_forward(pool, chat_id, 900, true, Some(topic_id), 3)
+        .await
+        .unwrap();
+    let backward = archive::get_messages_backward(pool, chat_id, 904, true, Some(topic_id), 3)
+        .await
+        .unwrap();
+    for rows in [forward, backward] {
+        assert_eq!(
+            rows.iter().map(|m| m.message_id).collect::<Vec<_>>(),
+            [900, 901, 902, 903, 904]
+        );
+    }
 
     // Link existing bot-created pack to chat_id, then verify cross-chat theft protection
     let linked = quotes::link_existing_pack(

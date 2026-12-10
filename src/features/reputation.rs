@@ -162,6 +162,13 @@ fn parse_op(s: &str) -> Option<TriggerEditOp> {
 }
 
 pub fn format_triggers_message(triggers: &ChatRepTriggers, updated_banner: bool) -> String {
+    let display = |items: &[String]| {
+        if items.is_empty() {
+            "—".to_owned()
+        } else {
+            items.join(", ")
+        }
+    };
     let prefix = if updated_banner {
         "Настройки рейтинга обновлены.\n\n"
     } else {
@@ -179,10 +186,10 @@ pub fn format_triggers_message(triggers: &ChatRepTriggers, updated_banner: bool)
          /rating_commands emoji + set 👍, 🔥\n\
          /rating_commands emoji - remove 👎\n\
          /rating_commands reset +|-",
-        triggers.pos_words.join(", "),
-        triggers.pos_emojis.join(", "),
-        triggers.neg_words.join(", "),
-        triggers.neg_emojis.join(", "),
+        display(&triggers.pos_words),
+        display(&triggers.pos_emojis),
+        display(&triggers.neg_words),
+        display(&triggers.neg_emojis),
     )
 }
 
@@ -273,7 +280,8 @@ pub fn format_rep_outcome(
 
 pub fn format_leaderboard(chat_title: &str, entries: &[RatingEntry]) -> String {
     if entries.is_empty() {
-        return "Рейтинг чата пока пуст. Ответьте «+» или «👍» на сообщение участника!".to_owned();
+        return "Рейтинг чата пока пуст. Ответьте «+» или числом на сообщение участника!"
+            .to_owned();
     }
     let mut out = format!("<b>Рейтинг {}</b>\n\n", escape_html(chat_title));
     for (idx, e) in entries.iter().enumerate() {

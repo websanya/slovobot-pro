@@ -10,8 +10,10 @@ use std::sync::Arc;
 use image::RgbaImage;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
+use tracing::{Instrument, Span, field, info_span};
 
 use crate::error::{AppError, AppResult};
+use crate::observability::record_span_error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum QuoteBubbleStyle {
@@ -250,6 +252,33 @@ impl QuoteRenderer {
     }
 
     pub async fn render(&self, job: QuoteRenderJob) -> AppResult<RenderedQuote> {
+        let format = match job.output_format {
+            QuoteOutputFormat::WebpSticker { .. } => "webp",
+            QuoteOutputFormat::PngImage => "png",
+            QuoteOutputFormat::BackdropPhoto { .. } => "img",
+            QuoteOutputFormat::StoryPhoto { .. } => "stories",
+        };
+        let span = info_span!(
+            "quote.render",
+            otel.kind = "internal",
+            quotly.bubbles = job.messages.len(),
+            quotly.output_format = format,
+            quotly.style = job.style.as_db(),
+            quotly.smart_crop = job.smart_crop,
+            error.kind = field::Empty,
+        );
+        async {
+            let result = self.render_in_worker(job).await;
+            if let Err(err) = &result {
+                record_span_error(err);
+            }
+            result
+        }
+        .instrument(span)
+        .await
+    }
+
+    async fn render_in_worker(&self, job: QuoteRenderJob) -> AppResult<RenderedQuote> {
         let _permit = self
             .semaphore
             .clone()
@@ -257,7 +286,8 @@ impl QuoteRenderer {
             .await
             .map_err(|err| AppError::Render(format!("render semaphore closed: {err}")))?;
 
-        tokio::task::spawn_blocking(move || render_sync(&job))
+        let span = Span::current();
+        tokio::task::spawn_blocking(move || span.in_scope(|| render_sync(&job)))
             .await
             .map_err(|err| AppError::Render(format!("render worker panicked: {err}")))?
     }

@@ -2,7 +2,9 @@ use teloxide::payloads::{AnswerCallbackQuerySetters, EditMessageTextSetters, Sen
 use teloxide::prelude::*;
 use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, ParseMode};
 
-use crate::bot::telegram::{is_chat_admin, is_message_from_chat_admin, send_html};
+use crate::bot::telegram::{
+    is_chat_admin, is_forum_chat, is_group_chat, is_message_from_chat_admin, send_html,
+};
 use crate::bot::{AppBot, AppState};
 use crate::db::quotes::{self, QuoteSettings};
 use crate::error::AppResult;
@@ -33,7 +35,11 @@ pub async fn handle_qsettings_command(
     let settings =
         quotes::get_or_default_settings(state.db.pool(), chat_id.0, state.cfg.quotes.default_scale)
             .await?;
-    let (text, kb) = render_qsettings_ui(&settings);
+    let (text, kb) = render_qsettings_ui(
+        &settings,
+        is_group_chat(&msg.chat),
+        is_forum_chat(&msg.chat),
+    );
 
     let mut req = bot
         .send_message(chat_id, text)
@@ -45,7 +51,11 @@ pub async fn handle_qsettings_command(
     if let Err(err) = req.await {
         if thread_id.is_some() && crate::bot::telegram::is_thread_not_found(&err) {
             state.metrics.record_telegram_error(&err);
-            let (text2, kb2) = render_qsettings_ui(&settings);
+            let (text2, kb2) = render_qsettings_ui(
+                &settings,
+                is_group_chat(&msg.chat),
+                is_forum_chat(&msg.chat),
+            );
             bot.send_message(chat_id, text2)
                 .parse_mode(ParseMode::Html)
                 .reply_markup(kb2)
@@ -108,6 +118,16 @@ pub async fn handle_qsettings_callback(
         return Ok(());
     }
 
+    if action == "scale" {
+        let _ = bot
+            .answer_callback_query(q.id.clone())
+            .text("Настройка масштаба отключена")
+            .show_alert(true)
+            .await
+            .inspect_err(|err| state.metrics.record_telegram_error(err));
+        return Ok(());
+    }
+
     let mut settings =
         quotes::get_or_default_settings(state.db.pool(), scope_id, state.cfg.quotes.default_scale)
             .await?;
@@ -146,24 +166,7 @@ pub async fn handle_qsettings_callback(
         "media" => settings.include_media = !settings.include_media,
         "crop" => settings.smart_crop = !settings.smart_crop,
         "role" => settings.show_role_badge = !settings.show_role_badge,
-        "scale" => {
-            settings.scale = if settings.scale < 1.5 {
-                2.0
-            } else if settings.scale < 2.5 {
-                3.0
-            } else {
-                1.0
-            };
-        }
-        "emoji" => {
-            const EMOJIS: &[&str] = &["💜", "💬", "🔥", "😂", "⭐", "🗿"];
-            let idx = EMOJIS
-                .iter()
-                .position(|&e| e == settings.sticker_emoji)
-                .map(|i| (i + 1) % EMOJIS.len())
-                .unwrap_or(0);
-            settings.sticker_emoji = EMOJIS[idx].to_owned();
-        }
+        "emoji" if scope_id < 0 => cycle_pack_emoji(&mut settings),
         "reset" => {
             settings = QuoteSettings::default_for(scope_id, state.cfg.quotes.default_scale);
         }
@@ -171,16 +174,18 @@ pub async fn handle_qsettings_callback(
     }
 
     quotes::upsert_settings(state.db.pool(), &settings).await?;
-    let (text, kb) = render_qsettings_ui(&settings);
+    let (text, kb) = render_qsettings_ui(
+        &settings,
+        is_group_chat(&msg.chat),
+        is_forum_chat(&msg.chat),
+    );
 
-    if let Some(msg) = q.regular_message() {
-        let _ = bot
-            .edit_message_text(msg.chat.id, msg.id, text)
-            .parse_mode(ParseMode::Html)
-            .reply_markup(kb)
-            .await
-            .inspect_err(|err| state.metrics.record_telegram_error(err));
-    }
+    let _ = bot
+        .edit_message_text(msg.chat.id, msg.id, text)
+        .parse_mode(ParseMode::Html)
+        .reply_markup(kb)
+        .await
+        .inspect_err(|err| state.metrics.record_telegram_error(err));
     let _ = bot
         .answer_callback_query(q.id.clone())
         .text("Сохранено")
@@ -189,7 +194,20 @@ pub async fn handle_qsettings_callback(
     Ok(())
 }
 
-fn render_qsettings_ui(s: &QuoteSettings) -> (String, InlineKeyboardMarkup) {
+pub(super) fn cycle_pack_emoji(settings: &mut QuoteSettings) {
+    const EMOJIS: &[&str] = &["💜", "💬", "🔥", "😂", "⭐", "🗿"];
+    let next = EMOJIS
+        .iter()
+        .position(|&emoji| emoji == settings.sticker_emoji)
+        .map_or(0, |i| (i + 1) % EMOJIS.len());
+    settings.sticker_emoji = EMOJIS[next].to_owned();
+}
+
+fn render_qsettings_ui(
+    s: &QuoteSettings,
+    is_group: bool,
+    is_forum: bool,
+) -> (String, InlineKeyboardMarkup) {
     let on_off = |b: bool| if b { "Вкл." } else { "Выкл." };
     let fmt_label = match s.output_format.as_str() {
         "png" => "PNG без фона",
@@ -217,61 +235,39 @@ fn render_qsettings_ui(s: &QuoteSettings) -> (String, InlineKeyboardMarkup) {
     );
 
     let sc = s.scope_id;
-    let kb = InlineKeyboardMarkup::new(vec![
+    let button =
+        |label, action| InlineKeyboardButton::callback(label, format!("qset:{sc}:{action}"));
+    let mut rows = vec![
+        vec![button(format!("🖥 Формат: {fmt_label}"), "fmt")],
         vec![
-            InlineKeyboardButton::callback(
-                format!("🖥 Формат: {fmt_label}"),
-                format!("qset:{sc}:fmt"),
-            ),
-            InlineKeyboardButton::callback(
-                format!("🔍 Масштаб: {:.0}x", s.scale),
-                format!("qset:{sc}:scale"),
-            ),
+            button(format!("✨ Стиль: {style_label}"), "style"),
+            button(format!("🎨 Фон: {bg_label}"), "bg"),
         ],
+        vec![button(format!("❝ Цитата: {partial_label}"), "partial")],
         vec![
-            InlineKeyboardButton::callback(
-                format!("✨ Стиль: {style_label}"),
-                format!("qset:{sc}:style"),
-            ),
-            InlineKeyboardButton::callback(format!("🎨 Фон: {bg_label}"), format!("qset:{sc}:bg")),
+            button(format!("💬 Ответ: {}", on_off(s.include_reply)), "reply"),
+            button(format!("📎 Медиа: {}", on_off(s.include_media)), "media"),
         ],
-        vec![
-            InlineKeyboardButton::callback(
-                format!("❝ Цитата: {partial_label}"),
-                format!("qset:{sc}:partial"),
-            ),
-            InlineKeyboardButton::callback(
-                format!("📌 Тема форума: {}", on_off(s.show_topic_badge)),
-                format!("qset:{sc}:topic"),
-            ),
-        ],
-        vec![
-            InlineKeyboardButton::callback(
-                format!("💬 Ответ (/q r): {}", on_off(s.include_reply)),
-                format!("qset:{sc}:reply"),
-            ),
-            InlineKeyboardButton::callback(
-                format!("📎 Медиа (/q m): {}", on_off(s.include_media)),
-                format!("qset:{sc}:media"),
-            ),
-        ],
-        vec![
-            InlineKeyboardButton::callback(
-                format!("🖼 Умная обрезка (/q c): {}", on_off(s.smart_crop)),
-                format!("qset:{sc}:crop"),
-            ),
-            InlineKeyboardButton::callback(
-                format!("🏷 Роль автора: {}", on_off(s.show_role_badge)),
-                format!("qset:{sc}:role"),
-            ),
-        ],
-        vec![
-            InlineKeyboardButton::callback(
-                format!("💟 Эмодзи пака: {}", s.sticker_emoji),
-                format!("qset:{sc}:emoji"),
-            ),
-            InlineKeyboardButton::callback("↩️ Сбросить", format!("qset:{sc}:reset")),
-        ],
-    ]);
-    (text, kb)
+        vec![button(
+            format!("🖼 Умная обрезка: {}", on_off(s.smart_crop)),
+            "crop",
+        )],
+        vec![button("↩️ Сбросить".to_owned(), "reset")],
+    ];
+    if is_group {
+        rows[2].push(button(
+            format!("🏷 Роль автора: {}", on_off(s.show_role_badge)),
+            "role",
+        ));
+        if is_forum {
+            rows.insert(
+                3,
+                vec![button(
+                    format!("📌 Тема форума: {}", on_off(s.show_topic_badge)),
+                    "topic",
+                )],
+            );
+        }
+    }
+    (text, InlineKeyboardMarkup::new(rows))
 }

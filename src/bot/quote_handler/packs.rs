@@ -17,6 +17,7 @@ use crate::bot::{AppBot, AppState};
 use crate::db::quotes::{self, LinkPackOutcome, StickerPackRow};
 use crate::error::AppResult;
 use crate::features::text::{escape_html, plural_ru};
+use crate::observability::{StickerPackOp, StickerPackOutcome};
 
 use super::pack_helpers::{
     build_default_pack_title, extract_emoji_list, is_owner_unavailable, is_stickerset_invalid,
@@ -27,6 +28,7 @@ use super::pack_import::{
     PackImportError, PendingPackImport, format_import_success_html, import_external_pack_locked,
     store_pending_import,
 };
+use super::settings::cycle_pack_emoji;
 use super::{send_html_returning, send_html_with_kb};
 
 /// Short-lived encoded sticker payload awaiting explicit admin confirmation to create pack #N+1.
@@ -105,21 +107,23 @@ pub async fn handle_quote_pack_command(
                 active.sticker_count = live_count;
                 active.pack_title = set.title;
             }
-            let (html, kb) = render_qpack_list_ui(chat_id.0, &packs);
-            if let Some(markup) = kb {
-                send_html_with_kb(
-                    bot,
-                    &state.metrics,
-                    chat_id,
-                    thread_id,
-                    Some(msg.id),
-                    &html,
-                    markup,
-                )
-                .await?;
-            } else {
-                send_html(bot, &state.metrics, chat_id, thread_id, Some(msg.id), &html).await?;
-            }
+            let settings = quotes::get_or_default_settings(
+                state.db.pool(),
+                chat_id.0,
+                state.cfg.quotes.default_scale,
+            )
+            .await?;
+            let (html, kb) = render_qpack_list_ui(chat_id.0, &packs, &settings.sticker_emoji);
+            send_html_with_kb(
+                bot,
+                &state.metrics,
+                chat_id,
+                thread_id,
+                Some(msg.id),
+                &html,
+                kb,
+            )
+            .await?;
         }
         "rename" | "title" => {
             let (explicit_index, raw_title) = parse_rename_args(rest);
@@ -182,7 +186,17 @@ pub async fn handle_quote_pack_command(
 
             match bot.set_sticker_set_title(&pack.pack_name, &new_title).await {
                 Ok(_) => {
-                    quotes::rename_pack(state.db.pool(), pack.id, &new_title).await?;
+                    quotes::rename_pack(state.db.pool(), pack.id, &new_title)
+                        .await
+                        .inspect_err(|_| {
+                            state.metrics.record_sticker_pack_op(
+                                StickerPackOp::Rename,
+                                StickerPackOutcome::Error,
+                            )
+                        })?;
+                    state
+                        .metrics
+                        .record_sticker_pack_op(StickerPackOp::Rename, StickerPackOutcome::Ok);
                     drop(_pack_guard);
                     send_html(
                         bot,
@@ -200,6 +214,9 @@ pub async fn handle_quote_pack_command(
                     .await?;
                 }
                 Err(err) => {
+                    state
+                        .metrics
+                        .record_sticker_pack_op(StickerPackOp::Rename, StickerPackOutcome::Error);
                     state.metrics.record_telegram_error(&err);
                     let err_str = err.to_string();
                     if is_stickerset_invalid(&err_str) {
@@ -537,6 +554,9 @@ pub async fn handle_quote_pack_command(
             {
                 Ok(s) => s,
                 Err(_) => {
+                    state
+                        .metrics
+                        .record_sticker_pack_op(StickerPackOp::Link, StickerPackOutcome::Error);
                     send_html(
                         bot,
                         &state.metrics,
@@ -584,8 +604,22 @@ pub async fn handle_quote_pack_command(
                     &set.title,
                     set.stickers.len() as i32,
                 )
-                .await?;
+                .await
+                .inspect_err(|_| {
+                    state
+                        .metrics
+                        .record_sticker_pack_op(StickerPackOp::Link, StickerPackOutcome::Error)
+                })?;
                 drop(_pack_guard);
+                state.metrics.record_sticker_pack_op(
+                    StickerPackOp::Link,
+                    match &outcome {
+                        LinkPackOutcome::Linked(_) | LinkPackOutcome::Reactivated(_) => {
+                            StickerPackOutcome::Ok
+                        }
+                        LinkPackOutcome::BoundToAnotherChat => StickerPackOutcome::Error,
+                    },
+                );
 
                 match outcome {
                     LinkPackOutcome::Linked(pack) => {
@@ -670,6 +704,9 @@ pub async fn handle_quote_pack_command(
                     }
                 }
             } else {
+                state
+                    .metrics
+                    .record_sticker_pack_op(StickerPackOp::Link, StickerPackOutcome::Error);
                 let static_cnt = set
                     .stickers
                     .iter()
@@ -876,7 +913,7 @@ pub async fn handle_quote_pack_command(
     Ok(())
 }
 
-/// Handle `qpack:` inline button callbacks (`qpack:new:<token>` and `qpack:use:<chat_id>:<pack_id>`).
+/// Handle `qpack:` inline button callbacks.
 pub async fn handle_qpack_callback(
     bot: &AppBot,
     state: &AppState,
@@ -898,6 +935,41 @@ pub async fn handle_qpack_callback(
             .answer_callback_query(q.id.clone())
             .text("Управлять стикерпаками могут только администраторы этого чата.")
             .show_alert(true)
+            .await
+            .inspect_err(|err| state.metrics.record_telegram_error(err));
+        return Ok(());
+    }
+
+    if let Some(scope) = rest.strip_prefix("emoji:") {
+        if scope.parse::<i64>() != Ok(chat_id.0) {
+            let _ = bot
+                .answer_callback_query(q.id.clone())
+                .text("Эта панель относится к другому чату.")
+                .show_alert(true)
+                .await
+                .inspect_err(|err| state.metrics.record_telegram_error(err));
+            return Ok(());
+        }
+        let mut settings = quotes::get_or_default_settings(
+            state.db.pool(),
+            chat_id.0,
+            state.cfg.quotes.default_scale,
+        )
+        .await?;
+        cycle_pack_emoji(&mut settings);
+        quotes::upsert_settings(state.db.pool(), &settings).await?;
+
+        let packs = quotes::list_chat_packs(state.db.pool(), chat_id.0).await?;
+        let (html, kb) = render_qpack_list_ui(chat_id.0, &packs, &settings.sticker_emoji);
+        let _ = bot
+            .edit_message_text(chat_id, msg.id, html)
+            .parse_mode(ParseMode::Html)
+            .reply_markup(kb)
+            .await
+            .inspect_err(|err| state.metrics.record_telegram_error(err));
+        let _ = bot
+            .answer_callback_query(q.id.clone())
+            .text("Сохранено")
             .await
             .inspect_err(|err| state.metrics.record_telegram_error(err));
         return Ok(());
@@ -1163,14 +1235,17 @@ pub async fn handle_qpack_callback(
         let packs = quotes::list_chat_packs(state.db.pool(), chat_id.0).await?;
         drop(_pack_guard);
 
-        let (html, kb) = render_qpack_list_ui(chat_id.0, &packs);
-        let mut edit = bot
+        let settings = quotes::get_or_default_settings(
+            state.db.pool(),
+            chat_id.0,
+            state.cfg.quotes.default_scale,
+        )
+        .await?;
+        let (html, kb) = render_qpack_list_ui(chat_id.0, &packs, &settings.sticker_emoji);
+        let _ = bot
             .edit_message_text(chat_id, msg.id, html)
-            .parse_mode(ParseMode::Html);
-        if let Some(markup) = kb {
-            edit = edit.reply_markup(markup);
-        }
-        let _ = edit
+            .parse_mode(ParseMode::Html)
+            .reply_markup(kb)
             .await
             .inspect_err(|err| state.metrics.record_telegram_error(err));
         let _ = bot
@@ -1201,108 +1276,122 @@ pub(super) async fn create_next_pack_locked(
     emoji_list: &[String],
     source_message_id: Option<i32>,
 ) -> Result<StickerPackRow, PackCreateError> {
-    let is_anon_caller = caller_uid.is_none() || caller_uid == Some(GROUP_ANONYMOUS_BOT_ID);
-    let owner_candidates = resolve_new_pack_owners(
-        bot,
-        state,
-        chat_id,
-        caller_uid,
-        state.cfg.telegram.owner_user_id,
-    )
-    .await;
+    let result = async {
+        let is_anon_caller = caller_uid.is_none() || caller_uid == Some(GROUP_ANONYMOUS_BOT_ID);
+        let owner_candidates = resolve_new_pack_owners(
+            bot,
+            state,
+            chat_id,
+            caller_uid,
+            state.cfg.telegram.owner_user_id,
+        )
+        .await;
 
-    if owner_candidates.is_empty() {
-        return Err(if is_anon_caller {
-            PackCreateError::AnonymousNeedsButton
-        } else {
-            PackCreateError::NeedsPrivateStart
-        });
-    }
-
-    let pack_index = quotes::next_pack_index(state.db.pool(), chat_id.0)
-        .await
-        .map_err(|e| PackCreateError::Upstream(e.to_string()))?;
-    let pack_name = make_pack_name(chat_id.0, i64::from(pack_index), &state.bot_username);
-    let pack_title = match custom_title {
-        Some(t) => t.to_owned(),
-        None => build_default_pack_title(chat_title, pack_index, &state.bot_username),
-    };
-
-    let mut created_owner = None;
-    let mut last_err = None;
-    for uid in &owner_candidates {
-        let sticker = InputSticker {
-            sticker: InputFile::memory(webp_bytes.to_vec()).file_name("quote.webp"),
-            format: StickerFormat::Static,
-            emoji_list: emoji_list.to_vec(),
-            mask_position: None,
-            keywords: vec![],
-        };
-        match bot
-            .create_new_sticker_set(UserId(*uid as u64), &pack_name, &pack_title, [sticker])
-            .await
-        {
-            Ok(_) => {
-                created_owner = Some(*uid);
-                break;
-            }
-            Err(err) => {
-                state.metrics.record_telegram_error(&err);
-                last_err = Some(err.to_string());
-            }
-        }
-    }
-
-    let Some(owner_uid) = created_owner else {
-        let err_str = last_err.unwrap_or_else(|| "unknown stickerpack error".to_owned());
-        if is_owner_unavailable(&err_str) {
+        if owner_candidates.is_empty() {
             return Err(if is_anon_caller {
                 PackCreateError::AnonymousNeedsButton
             } else {
                 PackCreateError::NeedsPrivateStart
             });
         }
-        return Err(PackCreateError::Upstream(err_str));
-    };
 
-    let live_set = bot
-        .get_sticker_set(&pack_name)
-        .await
-        .inspect_err(|err| state.metrics.record_telegram_error(err))
-        .ok();
-    let initial_count = live_set
-        .as_ref()
-        .map(|s| s.stickers.len() as i32)
-        .unwrap_or(1)
-        .max(1);
+        let pack_index = quotes::next_pack_index(state.db.pool(), chat_id.0)
+            .await
+            .map_err(|e| PackCreateError::Upstream(e.to_string()))?;
+        let pack_name = make_pack_name(chat_id.0, i64::from(pack_index), &state.bot_username);
+        let pack_title = match custom_title {
+            Some(t) => t.to_owned(),
+            None => build_default_pack_title(chat_title, pack_index, &state.bot_username),
+        };
 
-    let pack = quotes::create_pack_record(
-        state.db.pool(),
-        chat_id.0,
-        pack_index,
-        owner_uid,
-        &pack_name,
-        &pack_title,
-        initial_count,
-    )
-    .await
-    .map_err(|e| PackCreateError::Upstream(e.to_string()))?;
+        let mut created_owner = None;
+        let mut last_err = None;
+        for uid in &owner_candidates {
+            let sticker = InputSticker {
+                sticker: InputFile::memory(webp_bytes.to_vec()).file_name("quote.webp"),
+                format: StickerFormat::Static,
+                emoji_list: emoji_list.to_vec(),
+                mask_position: None,
+                keywords: vec![],
+            };
+            match bot
+                .create_new_sticker_set(UserId(*uid as u64), &pack_name, &pack_title, [sticker])
+                .await
+            {
+                Ok(_) => {
+                    created_owner = Some(*uid);
+                    break;
+                }
+                Err(err) => {
+                    state.metrics.record_telegram_error(&err);
+                    last_err = Some(err.to_string());
+                }
+            }
+        }
 
-    if let Some(last) = live_set.as_ref().and_then(|s| s.stickers.last()) {
-        let _ = quotes::record_pack_item(
+        let Some(owner_uid) = created_owner else {
+            let err_str = last_err.unwrap_or_else(|| "unknown stickerpack error".to_owned());
+            if is_owner_unavailable(&err_str) {
+                return Err(if is_anon_caller {
+                    PackCreateError::AnonymousNeedsButton
+                } else {
+                    PackCreateError::NeedsPrivateStart
+                });
+            }
+            return Err(PackCreateError::Upstream(err_str));
+        };
+
+        let live_set = bot
+            .get_sticker_set(&pack_name)
+            .await
+            .inspect_err(|err| state.metrics.record_telegram_error(err))
+            .ok();
+        let initial_count = live_set
+            .as_ref()
+            .map(|s| s.stickers.len() as i32)
+            .unwrap_or(1)
+            .max(1);
+
+        let pack = quotes::create_pack_record(
             state.db.pool(),
-            pack.id,
-            &last.file.id.0,
-            &last.file.unique_id.0,
             chat_id.0,
-            source_message_id,
-            caller_uid.unwrap_or(owner_uid as u64) as i64,
-            Some(initial_count),
+            pack_index,
+            owner_uid,
+            &pack_name,
+            &pack_title,
+            initial_count,
         )
-        .await;
-    }
+        .await
+        .map_err(|e| PackCreateError::Upstream(e.to_string()))?;
 
-    Ok(pack)
+        if let Some(last) = live_set.as_ref().and_then(|s| s.stickers.last()) {
+            let _ = quotes::record_pack_item(
+                state.db.pool(),
+                pack.id,
+                &last.file.id.0,
+                &last.file.unique_id.0,
+                chat_id.0,
+                source_message_id,
+                caller_uid.unwrap_or(owner_uid as u64) as i64,
+                Some(initial_count),
+            )
+            .await;
+        }
+
+        Ok(pack)
+    }
+    .await;
+    let outcome = match &result {
+        Ok(_) => StickerPackOutcome::Ok,
+        Err(PackCreateError::AnonymousNeedsButton | PackCreateError::NeedsPrivateStart) => {
+            StickerPackOutcome::NeedsStart
+        }
+        Err(PackCreateError::Upstream(_)) => StickerPackOutcome::Error,
+    };
+    state
+        .metrics
+        .record_sticker_pack_op(StickerPackOp::Create, outcome);
+    result
 }
 
 pub(super) async fn resolve_new_pack_owners(
@@ -1398,18 +1487,22 @@ pub(super) fn store_pending_pack(state: &AppState, pending: PendingPackCreation)
 fn render_qpack_list_ui(
     chat_id: i64,
     packs: &[StickerPackRow],
-) -> (String, Option<InlineKeyboardMarkup>) {
+    sticker_emoji: &str,
+) -> (String, InlineKeyboardMarkup) {
+    let mut rows = vec![vec![InlineKeyboardButton::callback(
+        format!("💟 Эмодзи пака (/qs): {sticker_emoji}"),
+        format!("qpack:emoji:{chat_id}"),
+    )]];
     if packs.is_empty() {
         return (
             "У этого чата еще нет стикерпаков.\n\
              Ответьте командой <code>/qs</code> на стикер, фото или сообщение, чтобы создать первый стикерпак группы."
                 .to_owned(),
-            None,
+            InlineKeyboardMarkup::new(rows),
         );
     }
 
     let mut text = String::from("<b>📦 Стикерпаки чата</b>\n\n");
-    let mut rows: Vec<Vec<InlineKeyboardButton>> = Vec::new();
     let mut current_row: Vec<InlineKeyboardButton> = Vec::new();
 
     for p in packs {
@@ -1461,10 +1554,5 @@ fn render_qpack_list_ui(
          • <code>/qpos &lt;номер&gt;</code>: переместить стикер в паке",
     );
 
-    let kb = if rows.is_empty() {
-        None
-    } else {
-        Some(InlineKeyboardMarkup::new(rows))
-    };
-    (text, kb)
+    (text, InlineKeyboardMarkup::new(rows))
 }

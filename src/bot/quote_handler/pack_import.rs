@@ -1,3 +1,4 @@
+use crate::observability::{StickerPackOp, StickerPackOutcome};
 use std::time::Duration;
 
 use futures_util::stream::{self, StreamExt};
@@ -55,6 +56,7 @@ pub(super) async fn import_external_pack_locked(
     source_pack_name: &str,
     caller_uid: Option<u64>,
 ) -> Result<PackImportReport, PackImportError> {
+    let result = async {
     let set = bot.get_sticker_set(source_pack_name).await.inspect_err(|err| state.metrics.record_telegram_error(err)).map_err(|_| {
         PackImportError::Friendly(format!(
             "Не удалось найти стикерпак <code>{}</code> в Telegram. Проверьте ссылку или короткое имя.",
@@ -284,6 +286,18 @@ pub(super) async fn import_external_pack_locked(
         truncated_overflow,
         failed_count,
     })
+    }.await;
+    let outcome = match &result {
+        Ok(_) => StickerPackOutcome::Ok,
+        Err(PackImportError::AnonymousNeedsButton { .. } | PackImportError::NeedsPrivateStart) => {
+            StickerPackOutcome::NeedsStart
+        }
+        Err(PackImportError::Friendly(_)) => StickerPackOutcome::Error,
+    };
+    state
+        .metrics
+        .record_sticker_pack_op(StickerPackOp::Import, outcome);
+    result
 }
 
 pub(super) fn format_import_success_html(report: &PackImportReport) -> String {

@@ -97,8 +97,6 @@ impl Default for ObservabilityConfig {
 pub struct StorageConfig {
     #[serde(default = "default_cache_dir")]
     pub cache_dir: PathBuf,
-    #[serde(default)]
-    pub rule_audio_dir: Option<PathBuf>,
     #[serde(default = "default_twemoji_base_url")]
     pub twemoji_base_url: String,
     #[serde(default = "default_media_pool_scope")]
@@ -109,7 +107,6 @@ impl Default for StorageConfig {
     fn default() -> Self {
         Self {
             cache_dir: default_cache_dir(),
-            rule_audio_dir: None,
             twemoji_base_url: default_twemoji_base_url(),
             media_pool_scope: default_media_pool_scope(),
         }
@@ -314,9 +311,6 @@ impl AppConfig {
         }
         if let Some(v) = non_empty_env("CACHE_DIR") {
             self.storage.cache_dir = PathBuf::from(v);
-        }
-        if let Some(v) = non_empty_env("RULE_AUDIO_DIR") {
-            self.storage.rule_audio_dir = Some(PathBuf::from(v));
         }
         if let Some(v) = non_empty_env("TWEMOJI_BASE_URL") {
             self.storage.twemoji_base_url = v;

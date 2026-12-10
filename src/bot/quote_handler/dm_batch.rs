@@ -1,18 +1,23 @@
-use std::time::{Duration, Instant};
+use std::collections::HashSet;
+use std::time::Duration;
 
 use dashmap::mapref::entry::Entry;
 use futures_util::stream::{self, StreamExt};
 use teloxide::prelude::*;
 use tokio::task::AbortHandle;
-use tracing::warn;
+use tokio::time::Instant;
+use tracing::{Instrument, Span, field, info_span, warn};
 
 use crate::bot::{AppBot, AppState};
 use crate::db::archive::ArchivedMessage;
 use crate::db::quotes::{self, QuoteSettings};
 use crate::error::AppResult;
+use crate::observability::{HandlerKind, record_span_error};
 use crate::render::{QuoteBackdrop, QuoteBubbleStyle, QuoteOutputFormat};
 
 use super::render::{HydrateOptions, hydrate_bubbles, message_to_archived, render_and_send_quote};
+
+const MAX_BATCH_AGE: Duration = Duration::from_secs(6);
 
 pub struct PendingForwardBatch {
     pub items: Vec<ArchivedMessage>,
@@ -38,43 +43,70 @@ pub async fn enqueue_dm_forwarded_quote(
     let archived = message_to_archived(msg);
     let key = (chat_id.0, user_id);
     let max_msgs = state.cfg.quotes.max_messages;
-    let debounce_ms = state.cfg.quotes.dm_forward_debounce_ms;
+    let debounce = Duration::from_millis(state.cfg.quotes.dm_forward_debounce_ms);
+    let new_batch = |archived| {
+        let first_seen = Instant::now();
+        PendingForwardBatch {
+            items: vec![archived],
+            first_seen,
+            timer: spawn_dm_flush_timer(
+                &bot,
+                &state,
+                key,
+                chat_id,
+                msg.id,
+                first_seen + debounce.min(MAX_BATCH_AGE),
+            ),
+            last_msg_id: msg.id,
+        }
+    };
 
-    let flush_now_batch: Option<PendingForwardBatch> = match state.dm_forward_batches.entry(key) {
+    let flush_now_batch = match state.dm_forward_batches.entry(key) {
         Entry::Occupied(mut occ) => {
             let entry = occ.get_mut();
             entry.timer.abort();
-            entry.items.push(archived);
-            entry.last_msg_id = msg.id;
-            let should_flush = entry.items.len() >= max_msgs
-                || entry.first_seen.elapsed() >= Duration::from_secs(3);
-            if should_flush {
-                Some(occ.remove())
+
+            let now = Instant::now();
+            let hard_deadline = entry.first_seen + MAX_BATCH_AGE;
+            let incoming_key = archived.bubble_key();
+            let keys: HashSet<_> = entry
+                .items
+                .iter()
+                .map(ArchivedMessage::bubble_key)
+                .collect();
+            let logical_count = keys.len() + usize::from(!keys.contains(&incoming_key));
+            let has_album = incoming_key.is_ok() || keys.iter().any(Result::is_ok);
+            if now >= hard_deadline || logical_count > max_msgs {
+                Some(std::mem::replace(entry, new_batch(archived)))
             } else {
-                entry.timer =
-                    spawn_dm_flush_timer(bot.clone(), state.clone(), key, chat_id, debounce_ms);
-                None
+                entry.items.push(archived);
+                entry.last_msg_id = msg.id;
+                // Keep listening for more album items even if all logical slots are taken.
+                let should_flush =
+                    (logical_count == max_msgs && !has_album) || entry.items.len() >= max_msgs * 10;
+                if should_flush {
+                    Some(occ.remove())
+                } else {
+                    entry.timer = spawn_dm_flush_timer(
+                        &bot,
+                        &state,
+                        key,
+                        chat_id,
+                        msg.id,
+                        (now + debounce).min(hard_deadline),
+                    );
+                    None
+                }
             }
         }
         Entry::Vacant(vac) => {
-            if max_msgs <= 1 {
-                // Edge case: max_messages == 1 -> flush immediately without timer
-                let dummy = state.tasks.spawn(async {}).abort_handle();
-                Some(PendingForwardBatch {
-                    items: vec![archived],
-                    first_seen: Instant::now(),
-                    timer: dummy,
-                    last_msg_id: msg.id,
-                })
+            let flush = max_msgs == 1 && archived.bubble_key().is_err();
+            let batch = new_batch(archived);
+            if flush {
+                batch.timer.abort();
+                Some(batch)
             } else {
-                let handle =
-                    spawn_dm_flush_timer(bot.clone(), state.clone(), key, chat_id, debounce_ms);
-                vac.insert(PendingForwardBatch {
-                    items: vec![archived],
-                    first_seen: Instant::now(),
-                    timer: handle,
-                    last_msg_id: msg.id,
-                });
+                vac.insert(batch);
                 None
             }
         }
@@ -92,26 +124,27 @@ pub async fn enqueue_dm_forwarded_quote(
 }
 
 fn spawn_dm_flush_timer(
-    bot: AppBot,
-    state: AppState,
+    bot: &AppBot,
+    state: &AppState,
     key: (i64, i64),
     chat_id: ChatId,
-    debounce_ms: u64,
+    last_msg_id: teloxide::types::MessageId,
+    deadline: Instant,
 ) -> AbortHandle {
+    let bot = bot.clone();
+    let state = state.clone();
     let tasks = state.tasks.clone();
     tasks
         .spawn(async move {
-            tokio::time::sleep(Duration::from_millis(debounce_ms)).await;
-            flush_dm_batch(&bot, &state, key, chat_id).await;
+            tokio::time::sleep_until(deadline).await;
+            if let Some((_, batch)) = state
+                .dm_forward_batches
+                .remove_if(&key, |_, batch| batch.last_msg_id == last_msg_id)
+            {
+                render_dm_batch(&bot, &state, chat_id, batch).await;
+            }
         })
         .abort_handle()
-}
-
-async fn flush_dm_batch(bot: &AppBot, state: &AppState, key: (i64, i64), chat_id: ChatId) {
-    let Some((_, batch)) = state.dm_forward_batches.remove(&key) else {
-        return;
-    };
-    render_dm_batch(bot, state, chat_id, batch).await;
 }
 
 /// Flush every pending DM forwarded quote batch during graceful shutdown before closing PostgreSQL.
@@ -143,6 +176,24 @@ async fn render_dm_batch(
     if batch.items.is_empty() {
         return;
     }
+    let span = info_span!(
+        "dm.batch.render",
+        otel.kind = "internal",
+        quotly.items = batch.items.len(),
+        quotly.bubbles = field::Empty,
+        error.kind = field::Empty,
+    );
+    render_dm_items(bot, state, chat_id, batch)
+        .instrument(span)
+        .await;
+}
+
+async fn render_dm_items(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: ChatId,
+    batch: PendingForwardBatch,
+) {
     let settings =
         quotes::get_or_default_settings(state.db.pool(), chat_id.0, state.cfg.quotes.default_scale)
             .await
@@ -150,16 +201,15 @@ async fn render_dm_batch(
                 QuoteSettings::default_for(chat_id.0, state.cfg.quotes.default_scale)
             });
 
-    // In DM forwarding, include media & collapse forwarded albums automatically
     let bubbles = hydrate_bubbles(
         bot,
         state,
         &batch.items,
         HydrateOptions {
             include_reply: settings.include_reply,
-            include_media: true,
+            include_media: settings.include_media,
             text_only: false,
-            allow_album_collage: true,
+            allow_album_collage: settings.include_media,
             fetch_albums_from_db: false,
             show_role_badge: false,
             show_topic_badge: false,
@@ -168,6 +218,7 @@ async fn render_dm_batch(
     )
     .await;
 
+    Span::current().record("quotly.bubbles", bubbles.len());
     let style = QuoteBubbleStyle::from_db(&settings.bubble_style);
     let backdrop = QuoteBackdrop::from_db(&settings.backdrop_style);
     let output_format = if settings.output_format.eq_ignore_ascii_case("png") {
@@ -189,7 +240,6 @@ async fn render_dm_batch(
         None,
         Some(batch.last_msg_id),
         bubbles,
-        settings.scale,
         style,
         output_format,
         false,
@@ -198,7 +248,10 @@ async fn render_dm_batch(
     )
     .await
     {
-        state.metrics.record_app_error(&err);
+        record_span_error(&err);
+        state
+            .metrics
+            .record_handler_error(HandlerKind::DmBatch, &err);
         warn!(
             target: super::LOG_TARGET,
             error = %err,

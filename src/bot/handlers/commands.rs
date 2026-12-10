@@ -1,13 +1,13 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chrono::Utc;
 use rand::RngExt;
-use teloxide::payloads::{SendAnimationSetters, SendAudioSetters, SendStickerSetters};
+use teloxide::payloads::{SendAnimationSetters, SendStickerSetters};
 use teloxide::prelude::*;
 use teloxide::types::{ChatAction, InputFile, ReplyParameters};
-use tracing::{debug, warn};
+use tracing::{Instrument, debug, field, info_span, warn};
 
 use crate::bot::commands::{BotCommand, dm_commands_text, group_commands_text, parse_batch_count};
 use crate::bot::quote_handler::{
@@ -30,11 +30,11 @@ use crate::features::reputation::{
     RatingCommandsAction, format_leaderboard, format_triggers_message, parse_rating_commands_args,
 };
 use crate::features::stats::{
-    compute_hot_threads_24h, format_chat_stat, format_hot_threads, format_top_words,
-    format_user_chat_me, format_user_dm_me,
+    format_chat_stat, format_top_words, format_user_chat_me, format_user_dm_me,
 };
 use crate::features::text::{escape_html, format_ru_duration};
 use crate::features::toxic::format_nomination_outcome;
+use crate::observability::record_span_error;
 
 use super::{
     get_cached_gif_enabled, get_cached_rep_triggers, spawn_heavy_command, user_display_name,
@@ -48,10 +48,43 @@ pub(super) async fn dispatch_command(
     cmd: BotCommand,
     args: &str,
 ) -> AppResult<()> {
+    let mut started = Some(Instant::now());
+    state.metrics.record_command(&cmd);
+    let span = info_span!(
+        "tg.command",
+        otel.kind = "internal",
+        slovobot.command = cmd.metric_name(),
+        slovobot.offloaded = false,
+        error.kind = field::Empty,
+    );
+    async {
+        let result = run_command(bot, state, msg, cmd, args, &mut started).await;
+        // The offloaded future owns the start time once it has been dispatched.
+        if let Some(started) = started {
+            state
+                .metrics
+                .record_command_duration_ms(started.elapsed().as_millis() as u64);
+        }
+        if let Err(err) = &result {
+            record_span_error(err);
+        }
+        result
+    }
+    .instrument(span)
+    .await
+}
+
+async fn run_command(
+    bot: &AppBot,
+    state: &AppState,
+    msg: &Message,
+    cmd: BotCommand,
+    args: &str,
+    started: &mut Option<Instant>,
+) -> AppResult<()> {
     let chat_id = msg.chat.id;
     let thread_id = msg.thread_id;
     let is_group = is_group_chat(&msg.chat);
-    let rule_enabled = state.cfg.storage.rule_audio_dir.is_some();
 
     match cmd {
         BotCommand::Start => {
@@ -74,16 +107,16 @@ pub(super) async fn dispatch_command(
                     chat_id,
                     None,
                     Some(msg.id),
-                    &dm_commands_text(rule_enabled),
+                    &dm_commands_text(),
                 )
                 .await?;
             }
         }
         BotCommand::Help | BotCommand::Commands => {
             let text = if is_group {
-                group_commands_text(rule_enabled)
+                group_commands_text()
             } else {
-                dm_commands_text(rule_enabled)
+                dm_commands_text()
             };
             send_html(bot, &state.metrics, chat_id, thread_id, Some(msg.id), &text).await?;
         }
@@ -103,7 +136,7 @@ pub(super) async fn dispatch_command(
             let bot_c = bot.clone();
             let state_c = state.clone();
             let msg_id = msg.id;
-            spawn_heavy_command(state, chat_id.0, msg_id.0, async move {
+            spawn_heavy_command(state, chat_id.0, msg_id.0, started, async move {
                 let rank = match state_c.chat_ranks.get(&chat_id.0) {
                     Some(r) => r,
                     None => {
@@ -157,47 +190,6 @@ pub(super) async fn dispatch_command(
                 )
                 .await?;
             }
-        }
-        BotCommand::HotThreads => {
-            if !is_group {
-                send_html(
-                    bot,
-                    &state.metrics,
-                    chat_id,
-                    None,
-                    Some(msg.id),
-                    "Команда /🔥 работает в групповых чатах.",
-                )
-                .await?;
-                return Ok(());
-            }
-            let bot_c = bot.clone();
-            let state_c = state.clone();
-            let msg_id = msg.id;
-            spawn_heavy_command(state, chat_id.0, msg_id.0, async move {
-                send_chat_action(
-                    &bot_c,
-                    &state_c.metrics,
-                    chat_id,
-                    thread_id,
-                    ChatAction::Typing,
-                )
-                .await;
-                let now = Utc::now();
-                let threads =
-                    compute_hot_threads_24h(state_c.db.pool(), chat_id.0, now, 10).await?;
-                let html = format_hot_threads(chat_id.0, &threads, now);
-                send_html(
-                    &bot_c,
-                    &state_c.metrics,
-                    chat_id,
-                    thread_id,
-                    Some(msg_id),
-                    &html,
-                )
-                .await?;
-                Ok(())
-            });
         }
         BotCommand::Toxic => {
             if !is_group {
@@ -483,7 +475,7 @@ pub(super) async fn dispatch_command(
             let bot_c = bot.clone();
             let state_c = state.clone();
             let msg_id = msg.id;
-            spawn_heavy_command(state, chat_id.0, msg_id.0, async move {
+            spawn_heavy_command(state, chat_id.0, msg_id.0, started, async move {
                 send_chat_action(
                     &bot_c,
                     &state_c.metrics,
@@ -492,7 +484,14 @@ pub(super) async fn dispatch_command(
                     ChatAction::Typing,
                 )
                 .await;
-                match jokes::get_random_anekdot(state_c.db.pool(), &state_c.http).await? {
+                match jokes::get_random_anekdot(
+                    state_c.db.pool(),
+                    &state_c.http,
+                    &state_c.metrics,
+                    &state_c.tasks,
+                )
+                .await?
+                {
                     Some(joke) => {
                         send_html(
                             &bot_c,
@@ -533,7 +532,7 @@ pub(super) async fn dispatch_command(
             let state_c = state.clone();
             let msg_id = msg.id;
             let topic = args.to_owned();
-            spawn_heavy_command(state, chat_id.0, msg_id.0, async move {
+            spawn_heavy_command(state, chat_id.0, msg_id.0, started, async move {
                 send_chat_action(
                     &bot_c,
                     &state_c.metrics,
@@ -625,7 +624,7 @@ pub(super) async fn dispatch_command(
             let bot_c = bot.clone();
             let state_c = state.clone();
             let msg_id = msg.id;
-            spawn_heavy_command(state, chat_id.0, msg_id.0, async move {
+            spawn_heavy_command(state, chat_id.0, msg_id.0, started, async move {
                 let pool_scope = (!state_c.cfg.storage.is_global_media_pool()).then_some(chat_id.0);
                 let items =
                     media_pool::fetch_gifs(state_c.db.pool(), pool_scope, approved_only, count)
@@ -737,7 +736,7 @@ pub(super) async fn dispatch_command(
             let bot_c = bot.clone();
             let state_c = state.clone();
             let msg_id = msg.id;
-            spawn_heavy_command(state, chat_id.0, msg_id.0, async move {
+            spawn_heavy_command(state, chat_id.0, msg_id.0, started, async move {
                 let pool_scope = (!state_c.cfg.storage.is_global_media_pool()).then_some(chat_id.0);
                 let items =
                     media_pool::fetch_stickers(state_c.db.pool(), pool_scope, frequent, count)
@@ -804,112 +803,12 @@ pub(super) async fn dispatch_command(
                 Ok(())
             });
         }
-        BotCommand::Rule => {
-            if is_group {
-                send_html(
-                    bot,
-                    &state.metrics,
-                    chat_id,
-                    thread_id,
-                    Some(msg.id),
-                    "Команда /rule работает только в личном чате с ботом.",
-                )
-                .await?;
-                return Ok(());
-            }
-            let Some(dir) = state.cfg.storage.rule_audio_dir.clone() else {
-                send_html(
-                    bot,
-                    &state.metrics,
-                    chat_id,
-                    thread_id,
-                    Some(msg.id),
-                    "Команда /rule отключена (не задан каталог аудио RULE_AUDIO_DIR).",
-                )
-                .await?;
-                return Ok(());
-            };
-            let Some(user) = msg.from.as_ref() else {
-                return Ok(());
-            };
-            let uid = user.id.0 as i64;
-            let bot_c = bot.clone();
-            let state_c = state.clone();
-            let msg_id = msg.id;
-            spawn_heavy_command(state, chat_id.0, msg_id.0, async move {
-                send_chat_action(
-                    &bot_c,
-                    &state_c.metrics,
-                    chat_id,
-                    thread_id,
-                    ChatAction::UploadVoice,
-                )
-                .await;
-                let mut files = Vec::new();
-                if let Ok(mut rd) = tokio::fs::read_dir(&dir).await {
-                    while let Ok(Some(entry)) = rd.next_entry().await {
-                        // Reject symlinks and subdirectories so RULE_AUDIO_DIR cannot escape its root
-                        let Ok(ft) = entry.file_type().await else {
-                            continue;
-                        };
-                        if !ft.is_file() {
-                            continue;
-                        }
-                        if let Some(name) = entry.file_name().to_str() {
-                            let lower = name.to_lowercase();
-                            if lower.ends_with(".mp3")
-                                || lower.ends_with(".ogg")
-                                || lower.ends_with(".m4a")
-                            {
-                                files.push(name.to_owned());
-                            }
-                        }
-                    }
-                }
-                files.sort();
-                match media_pool::find_next_unseen_rule_episode(state_c.db.pool(), uid, &files)
-                    .await?
-                {
-                    Some(filename) => {
-                        let full_path = dir.join(&filename);
-                        let mut req = bot_c.send_audio(chat_id, InputFile::file(full_path.clone()));
-                        if let Some(tid) = thread_id {
-                            req = req.message_thread_id(tid);
-                        }
-                        match req.await {
-                            Ok(_) => {}
-                            Err(err) if thread_id.is_some() && is_thread_not_found(&err) => {
-                                state_c.metrics.record_telegram_error(&err);
-                                bot_c
-                                    .send_audio(chat_id, InputFile::file(full_path))
-                                    .await?;
-                            }
-                            Err(err) => return Err(err.into()),
-                        }
-                        media_pool::mark_rule_episode_sent(state_c.db.pool(), uid, &filename)
-                            .await?;
-                    }
-                    None => {
-                        send_html(
-                            &bot_c,
-                            &state_c.metrics,
-                            chat_id,
-                            thread_id,
-                            Some(msg_id),
-                            "Вы уже прослушали все доступные выпуски «Говорим по-русски» (или каталог пуст).",
-                        )
-                        .await?;
-                    }
-                }
-                Ok(())
-            });
-        }
         BotCommand::Quote => {
             let bot_c = bot.clone();
             let state_c = state.clone();
             let msg_c = msg.clone();
             let args_c = args.to_owned();
-            spawn_heavy_command(state, chat_id.0, msg.id.0, async move {
+            spawn_heavy_command(state, chat_id.0, msg.id.0, started, async move {
                 if msg_c.reply_to_message().is_some() {
                     send_chat_action(
                         &bot_c,
@@ -928,7 +827,7 @@ pub(super) async fn dispatch_command(
             let state_c = state.clone();
             let msg_c = msg.clone();
             let args_c = args.to_owned();
-            spawn_heavy_command(state, chat_id.0, msg.id.0, async move {
+            spawn_heavy_command(state, chat_id.0, msg.id.0, started, async move {
                 if msg_c.reply_to_message().is_some() {
                     send_chat_action(
                         &bot_c,
@@ -946,7 +845,7 @@ pub(super) async fn dispatch_command(
             let bot_c = bot.clone();
             let state_c = state.clone();
             let msg_c = msg.clone();
-            spawn_heavy_command(state, chat_id.0, msg.id.0, async move {
+            spawn_heavy_command(state, chat_id.0, msg.id.0, started, async move {
                 handle_quote_delete(&bot_c, &state_c, &msg_c).await
             });
         }
@@ -955,7 +854,7 @@ pub(super) async fn dispatch_command(
             let state_c = state.clone();
             let msg_c = msg.clone();
             let args_c = args.to_owned();
-            spawn_heavy_command(state, chat_id.0, msg.id.0, async move {
+            spawn_heavy_command(state, chat_id.0, msg.id.0, started, async move {
                 handle_quote_pack_command(&bot_c, &state_c, &msg_c, &args_c).await
             });
         }
@@ -964,7 +863,7 @@ pub(super) async fn dispatch_command(
             let state_c = state.clone();
             let msg_c = msg.clone();
             let args_c = args.to_owned();
-            spawn_heavy_command(state, chat_id.0, msg.id.0, async move {
+            spawn_heavy_command(state, chat_id.0, msg.id.0, started, async move {
                 handle_quote_position(&bot_c, &state_c, &msg_c, &args_c).await
             });
         }
@@ -973,7 +872,7 @@ pub(super) async fn dispatch_command(
             let state_c = state.clone();
             let msg_c = msg.clone();
             let args_c = args.to_owned();
-            spawn_heavy_command(state, chat_id.0, msg.id.0, async move {
+            spawn_heavy_command(state, chat_id.0, msg.id.0, started, async move {
                 handle_sticker_top_command(&bot_c, &state_c, &msg_c, &args_c).await
             });
         }

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
 use fast_image_resize::{FilterType as FirFilterType, ResizeAlg};
@@ -13,6 +13,8 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::features::text::is_emoji_grapheme;
 use crate::render::encode::resize_rgba;
+
+use crate::observability::{Metrics, TwemojiOutcome};
 
 const MAX_TWEMOJI_BYTES: usize = 1024 * 1024;
 const MAX_DECODE_DIM: u32 = 4096;
@@ -108,6 +110,7 @@ pub struct AssetCache {
     http: reqwest::Client,
     ram_images: Cache<String, Option<Arc<RgbaImage>>>,
     offline_twemoji: bool,
+    metrics: Weak<Metrics>,
 }
 
 impl AssetCache {
@@ -131,6 +134,26 @@ impl AssetCache {
             http,
             ram_images,
             offline_twemoji,
+            metrics: Weak::new(),
+        }
+    }
+
+    pub fn with_metrics(mut self, metrics: &Arc<Metrics>) -> Self {
+        self.metrics = Arc::downgrade(metrics);
+        self
+    }
+
+    pub fn ram_cache_entries(&self) -> usize {
+        self.ram_images.entry_count() as usize
+    }
+
+    pub fn ram_cache_weighted_bytes(&self) -> u64 {
+        self.ram_images.weighted_size()
+    }
+
+    fn record_twemoji_fetch(&self, outcome: TwemojiOutcome) {
+        if let Some(metrics) = self.metrics.upgrade() {
+            metrics.record_twemoji_fetch(outcome);
         }
     }
 
@@ -221,6 +244,7 @@ impl AssetCache {
         }
         let cache_key = format!("twemoji:{hex_key}");
         if let Some(cached) = self.ram_images.get(&cache_key).await {
+            self.record_twemoji_fetch(TwemojiOutcome::RamHit);
             return cached;
         }
 
@@ -232,16 +256,18 @@ impl AssetCache {
             self.ram_images
                 .insert(cache_key, Some(Arc::clone(&img)))
                 .await;
+            self.record_twemoji_fetch(TwemojiOutcome::DiskHit);
             return Some(img);
         }
 
         if self.offline_twemoji {
+            self.record_twemoji_fetch(TwemojiOutcome::OfflineSkip);
             self.ram_images.insert(cache_key, None).await;
             return None;
         }
 
         let url = format!("{}/{hex_key}.png", self.twemoji_base_url);
-        let (fetched, cache_negative) = match self
+        let (fetched, cache_negative, outcome) = match self
             .http
             .get(&url)
             .timeout(Duration::from_secs(5))
@@ -253,32 +279,33 @@ impl AssetCache {
                     Some(bytes) => match decode_rgba_bounded_async(bytes.clone()).await {
                         Some(rgba) => {
                             write_cache_file(&path, &bytes).await;
-                            (Some(Arc::new(rgba)), false)
+                            (Some(Arc::new(rgba)), false, TwemojiOutcome::NetworkOk)
                         }
                         None => {
                             debug!(hex = %hex_key, "failed decoding twemoji png");
-                            (None, true)
+                            (None, true, TwemojiOutcome::Error)
                         }
                     },
-                    None => (None, false),
+                    None => (None, false, TwemojiOutcome::Error),
                 }
             }
             Ok(resp)
                 if resp.status() == reqwest::StatusCode::NOT_FOUND
                     || resp.status() == reqwest::StatusCode::GONE =>
             {
-                (None, true)
+                (None, true, TwemojiOutcome::NotFound)
             }
             Ok(resp) => {
                 debug!(hex = %hex_key, status = %resp.status(), "transient twemoji HTTP status");
-                (None, false)
+                (None, false, TwemojiOutcome::Error)
             }
             Err(err) => {
-                debug!(hex = %hex_key, error = %err, "transient twemoji fetch error");
-                (None, false)
+                debug!(hex = %hex_key, error = %err.without_url(), "transient twemoji fetch error");
+                (None, false, TwemojiOutcome::Error)
             }
         };
 
+        self.record_twemoji_fetch(outcome);
         if fetched.is_some() || cache_negative {
             self.ram_images.insert(cache_key, fetched.clone()).await;
         }

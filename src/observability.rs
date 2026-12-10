@@ -1,186 +1,55 @@
-use std::fmt::Write as _;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use anyhow::Result;
 use sqlx::PgPool;
-use teloxide::RequestError;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
 use tracing::{error, info, warn};
 use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::{FilterExt, filter_fn};
 
 use crate::error::AppError;
 
-const QUOTE_RENDER_BUCKET_BOUNDS_MS: &[u64] = &[25, 50, 100, 150, 250, 400, 600, 1000, 2000, 5000];
+mod metrics;
+pub mod otel;
 
-#[derive(Debug, Default)]
-pub struct Metrics {
-    pub updates_total: AtomicU64,
-    pub commands_total: AtomicU64,
-    pub messages_archived_total: AtomicU64,
-    pub rep_changes_total: AtomicU64,
-    pub toxic_events_total: AtomicU64,
-    pub nofuck_violations_total: AtomicU64,
-    pub quotes_rendered_total: AtomicU64,
-    pub quotes_failed_total: AtomicU64,
-    pub quote_render_ms_sum: AtomicU64,
-    quote_render_buckets: [AtomicU64; QUOTE_RENDER_BUCKET_BOUNDS_MS.len()],
-    quote_render_overflow: AtomicU64,
-    pub telegram_api_errors_total: AtomicU64,
-    pub telegram_api_429_total: AtomicU64,
-    pub telegram_api_network_errors_total: AtomicU64,
-    pub llm_requests_total: AtomicU64,
-    pub llm_errors_total: AtomicU64,
-    ready: AtomicBool,
-}
+pub use metrics::*;
+use otel::{JsonTraceFormatter, OtelLayer};
+use tracing_subscriber::prelude::*;
 
-impl Metrics {
-    pub fn record_quote_render_ms(&self, ms: u64) {
-        let index = QUOTE_RENDER_BUCKET_BOUNDS_MS.partition_point(|&bound| bound < ms);
-        self.quote_render_buckets
-            .get(index)
-            .unwrap_or(&self.quote_render_overflow)
-            .fetch_add(1, Ordering::Relaxed);
-        self.quote_render_ms_sum.fetch_add(ms, Ordering::Relaxed);
-        self.quotes_rendered_total.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn record_quote_render_failure(&self) {
-        self.quotes_failed_total.fetch_add(1, Ordering::Relaxed);
-    }
-
-    pub fn record_telegram_error(&self, err: &RequestError) {
-        self.telegram_api_errors_total
-            .fetch_add(1, Ordering::Relaxed);
-        match err {
-            RequestError::RetryAfter(_) => {
-                self.telegram_api_429_total.fetch_add(1, Ordering::Relaxed)
-            }
-            RequestError::Network(_) => self
-                .telegram_api_network_errors_total
-                .fetch_add(1, Ordering::Relaxed),
-            _ => return,
-        };
-    }
-
-    pub fn record_app_error(&self, err: &AppError) {
-        if let AppError::Telegram(err) = err {
-            self.record_telegram_error(err);
-        }
-    }
-
-    pub fn set_ready(&self, ready: bool) {
-        self.ready.store(ready, Ordering::Relaxed);
-    }
-
-    pub fn is_ready(&self) -> bool {
-        self.ready.load(Ordering::Relaxed)
-    }
-
-    pub fn render_prometheus(&self, pool: &PgPool) -> String {
-        let pool_size = pool.size();
-        let pool_idle = pool.num_idle();
-        let mut output = format!(
-            concat!(
-                "# TYPE slovobot_updates_total counter\n",
-                "slovobot_updates_total {}\n",
-                "# TYPE slovobot_commands_total counter\n",
-                "slovobot_commands_total {}\n",
-                "# TYPE slovobot_messages_archived_total counter\n",
-                "slovobot_messages_archived_total {}\n",
-                "# TYPE slovobot_rep_changes_total counter\n",
-                "slovobot_rep_changes_total {}\n",
-                "# TYPE slovobot_toxic_events_total counter\n",
-                "slovobot_toxic_events_total {}\n",
-                "# TYPE slovobot_nofuck_violations_total counter\n",
-                "slovobot_nofuck_violations_total {}\n",
-                "# TYPE slovobot_quotes_rendered_total counter\n",
-                "slovobot_quotes_rendered_total {}\n",
-                "# TYPE slovobot_quotes_failed_total counter\n",
-                "slovobot_quotes_failed_total {}\n",
-                "# TYPE slovobot_telegram_api_errors_total counter\n",
-                "slovobot_telegram_api_errors_total {}\n",
-                "# TYPE slovobot_telegram_api_429_total counter\n",
-                "slovobot_telegram_api_429_total {}\n",
-                "# TYPE slovobot_telegram_api_network_errors_total counter\n",
-                "slovobot_telegram_api_network_errors_total {}\n",
-                "# TYPE slovobot_ready gauge\n",
-                "slovobot_ready {}\n",
-                "# TYPE slovobot_llm_requests_total counter\n",
-                "slovobot_llm_requests_total {}\n",
-                "# TYPE slovobot_llm_errors_total counter\n",
-                "slovobot_llm_errors_total {}\n",
-                "# TYPE slovobot_db_pool_connections gauge\n",
-                "slovobot_db_pool_connections {}\n",
-                "# TYPE slovobot_db_pool_idle gauge\n",
-                "slovobot_db_pool_idle {}\n",
-            ),
-            self.updates_total.load(Ordering::Relaxed),
-            self.commands_total.load(Ordering::Relaxed),
-            self.messages_archived_total.load(Ordering::Relaxed),
-            self.rep_changes_total.load(Ordering::Relaxed),
-            self.toxic_events_total.load(Ordering::Relaxed),
-            self.nofuck_violations_total.load(Ordering::Relaxed),
-            self.quotes_rendered_total.load(Ordering::Relaxed),
-            self.quotes_failed_total.load(Ordering::Relaxed),
-            self.telegram_api_errors_total.load(Ordering::Relaxed),
-            self.telegram_api_429_total.load(Ordering::Relaxed),
-            self.telegram_api_network_errors_total
-                .load(Ordering::Relaxed),
-            u8::from(self.is_ready()),
-            self.llm_requests_total.load(Ordering::Relaxed),
-            self.llm_errors_total.load(Ordering::Relaxed),
-            pool_size,
-            pool_idle,
-        );
-        output.push_str("# TYPE slovobot_quote_render_duration_ms histogram\n");
-        let mut count = 0;
-        for (bound, bucket) in QUOTE_RENDER_BUCKET_BOUNDS_MS
-            .iter()
-            .zip(&self.quote_render_buckets)
-        {
-            count += bucket.load(Ordering::Relaxed);
-            writeln!(
-                output,
-                "slovobot_quote_render_duration_ms_bucket{{le=\"{bound}\"}} {count}"
-            )
-            .expect("writing to a String cannot fail");
-        }
-        count += self.quote_render_overflow.load(Ordering::Relaxed);
-        writeln!(
-            output,
-            concat!(
-                "slovobot_quote_render_duration_ms_bucket{{le=\"+Inf\"}} {count}\n",
-                "slovobot_quote_render_duration_ms_sum {sum}\n",
-                "slovobot_quote_render_duration_ms_count {count}",
-            ),
-            count = count,
-            sum = self.quote_render_ms_sum.load(Ordering::Relaxed),
-        )
-        .expect("writing to a String cannot fail");
-        output
-    }
-}
-
-pub fn init_tracing(log_format: &str) {
+pub fn init_tracing(log_format: &str, otel: Option<OtelLayer>) {
     let filter = EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| EnvFilter::new("info,slovobot_pro=info"));
+    let trace_enabled = otel.is_some();
+    let subscriber = tracing_subscriber::registry()
+        .with(otel.map(|layer| layer.with_filter(filter_fn(otel::captures_span))));
+    // Keep traced spans visible to the formatter even when RUST_LOG filters out info events.
+    let log_filter = filter.or(filter_fn(move |meta| {
+        trace_enabled && otel::captures_span(meta)
+    }));
     if log_format.eq_ignore_ascii_case("pretty") {
-        tracing_subscriber::fmt()
-            .with_env_filter(filter)
-            .with_target(true)
+        subscriber
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .with_target(true)
+                    .with_filter(log_filter),
+            )
             .init();
     } else {
-        tracing_subscriber::fmt()
-            .json()
-            .with_env_filter(filter)
-            .with_current_span(false)
-            .with_span_list(false)
+        subscriber
+            .with(
+                tracing_subscriber::fmt::layer()
+                    .event_format(JsonTraceFormatter)
+                    .with_filter(log_filter),
+            )
             .init();
     }
+}
+
+pub(crate) fn record_span_error(err: &AppError) {
+    tracing::Span::current().record("error.kind", err.kind_str());
 }
 
 pub async fn run_http_server(
@@ -340,6 +209,7 @@ pub async fn run_healthcheck_probe(bind: &str) -> Result<()> {
 mod tests {
     use super::*;
     use sqlx::postgres::PgPoolOptions;
+    use teloxide::RequestError;
     use teloxide::{ApiError, types::Seconds};
 
     fn lazy_pool() -> PgPool {

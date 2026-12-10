@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -7,12 +8,14 @@ use moka::sync::Cache as SyncCache;
 use scraper::{Html, Node, Selector};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
-use tracing::warn;
+use tokio_util::task::TaskTracker;
+use tracing::{Instrument, Span, field, info_span, warn};
 
 use crate::config::LlmConfig;
 use crate::db::anek::{self, CachedJoke};
 use crate::error::AppResult;
 use crate::features::text::escape_html;
+use crate::observability::{AnekdotOutcome, Metrics, record_span_error};
 use crate::render::assets::read_response_bytes_limited;
 
 const ANEKDOT_RANDOM_URL: &str = "https://www.anekdot.ru/random/anekdot/";
@@ -71,11 +74,13 @@ pub fn parse_anekdot_html(html: &str) -> Vec<(String, Option<String>)> {
 pub async fn get_random_anekdot(
     pool: &PgPool,
     http: &reqwest::Client,
+    metrics: &Arc<Metrics>,
+    tasks: &TaskTracker,
 ) -> AppResult<Option<CachedJoke>> {
     let unserved = anek::count_unserved_jokes(pool).await.unwrap_or(0);
     if unserved == 0 {
         // Cold or exhausted unserved cache: fetch once synchronously, falling back to cached jokes on failure
-        match fetch_and_cache_anekdots(pool, http).await {
+        match fetch_and_cache_anekdots(pool, http, metrics).await {
             Ok(n) => {
                 if n == 0 {
                     warn!("anekdot.ru scrape returned 0 new jokes");
@@ -93,19 +98,48 @@ pub async fn get_random_anekdot(
         // Non-blocking background refill while serving immediately from the remaining unserved buffer
         let pool_bg = pool.clone();
         let http_bg = http.clone();
-        tokio::spawn(async move {
-            let _guard = PrefetchResetGuard;
-            match fetch_and_cache_anekdots(&pool_bg, &http_bg).await {
-                Ok(0) => warn!("background anekdot.ru prefetch returned 0 new jokes"),
-                Ok(_) => {}
-                Err(err) => warn!(error = %err, "background anekdot.ru prefetch failed"),
+        let metrics = Arc::clone(metrics);
+        tasks.spawn(
+            async move {
+                let _guard = PrefetchResetGuard;
+                match fetch_and_cache_anekdots(&pool_bg, &http_bg, &metrics).await {
+                    Ok(0) => warn!("background anekdot.ru prefetch returned 0 new jokes"),
+                    Ok(_) => {}
+                    Err(err) => warn!(error = %err, "background anekdot.ru prefetch failed"),
+                }
             }
-        });
+            .in_current_span(),
+        );
     }
     anek::pop_lru_joke(pool).await
 }
 
-async fn fetch_and_cache_anekdots(pool: &PgPool, http: &reqwest::Client) -> AppResult<usize> {
+async fn fetch_and_cache_anekdots(
+    pool: &PgPool,
+    http: &reqwest::Client,
+    metrics: &Metrics,
+) -> AppResult<usize> {
+    async {
+        let result = fetch_anekdot_page(pool, http).await;
+        metrics.record_anekdot_fetch(match &result {
+            Ok(0) => AnekdotOutcome::Empty,
+            Ok(_) => AnekdotOutcome::Ok,
+            Err(err) => {
+                record_span_error(err);
+                AnekdotOutcome::Error
+            }
+        });
+        result
+    }
+    .instrument(info_span!(
+        "http.anekdot_ru",
+        otel.kind = "client",
+        error.kind = field::Empty
+    ))
+    .await
+}
+
+async fn fetch_anekdot_page(pool: &PgPool, http: &reqwest::Client) -> AppResult<usize> {
     let resp = http
         .get(ANEKDOT_RANDOM_URL)
         .header(
@@ -251,6 +285,22 @@ pub async fn generate_ai_joke(
         req = req.bearer_auth(cfg.api_key.trim());
     }
 
+    async {
+        let outcome = request_ai_joke(req).await;
+        if matches!(&outcome, AiJokeOutcome::UpstreamError(_)) {
+            Span::current().record("error.kind", "http");
+        }
+        outcome
+    }
+    .instrument(info_span!(
+        "llm.chat_completions",
+        otel.kind = "client",
+        error.kind = field::Empty
+    ))
+    .await
+}
+
+async fn request_ai_joke(req: reqwest::RequestBuilder) -> AiJokeOutcome {
     match req.send().await {
         Ok(resp) => {
             if !resp.status().is_success() {

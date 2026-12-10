@@ -10,6 +10,8 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 - Added `/livez` for process liveness and `/readyz` for bot and PostgreSQL readiness. The readiness probe returns 503 during shutdown.
 - Exported a Prometheus quote render histogram in milliseconds, a bot readiness gauge, and Telegram API error counters for total errors, HTTP 429 responses returned to the bot, and network errors.
+- Added command and database ingest histograms, runtime and cache gauges, and bounded dependency and handler counters to Prometheus.
+- Added opt-in OTLP/HTTP JSON trace export and trace identifiers in JSON logs for Loki and Tempo correlation. Restrict receiver port 4318 to trusted senders with a fail-closed host firewall.
 
 ### Changed
 

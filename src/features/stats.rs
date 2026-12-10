@@ -1,12 +1,6 @@
-use chrono::{DateTime, Duration, Utc};
-use sqlx::PgPool;
-
-use crate::db::archive::{self, ArchivedMessage};
+use crate::db::archive::ArchivedMessage;
 use crate::db::stats::{ChatStatSummary, UserChatStatSummary, UserGlobalStatSummary, WordCount};
-use crate::error::AppResult;
-use crate::features::text::{
-    capitalize_first, escape_html, format_number, format_ru_duration, plural_ru,
-};
+use crate::features::text::{capitalize_first, escape_html, format_number, plural_ru};
 
 pub fn format_chat_stat(stat: &ChatStatSummary) -> String {
     let days_word = plural_ru(stat.tracking_days, "день", "дня", "дней");
@@ -164,90 +158,6 @@ pub fn format_top_words(title: &str, words: &[WordCount]) -> String {
     out
 }
 
-#[derive(Debug, Clone)]
-pub struct HotThread {
-    pub root_message_id: i32,
-    pub thread_id: Option<i32>,
-    pub snippet: String,
-    pub reply_count: usize,
-    pub unique_authors: usize,
-    pub created_at: DateTime<Utc>,
-    pub latest_at: DateTime<Utc>,
-}
-
-/// Resolve top N most-discussed reply threads over the last 24 hours directly in PostgreSQL.
-/// Correctly ignores Telegram Forum's implicit `reply_to_message_id == message_thread_id` pointer.
-pub async fn compute_hot_threads_24h(
-    pool: &PgPool,
-    chat_id: i64,
-    now: DateTime<Utc>,
-    limit: usize,
-) -> AppResult<Vec<HotThread>> {
-    let since = now - Duration::hours(24);
-    let rows = archive::get_hot_threads_24h(pool, chat_id, since, limit as i64).await?;
-    Ok(rows
-        .into_iter()
-        .map(|r| {
-            let snippet = r
-                .root_text
-                .as_deref()
-                .map(truncate_snippet)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "Сообщение".to_owned());
-            HotThread {
-                root_message_id: r.root_message_id,
-                thread_id: r.thread_id,
-                snippet,
-                reply_count: r.reply_count.max(0) as usize,
-                unique_authors: r.unique_authors.max(0) as usize,
-                created_at: r.created_at,
-                latest_at: r.latest_at,
-            }
-        })
-        .collect())
-}
-
-pub fn format_hot_threads(chat_id: i64, threads: &[HotThread], now: DateTime<Utc>) -> String {
-    if threads.is_empty() {
-        return "🔥 За последние 24 часа активных тредов не найдено.".to_owned();
-    }
-    let stripped_id = strip_supergroup_prefix(chat_id);
-    let mut out = String::from("🔥 <b>Треды за последние 24 часа</b>\n\n");
-    for (idx, t) in threads.iter().enumerate() {
-        let age_secs = (now - t.created_at).num_seconds().max(0);
-        let age_str = format_ru_duration(age_secs);
-        let replies_word = plural_ru(t.reply_count as i64, "ответ", "ответа", "ответов");
-        if let Some(cid) = stripped_id {
-            let link = match t.thread_id {
-                Some(tid) if tid > 1 => {
-                    format!("https://t.me/c/{cid}/{}?thread={tid}", t.root_message_id)
-                }
-                _ => format!("https://t.me/c/{cid}/{}", t.root_message_id),
-            };
-            out.push_str(&format!(
-                "{}. <a href=\"{}\">{}</a> — {} {} ({} назад)\n",
-                idx + 1,
-                link,
-                escape_html(&t.snippet),
-                t.reply_count,
-                replies_word,
-                age_str,
-            ));
-        } else {
-            out.push_str(&format!(
-                "{}. {} — {} {} ({} назад)\n",
-                idx + 1,
-                escape_html(&t.snippet),
-                t.reply_count,
-                replies_word,
-                age_str,
-            ));
-        }
-    }
-    out.push_str("\n#треды_дня_от_СловоБота");
-    out
-}
-
 /// Telegram Forum guard: messages posted in a topic without replying to anyone still carry
 /// `reply_to_message_id == message_thread_id`. Treat those as root messages.
 pub fn effective_reply_parent(msg: &ArchivedMessage) -> Option<i32> {
@@ -256,24 +166,6 @@ pub fn effective_reply_parent(msg: &ArchivedMessage) -> Option<i32> {
         return None;
     }
     Some(reply_id)
-}
-
-fn strip_supergroup_prefix(chat_id: i64) -> Option<i64> {
-    let s = chat_id.to_string();
-    s.strip_prefix("-100")
-        .and_then(|rest| rest.parse::<i64>().ok())
-}
-
-fn truncate_snippet(text: &str) -> String {
-    let single_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let chars: Vec<char> = single_line.chars().collect();
-    if chars.len() <= 42 {
-        single_line
-    } else {
-        let mut s: String = chars[..40].iter().collect();
-        s.push_str("...");
-        s
-    }
 }
 
 fn pct(part: i64, total: i64) -> i64 {

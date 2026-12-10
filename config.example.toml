@@ -20,11 +20,13 @@ acquire_timeout_secs = 5
 log_format = "json"
 # Loopback-only HTTP healthz & Prometheus metrics endpoint (empty string disables)
 metrics_bind = "127.0.0.1:9095"
+# Optional tracing uses environment variables, not this file:
+# OTEL_EXPORTER_OTLP_ENDPOINT points to a trusted plaintext OTLP/HTTP JSON receiver.
+# Restrict receiver port 4318 with a fail-closed host firewall.
+# OTEL_SERVICE_NAME defaults to slovobot-pro.
 
 [storage]
 cache_dir = "/var/lib/slovobot/cache"
-# Optional directory with audio files for /rule; leave unset/empty to disable /rule
-# rule_audio_dir = "/var/lib/slovobot/rule_audio"
 # Optional Twemoji CDN base URL for on-demand 72x72 PNG caching
 twemoji_base_url = "https://cdn.jsdelivr.net/gh/jdecked/twemoji@latest/assets/72x72"
 # Media pool isolation: "chat" (per-group, default) or "global" (shared across chats)

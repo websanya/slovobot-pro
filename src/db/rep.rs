@@ -4,76 +4,13 @@ use sqlx::{FromRow, PgPool};
 use crate::config::ReputationConfig;
 use crate::error::AppResult;
 
-pub const DEFAULT_POS_WORDS: &[&str] = &[
-    "+",
-    "молодец",
-    "класс",
-    "ору",
-    "ор",
-    "орнул",
-    "лол",
-    "кек",
-    "заржал",
-    "мое почтение",
-    "отвал башки",
-    "отвал бошки",
-    "моё почтение",
-    "орнула",
-    "заржала",
-    "ох",
-    "о а м",
-    "top",
-    "топ",
-    "спасибо",
-    "спс",
-    "пасиб",
-    "пасяб",
-    "красиво",
-    "красивое",
-    "хорош",
-    "эф",
-    "база",
-];
+pub const DEFAULT_POS_WORDS: &[&str] = &["+"];
 
-pub const DEFAULT_POS_EMOJIS: &[&str] = &[
-    "👍",
-    "👍🏼",
-    "👍🏽",
-    "👍🏾",
-    "👍🏿",
-    "🤪",
-    "🤣",
-    "😮",
-    "😘",
-    "😍",
-    "❤️",
-    "♥",
-    "❤️🔥",
-    "💋",
-    "🔥",
-    "😜",
-    "😂",
-    "🫶",
-];
+pub const DEFAULT_POS_EMOJIS: &[&str] = &[];
 
-pub const DEFAULT_NEG_WORDS: &[&str] = &[
-    "-",
-    "лох",
-    "баян",
-    "фу",
-    "бан",
-    "fake",
-    "фейк",
-    "фэйк",
-    "фэк",
-    "фек",
-    "скуф",
-    "кринж",
-    "криндж",
-    "кринге",
-];
+pub const DEFAULT_NEG_WORDS: &[&str] = &["-"];
 
-pub const DEFAULT_NEG_EMOJIS: &[&str] = &["👎", "🤮", "👎🏻", "👎🏼", "👎🏽", "👎🏾", "👎🏿"];
+pub const DEFAULT_NEG_EMOJIS: &[&str] = &[];
 
 #[derive(Debug, Clone, FromRow)]
 pub struct RepTriggerRow {

@@ -8,7 +8,7 @@ use teloxide::prelude::*;
 use teloxide::types::{CustomEmojiId, MessageOrigin, ThreadId};
 use tracing::{debug, warn};
 
-use crate::bot::commands::{QuoteFlagOutput, parse_quote_flags};
+use crate::bot::commands::{QUOTE_EXAMPLES, QuoteFlagOutput, parse_quote_flags};
 use crate::bot::telegram::{
     convert_message_entities, download_file_bytes, extract_media_info, extract_quote_entities,
     extract_special_card, is_forum_chat, resolve_role_badge, send_html, send_png_document,
@@ -38,13 +38,13 @@ pub async fn handle_quote_command(
     let thread_id = msg.thread_id;
 
     let Some(replied) = msg.reply_to_message() else {
-        let hint = if msg.chat.is_private() {
-            "Перешлите мне одно или несколько сообщений (или ответьте /q на сообщение), чтобы сделать цитату 💬"
+        let intro = if msg.chat.is_private() {
+            "Перешлите сообщения или ответьте на сообщение командой."
         } else {
-            "Ответьте командой <code>/q</code> на сообщение (или выделите часть текста для частичной цитаты в рамке) 💬\n\
-             Примеры: <code>/q</code>, <code>/q 3</code>, <code>/q -2</code>, <code>/q r</code>, <code>/q m c</code>, <code>/q t</code>, <code>/q i</code>, <code>/q s</code>, <code>/q p s3</code>"
+            "Ответьте командой на сообщение. Для частичной цитаты выделите текст."
         };
-        send_html(bot, &state.metrics, chat_id, thread_id, Some(msg.id), hint).await?;
+        let hint = format!("{intro}\n{QUOTE_EXAMPLES}");
+        send_html(bot, &state.metrics, chat_id, thread_id, Some(msg.id), &hint).await?;
         return Ok(());
     };
 
@@ -54,43 +54,64 @@ pub async fn handle_quote_command(
     let flags = parse_quote_flags(args, &settings, state.cfg.quotes.max_messages);
     let filter_by_thread = is_forum_chat(&msg.chat);
 
-    // Collect target messages from PostgreSQL archive (including single-message /q r lookup so nested reply_to is preserved!)
-    let archived_list = if flags.count == 1 || flags.count == -1 {
-        match archive::get_message(state.db.pool(), chat_id.0, replied.id.0).await? {
-            Some(row) => vec![row],
-            None => vec![message_to_archived(replied)],
-        }
-    } else if flags.count > 1 {
-        let rows = archive::get_messages_forward(
-            state.db.pool(),
-            chat_id.0,
-            replied.id.0,
-            filter_by_thread,
-            replied.thread_id.map(|t| t.0.0),
-            i64::from(flags.count),
-        )
-        .await?;
-        if rows.is_empty() {
-            vec![message_to_archived(replied)]
-        } else {
-            rows
-        }
+    let count = flags.count.unsigned_abs() as usize;
+    let mut archived_list = if count == 1 {
+        archive::get_message(state.db.pool(), chat_id.0, replied.id.0)
+            .await?
+            .into_iter()
+            .collect()
     } else {
-        let rows = archive::get_messages_backward(
-            state.db.pool(),
-            chat_id.0,
-            replied.id.0,
-            filter_by_thread,
-            replied.thread_id.map(|t| t.0.0),
-            i64::from(flags.count.unsigned_abs()),
-        )
-        .await?;
-        if rows.is_empty() {
-            vec![message_to_archived(replied)]
+        let pool = state.db.pool();
+        let thread_id = replied.thread_id.map(|t| t.0.0);
+        let limit = count as i64;
+        if flags.count > 0 {
+            archive::get_messages_forward(
+                pool,
+                chat_id.0,
+                replied.id.0,
+                filter_by_thread,
+                thread_id,
+                limit,
+            )
+            .await?
         } else {
-            rows
+            archive::get_messages_backward(
+                pool,
+                chat_id.0,
+                replied.id.0,
+                filter_by_thread,
+                thread_id,
+                limit,
+            )
+            .await?
         }
     };
+    if !archived_list
+        .iter()
+        .any(|row| row.message_id == replied.id.0)
+    {
+        let target = message_to_archived(replied);
+        if flags.count > 0 {
+            archived_list.insert(0, target);
+        } else {
+            archived_list.push(target);
+            archived_list.reverse();
+        }
+
+        let mut keys = HashSet::new();
+        archived_list.retain(|row| {
+            let key = row.bubble_key().map(str::to_owned);
+            if keys.len() < count {
+                keys.insert(key);
+                true
+            } else {
+                keys.contains(&key)
+            }
+        });
+        if flags.count < 0 {
+            archived_list.reverse();
+        }
+    }
 
     let partial_mode = PartialQuoteMode::from_db(&settings.partial_quote_mode);
     let first_quote_override = if flags.count.abs() == 1 && partial_mode != PartialQuoteMode::Off {
@@ -151,7 +172,6 @@ pub async fn handle_quote_command(
         thread_id,
         Some(msg.id),
         bubbles,
-        flags.scale,
         flags.style,
         output_format,
         settings.show_role_badge,
@@ -169,7 +189,6 @@ pub(super) async fn render_and_send_quote(
     thread_id: Option<ThreadId>,
     reply_to: Option<teloxide::types::MessageId>,
     bubbles: Vec<QuoteBubbleInput>,
-    scale: f32,
     style: QuoteBubbleStyle,
     output_format: QuoteOutputFormat,
     show_role_badge: bool,
@@ -185,7 +204,7 @@ pub(super) async fn render_and_send_quote(
     let started = Instant::now();
     let job = QuoteRenderJob {
         messages: bubbles,
-        scale,
+        scale: state.cfg.quotes.default_scale.clamp(1.0, 4.0),
         style,
         output_format,
         show_role_badge,
@@ -337,9 +356,7 @@ async fn collapse_album_sources(
     let mut seen_groups: HashSet<String> = HashSet::new();
 
     for msg in items {
-        if let Some(mgid) = msg.media_group_id.as_deref()
-            && !mgid.is_empty()
-        {
+        if let Ok(mgid) = msg.bubble_key() {
             if !seen_groups.insert(mgid.to_owned()) {
                 continue;
             }
@@ -566,7 +583,7 @@ pub(super) async fn hydrate_bubbles(
             let is_video_note = matches!(spec, Some(QuoteSpecialCard::VideoNote { .. }))
                 || src.primary.media_type == "video_note";
             if src.album_file_ids.is_empty()
-                && (opts.include_media || is_video_note)
+                && (opts.include_media || (src.primary.chat_id < 0 && is_video_note))
                 && src.primary.media_type != "text"
                 && let Some(fid) = src.primary.file_id.as_ref()
             {
@@ -698,7 +715,7 @@ pub(super) async fn hydrate_bubbles(
             || msg.media_type == "video_note";
         let media_rgba = if !opts.text_only
             && album_media.len() < 2
-            && (opts.include_media || is_video_note)
+            && (opts.include_media || (msg.chat_id < 0 && is_video_note))
             && msg.media_type != "text"
         {
             msg.file_id
