@@ -37,8 +37,8 @@ def build_page_architecture(presets_file: Path | None) -> DiagramPage:
         presets_override=presets_file,
     )
     p.header(
-        "Архитектура slovobot-pro и маршрут сообщения",
-        "Distroless Debian 13 (Rust, 87,5 МБ, UID 10001), изолированный PostgreSQL 19 и внешние API",
+        "Архитектура slovobot-pro v1.0.0",
+        "Distroless Debian 13, PostgreSQL 19 и внешние API",
         eyebrow="SLOVOBOT-PRO: ОБЗОР СИСТЕМЫ",
     )
 
@@ -67,7 +67,7 @@ def build_page_architecture(presets_file: Path | None) -> DiagramPage:
         200,
         118,
         "Личный чат (ЛС)",
-        ["Пересылка 1..10 сообщений", "Сводка /me, /top, /rule", "Настройки /qsettings"],
+        ["Пересылка 1..10 сообщений", "Сводка /me и /top", "Настройки /qsettings"],
         role="purple",
         title_size=15,
         body_size=12,
@@ -90,7 +90,7 @@ def build_page_architecture(presets_file: Path | None) -> DiagramPage:
         160,
         215,
         92,
-        ["Dispatcher и парсер", "Разбор ASCII, кириллицы", "(/анек, /иа) и эмодзи (/🔥)"],
+        ["Dispatcher и парсер", "Команды на латинице", "и кириллице (/анек, /иа)"],
         role="blue",
         font_size=13,
         bold=True,
@@ -111,7 +111,7 @@ def build_page_architecture(presets_file: Path | None) -> DiagramPage:
         476,
         215,
         124,
-        ["Observability и shutdown", "127.0.0.1:9095, mimalloc", "/healthz и /metrics", "SIGTERM drain + flush ЛС (30с)"],
+        ["Мониторинг и остановка", "127.0.0.1:9095", "/livez, /readyz, /metrics", "OTLP/HTTP → Alloy → Tempo", "Сбор цитаты в ЛС до 6с", "SIGTERM завершает задачи"],
         role="slate",
         font_size=12,
         padding=10,
@@ -123,7 +123,7 @@ def build_page_architecture(presets_file: Path | None) -> DiagramPage:
         160,
         295,
         86,
-        ["Аналитика и треды", "/stat, /me, /top, /🔥 (24ч)", "Фильтрация корня Forum-тем"],
+        ["Аналитика чатов", "/stat, /me, /top", "Фильтрация корня Forum-тем"],
         role="blue",
         font_size=13,
         padding=10,
@@ -153,7 +153,7 @@ def build_page_architecture(presets_file: Path | None) -> DiagramPage:
         502,
         295,
         98,
-        ["Анекдоты и пул медиа", "/anek, /ia (LLM), /rule,", "/gif, /gfi, /sfi, /sif"],
+        ["Анекдоты и пул медиа", "/anek [fresh|best|old|2004|тема]", "/ia (LLM), /gif, /gfi, /sfi, /sif"],
         role="blue",
         font_size=13,
         padding=10,
@@ -286,7 +286,7 @@ def build_page_architecture(presets_file: Path | None) -> DiagramPage:
         entry_port=(1.0, 0.5),
         points=[(467, 650), (1304, 650), (1304, 223)],
     )
-    p.edge_label(["SELECT 1 для /healthz"], 860, 650, side="above", color="#475569", font_size=12, italic=False)
+    p.edge_label(["SELECT 1 для /readyz и /healthz"], 860, 650, side="above", color="#475569", font_size=12, italic=False)
 
     # Legend
     p.legend(
@@ -497,7 +497,7 @@ def build_page_social(presets_file: Path | None) -> DiagramPage:
         530,
         190,
         120,
-        ["Детектор мата", "Пропуск /команд, URL,", "@упоминаний, code/pre", "Омоглифы, х.у.й, б л я", "Белый список основ"],
+        ["Детектор мата", "Пропуск /команд, URL,", "@упоминаний, code/pre", "Unicode, транслит, маски", "Разбитые слова, белый список"],
         role="blue",
         font_size=12,
         padding=8,
@@ -563,7 +563,7 @@ def build_page_quotes_media(presets_file: Path | None) -> DiagramPage:
         286,
         225,
         118,
-        ["ЛС: пересылка 1..10", "Окно склейки 650 мс", "(сброс на 3с или 10 шт.)", "Авто-медиа и альбомы"],
+        ["ЛС: пересылка 1..10", "Окно склейки 650 мс", "(до 6с или 10 сообщений)", "Авто-медиа и альбомы"],
         role="purple",
         font_size=12,
         padding=10,
@@ -737,9 +737,9 @@ def build_page_admin_deploy(presets_file: Path | None) -> DiagramPage:
         168,
         "Участник чата",
         [
-            "Аналитика: /stat, /me, /top, /🔥",
+            "Аналитика (/stat, /me, /top)",
             "Репутация, /rating, /rating_mute, /toxic",
-            "Вызов /nofuck_challenge, /anek, /ia, /rule",
+            "Вызов /nofuck_challenge, /anek, /ia",
             "Цитаты /q, /qtop (топ стикеров), пул медиа",
         ],
         role="purple",

@@ -4,27 +4,26 @@ All notable changes to `slovobot-pro` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [1.0.0] - 2026-12-10
 
 ### Added
 
-- Added `/livez` for process liveness and `/readyz` for bot and PostgreSQL readiness. The readiness probe returns 503 during shutdown.
-- Exported a Prometheus quote render histogram in milliseconds, a bot readiness gauge, and Telegram API error counters for total errors, HTTP 429 responses returned to the bot, and network errors.
-- Added command and database ingest histograms, runtime and cache gauges, and bounded dependency and handler counters to Prometheus.
-- Added opt-in OTLP/HTTP JSON trace export and trace identifiers in JSON logs for Loki and Tempo correlation. Restrict receiver port 4318 to trusted senders with a fail-closed host firewall.
+- `/anek` and `/анек` accept daily, weekly, archive, month, year, and topic requests. Migration `0007` keeps existing jokes in the random pool and lets each category rotate independently. Topic search filters out stories and other content types.
+- «Без мата» detects disguised Russian profanity with Unicode lookalikes, transliteration, masks, and words split across tokens. Skipped Telegram entities break fragment matching.
+- `/livez` reports process liveness. `/readyz` checks bot readiness and PostgreSQL and returns 503 during shutdown.
+- Prometheus reports command, ingest, and quote render latency, Telegram API failures and 429s, runtime and cache sizes, and dependency outcomes. The `anek_searches` cache gauge exposes the number of cached result sets.
+- Optional OTLP/HTTP JSON export sends traces to Alloy for Tempo. JSON log entries carry trace identifiers for correlation with Loki.
 
 ### Changed
 
-- Decomposed `src/bot/handlers.rs`, `src/bot/quote_handler.rs`, and `src/render/painter.rs` into focused submodules without altering public APIs or log targets.
-- Enabled `[lints.rust] unsafe_code = "forbid"` in `Cargo.toml`.
+- Removed `/hot` and `/rule`. Reputation defaults to `+` and `-`. Group admins can add triggers with `/rating_commands`.
+- Simplified QuotLy settings and sticker pack controls. DM forwards form a single quote batch over at most six seconds.
+- Split update handling, quote commands, and image painting into focused modules. The crate forbids unsafe code.
 
 ### Fixed
 
-- Fixed Russian grammatical gender agreement in media pool rating replies (sticker vs GIF) and pluralization in `/me` and `/qpack link`.
-
-### Testing
-
-- Added a zero-dependency loopback HTTP/1.1 Telegram Bot API mock server (`tests/common/telegram_mock.rs`) and full handler E2E integration suite (`tests/telegram_e2e.rs`) covering fail-closed admin checks, callback tampering, reputation, media rating, `/toxic`, edited-message `/nofuck_challenge` enforcement, QuotLy WebP/Stories/DM batching, sticker packs, and `my_chat_member` lifecycle.
+- Corrected Russian gender and plurals in GIF and sticker rating replies, `/me`, and `/qpack link`.
+- Read Linux auxiliary vector entries in fixed-size chunks when looking up the page size for the resident memory metric.
 
 ## [0.3.0] - 2026-12-10
 

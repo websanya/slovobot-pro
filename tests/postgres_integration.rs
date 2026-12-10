@@ -1,3 +1,6 @@
+#[path = "common/anek_mock.rs"]
+mod anek_mock;
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -35,6 +38,204 @@ async fn maybe_test_db() -> Option<Database> {
     let db = Database::from_pool(pool);
     db.migrate().await.expect("run migrations");
     Some(db)
+}
+
+#[tokio::test]
+async fn anek_category_buffers_keep_freshness_and_archive_isolation() {
+    use slovobot_pro::features::jokes::{
+        AnekCategory, AnekRequest, anek_search_cache, get_anekdot,
+    };
+    use slovobot_pro::observability::Metrics;
+    use tokio_util::task::TaskTracker;
+
+    let Some(db) = maybe_test_db().await else {
+        return;
+    };
+    let connection_options = db.pool().connect_options();
+    let isolated_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("CREATE TEMP TABLE anek_cache (LIKE anek_cache INCLUDING ALL)")
+                    .execute(conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_with(connection_options.as_ref().clone())
+        .await
+        .unwrap();
+    let pool = &isolated_pool;
+    let shared = ("Один анекдот в двух категориях".to_owned(), None);
+    assert_eq!(
+        anek::store_jokes(pool, "random", std::slice::from_ref(&shared))
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        anek::store_jokes(pool, "random", std::slice::from_ref(&shared))
+            .await
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        anek::store_jokes(pool, "fresh", &[shared.clone(), shared.clone()])
+            .await
+            .unwrap(),
+        1
+    );
+    sqlx::query(
+        "UPDATE anek_cache SET fetched_at = NOW() - INTERVAL '7 hours' WHERE category = 'fresh'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        anek::store_jokes(pool, "fresh", &[(" ".to_owned(), None)])
+            .await
+            .unwrap(),
+        0
+    );
+    let stale = anek::count_category_buffer(pool, "fresh", 6).await.unwrap();
+    assert_eq!((stale.unserved, stale.fresh_unserved), (1, 0));
+    assert!(
+        anek::store_jokes(pool, "other", std::slice::from_ref(&shared))
+            .await
+            .is_err()
+    );
+
+    const FRESH: &str = r#"<div class="topicbox" data-id="500010"><div class="text">Новый выпуск анекдотов</div></div>"#;
+    const BEST: &str = r#"<div class="topicbox" data-id="500011"><div class="text">Лучший анекдот за год</div></div>"#;
+    const WEEK: &str = r#"<div class="topicbox" data-id="500013"><div class="text">Лучший анекдот за неделю</div></div>"#;
+    const MONTH: &str = r#"<div class="topicbox" data-id="500015"><div class="text">Лучший анекдот за месяц</div></div>"#;
+    const RANDOM: &str = r#"<div class="topicbox" data-id="500014"><div class="text">Случайный анекдот из нового запаса</div></div>"#;
+    const OLD: &str = r#"<div class="topicbox" data-id="500012"><div class="text">Анекдот из старого выпуска</div></div>"#;
+    let mock = anek_mock::AnekMock::start(&[
+        ("/release/anekdot/day/", 500, ""),
+        ("/release/anekdot/day/", 200, FRESH),
+        ("/release/anekdot/week/", 200, ""),
+        ("/release/anekdot/month/", 200, ""),
+        ("/release/anekdot/year/", 200, BEST),
+        ("/release/anekdot/week/", 200, WEEK),
+        ("/release/anekdot/week/", 200, WEEK),
+        ("/release/anekdot/week/", 200, WEEK),
+        ("/release/anekdot/month/", 200, MONTH),
+        ("/release/anekdot/year/*", 200, OLD),
+        ("/random/anekdot/", 200, RANDOM),
+        ("/release/anekdot/day/", 200, FRESH),
+    ])
+    .await;
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let tasks = TaskTracker::new();
+    let metrics = Arc::new(Metrics::default());
+    let cache = anek_search_cache();
+    let get = |category| {
+        get_anekdot(
+            pool,
+            &http,
+            &metrics,
+            &tasks,
+            &cache,
+            &mock.base_url,
+            AnekRequest::Category(category),
+        )
+    };
+
+    assert_eq!(
+        get(AnekCategory::Fresh).await.unwrap().unwrap().body,
+        shared.0
+    );
+    assert_eq!(
+        get(AnekCategory::Fresh).await.unwrap().unwrap().body,
+        "Новый выпуск анекдотов"
+    );
+    assert_eq!(
+        get(AnekCategory::Best).await.unwrap().unwrap().body,
+        "Лучший анекдот за год"
+    );
+    sqlx::query("UPDATE anek_cache SET serve_count = 0, fetched_at = NOW() - INTERVAL '25 hours' WHERE category = 'best'")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        get(AnekCategory::Best).await.unwrap().unwrap().body,
+        "Лучший анекдот за неделю"
+    );
+    assert_eq!(
+        get(AnekCategory::Best).await.unwrap().unwrap().body,
+        "Лучший анекдот за год"
+    );
+    assert_eq!(
+        get(AnekCategory::Best).await.unwrap().unwrap().body,
+        "Лучший анекдот за месяц"
+    );
+    assert_eq!(
+        get(AnekCategory::Old).await.unwrap().unwrap().body,
+        "Анекдот из старого выпуска"
+    );
+    assert_eq!(
+        anek::pop_lru_joke(pool, "random")
+            .await
+            .unwrap()
+            .unwrap()
+            .body,
+        shared.0
+    );
+    assert_eq!(
+        get(AnekCategory::Random).await.unwrap().unwrap().body,
+        "Случайный анекдот из нового запаса"
+    );
+    let fresh_rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM anek_cache WHERE category = 'fresh'")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(fresh_rows, 1);
+
+    let unseen = ("Анекдот в запасе дневного выпуска".to_owned(), None);
+    anek::store_jokes(pool, "fresh", std::slice::from_ref(&unseen))
+        .await
+        .unwrap();
+    assert_eq!(
+        get(AnekCategory::Fresh).await.unwrap().unwrap().body,
+        unseen.0
+    );
+    tasks.close();
+    tokio::time::timeout(std::time::Duration::from_secs(5), tasks.wait())
+        .await
+        .unwrap();
+    let served_fresh = anek::count_category_buffer(pool, "fresh", 6).await.unwrap();
+    assert_eq!((served_fresh.unserved, served_fresh.fresh_unserved), (0, 0));
+    mock.finish().await;
+
+    let duplicate = ("Новый выпуск анекдотов".to_owned(), None);
+    assert_eq!(
+        anek::store_jokes(pool, "fresh", &[duplicate])
+            .await
+            .unwrap(),
+        1
+    );
+    let url: Option<String> = sqlx::query_scalar(
+        "SELECT source_url FROM anek_cache WHERE category = 'fresh' AND content_hash = $1",
+    )
+    .bind(anek::hash_joke("Новый выпуск анекдотов"))
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(url.as_deref(), Some("https://www.anekdot.ru/id/500010/"));
+
+    let week = ("Лучший анекдот за неделю".to_owned(), None);
+    sqlx::query("UPDATE anek_cache SET serve_count = 0, fetched_at = NOW() - INTERVAL '25 hours' WHERE category = 'best' AND content_hash = $1")
+        .bind(anek::hash_joke(&week.0))
+        .execute(pool)
+        .await
+        .unwrap();
+    let before = anek::count_category_buffer(pool, "best", 24).await.unwrap();
+    assert_eq!((before.unserved, before.fresh_unserved), (1, 0));
+    anek::store_jokes(pool, "best", &[week]).await.unwrap();
+    let after = anek::count_category_buffer(pool, "best", 24).await.unwrap();
+    assert_eq!((after.unserved, after.fresh_unserved), (1, 1));
 }
 
 #[tokio::test]
@@ -631,29 +832,6 @@ async fn full_postgres_integration_suite() {
     // Prune helper smoke check
     let _ = media_pool::prune_old_sent_media(pool, 14).await.unwrap();
 
-    // 7b. Anek UNNEST store + O(1) LRU pop
-    let stored = anek::store_jokes(
-        pool,
-        &[
-            (
-                "Интеграционный тестовый анекдот про компилятор Rust 1".to_owned(),
-                Some("https://www.anekdot.ru/id/999001/".to_owned()),
-            ),
-            (
-                "Интеграционный тестовый анекдот про PostgreSQL 19".to_owned(),
-                Some("https://www.anekdot.ru/id/999002/".to_owned()),
-            ),
-        ],
-    )
-    .await
-    .unwrap();
-    assert!(stored <= 2);
-    let popped = anek::pop_lru_joke(pool)
-        .await
-        .unwrap()
-        .expect("anek cache must return a joke");
-    assert!(!popped.body.is_empty());
-
     // 8. Quote settings persistence (including glass, backdrop, partial quote mode, topic badge)
     let mut qs = QuoteSettings::default_for(chat_id, 2.0);
     assert!(qs.include_reply && qs.include_media);
@@ -1226,6 +1404,8 @@ fn test_bot_state(db: &Database) -> (AppBot, AppState) {
         metrics: Default::default(),
         bot_username: Arc::new("testbot".to_owned()),
         bot_user_id: 1,
+        anekdot_base_url: slovobot_pro::features::jokes::ANEKDOT_BASE_URL.into(),
+        anek_searches: slovobot_pro::features::jokes::anek_search_cache(),
         llm_cooldowns: Cache::new(10),
         dm_forward_batches: Default::default(),
         tasks: Default::default(),

@@ -22,6 +22,7 @@ use slovobot_pro::bot::quote_handler::flush_all_dm_batches;
 use slovobot_pro::bot::{AppBot, AppState};
 use slovobot_pro::config::AppConfig;
 use slovobot_pro::db::{Database, media_pool, nofuck};
+use slovobot_pro::features::jokes::{ANEKDOT_BASE_URL, anek_search_cache};
 use slovobot_pro::observability::otel::{OtelConfig, OtelLayer};
 use slovobot_pro::observability::{
     Metrics, RuntimeSnapshot, init_tracing, run_healthcheck_probe, run_http_server,
@@ -270,6 +271,8 @@ async fn async_main(args: Vec<String>) -> Result<()> {
         metrics: Arc::clone(&metrics),
         bot_username: Arc::new(bot_username),
         bot_user_id,
+        anekdot_base_url: ANEKDOT_BASE_URL.into(),
+        anek_searches: anek_search_cache(),
         llm_cooldowns,
         dm_forward_batches: Arc::new(DashMap::new()),
         tasks: tasks.clone(),
@@ -300,6 +303,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
         let gif_enabled = state.gif_enabled.clone();
         let toxic_holders = state.toxic_holders.clone();
         let chat_ranks = state.chat_ranks.clone();
+        let anek_searches = state.anek_searches.clone();
         let llm_cooldowns = state.llm_cooldowns.clone();
         let pending_pack_creations = state.pending_pack_creations.clone();
         let pending_pack_imports = state.pending_pack_imports.clone();
@@ -315,6 +319,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
             gif_enabled: gif_enabled.entry_count() as usize,
             toxic_holders: toxic_holders.entry_count() as usize,
             chat_ranks: chat_ranks.entry_count() as usize,
+            anek_searches: anek_searches.entry_count() as usize,
             llm_cooldowns: llm_cooldowns.entry_count() as usize,
             pending_pack_creations: pending_pack_creations.entry_count() as usize,
             pending_pack_imports: pending_pack_imports.entry_count() as usize,

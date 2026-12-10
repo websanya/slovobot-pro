@@ -1,3 +1,5 @@
+#[path = "common/anek_mock.rs"]
+mod anek_mock;
 #[path = "common/telegram_mock.rs"]
 mod telegram_mock;
 
@@ -88,6 +90,8 @@ impl TestContext {
             metrics,
             bot_username: Arc::new("e2etestbot".to_owned()),
             bot_user_id: BOT_ID,
+            anekdot_base_url: mock.url().to_string().into(),
+            anek_searches: slovobot_pro::features::jokes::anek_search_cache(),
             llm_cooldowns: Cache::new(100),
             dm_forward_batches: Default::default(),
             tasks: Default::default(),
@@ -254,6 +258,56 @@ async fn chat_settings(pool: &PgPool, chat_id: i64) -> (bool, bool, bool, bool, 
 }
 
 #[tokio::test]
+async fn anek_dispatches_periods_rotates_search_and_reports_empty_results() {
+    const USER: i64 = 880073;
+    const ARCHIVE: &str =
+        r#"<div class="topicbox" data-id="550010"><div class="text">Анекдот из архива</div></div>"#;
+    const SEARCH: &str = r#"
+        <div class="topicbox" data-t="s" data-id="550013"><div class="text">История из поиска</div></div>
+        <div class="topicbox" data-t="j" data-id="550011"><div class="text">Первый анекдот про кота</div></div>
+        <div class="topicbox" data-t="j" data-id="550012"><div class="text">Второй анекдот про кота</div></div>
+    "#;
+    let Some(mut ctx) = TestContext::new(&[USER], &[USER]).await else {
+        return;
+    };
+    let source = anek_mock::AnekMock::start(&[
+        ("/release/anekdot/year/2004/", 200, ARCHIVE),
+        ("/release/anekdot/month/", 200, ARCHIVE),
+        ("/release/anekdot/year/", 200, ARCHIVE),
+        ("/search/?query=cat+test", 200, SEARCH),
+        ("/search/?query=missing", 200, ""),
+        ("/search/?query=missing", 200, ""),
+    ])
+    .await;
+    ctx.state.anekdot_base_url = source.base_url.clone().into();
+    let long = format!("/anek {}", "а".repeat(121));
+    for (i, (command, expected)) in [
+        ("/anek 2004", "Анекдот из архива"),
+        ("/анек месяц", "Анекдот из архива"),
+        ("/anek year", "Анекдот из архива"),
+        ("/анек поиск cat  test", "Первый анекдот про кота"),
+        ("/anek cat test", "Второй анекдот про кота"),
+        ("/anek search cat test", "Первый анекдот про кота"),
+        ("/anek missing", "По этой теме анекдотов не нашлось."),
+        ("/anek missing", "По этой теме анекдотов не нашлось."),
+        (&long, "Введите тему длиной до 120 символов."),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        ctx.mock.take_requests();
+        ctx.send(message(USER, i as i32 + 1, USER, command)).await;
+        ctx.drain().await;
+        let reply = only_request(&ctx.mock, "sendMessage");
+        assert!(
+            reply.fields["text"].as_str().unwrap().starts_with(expected),
+            "{command}"
+        );
+    }
+    source.finish().await;
+}
+
+#[tokio::test]
 async fn observability_http_reports_liveness_and_readiness() {
     const USER: i64 = 880072;
     let Some(ctx) = TestContext::new(&[USER], &[USER]).await else {
@@ -267,6 +321,7 @@ async fn observability_http_reports_liveness_and_readiness() {
     metrics.set_runtime_probe(Arc::new(move || {
         slovobot_pro::observability::RuntimeSnapshot {
             known_chats: known_chats.entry_count() as usize,
+            anek_searches: 2,
             ..Default::default()
         }
     }));
@@ -360,6 +415,7 @@ async fn observability_http_reports_liveness_and_readiness() {
         "slovobot_updates_by_kind_total{kind=\"edited_message\"} 1",
         "slovobot_commands_by_name_total{command=\"help\"} 1",
         "slovobot_cache_entries{cache=\"known_chats\"} 1",
+        "slovobot_cache_entries{cache=\"anek_searches\"} 2",
     ] {
         assert!(
             output.lines().any(|sample| sample == line),

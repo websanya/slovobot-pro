@@ -25,7 +25,7 @@ use crate::db::rep;
 use crate::db::stats as db_stats;
 use crate::db::toxic;
 use crate::error::AppResult;
-use crate::features::jokes::{self, AiJokeOutcome};
+use crate::features::jokes::{self, AiJokeOutcome, AnekRequest};
 use crate::features::reputation::{
     RatingCommandsAction, format_leaderboard, format_triggers_message, parse_rating_commands_args,
 };
@@ -472,6 +472,19 @@ async fn run_command(
             }
         }
         BotCommand::Anek => {
+            let request = jokes::parse_anek_request(args);
+            if request == AnekRequest::QueryTooLong {
+                send_html(
+                    bot,
+                    &state.metrics,
+                    chat_id,
+                    thread_id,
+                    Some(msg.id),
+                    "Введите тему длиной до 120 символов.",
+                )
+                .await?;
+                return Ok(());
+            }
             let bot_c = bot.clone();
             let state_c = state.clone();
             let msg_id = msg.id;
@@ -484,37 +497,36 @@ async fn run_command(
                     ChatAction::Typing,
                 )
                 .await;
-                match jokes::get_random_anekdot(
+                let is_search = matches!(request, AnekRequest::Search(_));
+                let reply: std::borrow::Cow<str> = match jokes::get_anekdot(
                     state_c.db.pool(),
                     &state_c.http,
                     &state_c.metrics,
                     &state_c.tasks,
+                    &state_c.anek_searches,
+                    &state_c.anekdot_base_url,
+                    request,
                 )
-                .await?
+                .await
                 {
-                    Some(joke) => {
-                        send_html(
-                            &bot_c,
-                            &state_c.metrics,
-                            chat_id,
-                            thread_id,
-                            Some(msg_id),
-                            &jokes::format_anekdot_html(&joke),
-                        )
-                        .await?;
+                    Ok(Some(joke)) => jokes::format_anekdot_html(&joke).into(),
+                    Ok(None) if is_search => "По этой теме анекдотов не нашлось.".into(),
+                    Ok(None) => "Не удалось загрузить анекдот. Попробуйте чуть позже.".into(),
+                    Err(err) => {
+                        record_span_error(&err);
+                        warn!(error_kind = err.kind_str(), "failed to get anekdot");
+                        "Не удалось загрузить анекдот. Попробуйте чуть позже.".into()
                     }
-                    None => {
-                        send_html(
-                            &bot_c,
-                            &state_c.metrics,
-                            chat_id,
-                            thread_id,
-                            Some(msg_id),
-                            "Не удалось загрузить анекдот с anekdot.ru — попробуйте чуть позже.",
-                        )
-                        .await?;
-                    }
-                }
+                };
+                send_html(
+                    &bot_c,
+                    &state_c.metrics,
+                    chat_id,
+                    thread_id,
+                    Some(msg_id),
+                    &reply,
+                )
+                .await?;
                 Ok(())
             });
         }

@@ -17,6 +17,7 @@ use tokio_util::task::TaskTracker;
 use crate::config::AppConfig;
 use crate::db::Database;
 use crate::db::rep::ChatRepTriggers;
+use crate::features::jokes::AnekSearchEntry;
 use crate::observability::Metrics;
 use crate::render::QuoteRenderer;
 use crate::render::assets::AssetCache;
@@ -51,6 +52,8 @@ pub struct AppState {
     pub metrics: Arc<Metrics>,
     pub bot_username: Arc<String>,
     pub bot_user_id: i64,
+    pub anekdot_base_url: Arc<str>,
+    pub anek_searches: SyncCache<String, Arc<AnekSearchEntry>>,
     pub llm_cooldowns: SyncCache<i64, Instant>,
     pub dm_forward_batches: Arc<DashMap<(i64, i64), quote_handler::PendingForwardBatch>>,
     pub tasks: TaskTracker,

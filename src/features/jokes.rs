@@ -1,10 +1,11 @@
-use std::sync::Arc;
-use std::sync::LazyLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 use moka::ops::compute::Op;
 use moka::sync::Cache as SyncCache;
+use rand::RngExt;
 use scraper::{Html, Node, Selector};
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
@@ -13,12 +14,19 @@ use tracing::{Instrument, Span, field, info_span, warn};
 
 use crate::config::LlmConfig;
 use crate::db::anek::{self, CachedJoke};
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::features::text::escape_html;
 use crate::observability::{AnekdotOutcome, Metrics, record_span_error};
 use crate::render::assets::read_response_bytes_limited;
 
-const ANEKDOT_RANDOM_URL: &str = "https://www.anekdot.ru/random/anekdot/";
+pub const ANEKDOT_BASE_URL: &str = "https://www.anekdot.ru";
+const ANEKDOT_MONTH_PATH: &str = "/release/anekdot/month/";
+const ANEKDOT_YEAR_PATH: &str = "/release/anekdot/year/";
+const ANEKDOT_USER_AGENT: &str = concat!(
+    "slovobot-pro/",
+    env!("CARGO_PKG_VERSION"),
+    " (+https://github.com/websanya/slovobot-pro)"
+);
 const MAX_ANEKDOT_HTML_BYTES: usize = 2 * 1024 * 1024;
 const MAX_LLM_RESPONSE_BYTES: usize = 512 * 1024;
 const MAX_LLM_TOPIC_CHARS: usize = 200;
@@ -27,22 +35,136 @@ static BOX_SEL: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("div.topicbox[data-id]").expect("valid css selector"));
 static TEXT_SEL: LazyLock<Selector> =
     LazyLock::new(|| Selector::parse("div.text").expect("valid css selector"));
-static ANEK_PREFETCH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+static ANEK_PREFETCH_IN_FLIGHT: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
 
-struct PrefetchResetGuard;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AnekCategory {
+    Random = 0,
+    Fresh = 1,
+    Best = 2,
+    Old = 3,
+}
 
-impl Drop for PrefetchResetGuard {
-    fn drop(&mut self) {
-        ANEK_PREFETCH_IN_FLIGHT.store(false, Ordering::Release);
+impl AnekCategory {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Random => "random",
+            Self::Fresh => "fresh",
+            Self::Best => "best",
+            Self::Old => "old",
+        }
+    }
+
+    fn path(self) -> Cow<'static, str> {
+        match self {
+            Self::Random => "/random/anekdot/".into(),
+            Self::Fresh => "/release/anekdot/day/".into(),
+            Self::Best => "/release/anekdot/week/".into(),
+            Self::Old => format!(
+                "{ANEKDOT_YEAR_PATH}{}/",
+                rand::rng().random_range(1996..=2012)
+            )
+            .into(),
+        }
+    }
+
+    fn freshness_hours(self) -> i32 {
+        match self {
+            Self::Fresh => anek::FRESH_HOURS,
+            Self::Best => 24,
+            Self::Random | Self::Old => 0,
+        }
     }
 }
 
-pub fn parse_anekdot_html(html: &str) -> Vec<(String, Option<String>)> {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AnekRequest {
+    Category(AnekCategory),
+    PeriodMonth,
+    PeriodYear,
+    Year(u16),
+    Search(String),
+    QueryTooLong,
+}
+
+pub fn parse_anek_request(args: &str) -> AnekRequest {
+    use AnekCategory::{Best, Fresh, Old, Random};
+
+    let collapsed = args.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower = collapsed.to_lowercase();
+    match lower.as_str() {
+        "" => return AnekRequest::Category(Random),
+        "fresh"
+        | "new"
+        | "day"
+        | "today"
+        | "свежий"
+        | "свежие"
+        | "свежее"
+        | "свежак"
+        | "день"
+        | "сегодня"
+        | "актуальный"
+        | "актуальные" => return AnekRequest::Category(Fresh),
+        "best" | "top" | "week" | "лучший" | "лучшие" | "лучшее" | "топ" | "неделя" =>
+        {
+            return AnekRequest::Category(Best);
+        }
+        "old" | "classic" | "retro" | "бородатый" | "бородатые" | "борода" | "старый"
+        | "старые" | "классика" | "ретро" => return AnekRequest::Category(Old),
+        "month" | "месяц" => return AnekRequest::PeriodMonth,
+        "year" | "год" => return AnekRequest::PeriodYear,
+        _ => {}
+    }
+    if lower.len() == 4
+        && lower.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(year @ 1996..=2018) = lower.parse()
+    {
+        return AnekRequest::Year(year);
+    }
+    let query = if matches!(lower.split_once(' '), Some(("search" | "поиск", _)))
+        && let Some((_, query)) = collapsed.split_once(' ')
+    {
+        query
+    } else {
+        &collapsed
+    };
+    if query.chars().count() > 120 {
+        AnekRequest::QueryTooLong
+    } else {
+        AnekRequest::Search(query.to_owned())
+    }
+}
+
+struct PrefetchResetGuard(AnekCategory);
+
+impl Drop for PrefetchResetGuard {
+    fn drop(&mut self) {
+        ANEK_PREFETCH_IN_FLIGHT[self.0 as usize].store(false, Ordering::Release);
+    }
+}
+
+pub struct AnekSearchEntry {
+    jokes: Vec<CachedJoke>,
+    cursor: AtomicUsize,
+}
+
+pub fn anek_search_cache() -> SyncCache<String, Arc<AnekSearchEntry>> {
+    SyncCache::builder()
+        .max_capacity(256)
+        .time_to_live(Duration::from_secs(30 * 60))
+        .build()
+}
+
+pub fn parse_anekdot_html_filtered(html: &str, jokes_only: bool) -> Vec<(String, Option<String>)> {
     let document = Html::parse_document(html);
 
     let mut out = Vec::new();
     let mut body = String::with_capacity(256);
     for topic in document.select(&BOX_SEL) {
+        if jokes_only && matches!(topic.value().attr("data-t"), Some(kind) if kind != "j") {
+            continue;
+        }
         let data_id = topic.value().attr("data-id").unwrap_or("").trim();
         let Some(text_el) = topic.select(&TEXT_SEL).next() else {
             continue;
@@ -62,7 +184,7 @@ pub fn parse_anekdot_html(html: &str) -> Vec<(String, Option<String>)> {
             continue;
         }
         let url = if !data_id.is_empty() && data_id.bytes().all(|b| b.is_ascii_digit()) {
-            Some(format!("https://www.anekdot.ru/id/{data_id}/"))
+            Some(format!("{ANEKDOT_BASE_URL}/id/{data_id}/"))
         } else {
             None
         };
@@ -71,58 +193,173 @@ pub fn parse_anekdot_html(html: &str) -> Vec<(String, Option<String>)> {
     out
 }
 
-pub async fn get_random_anekdot(
+pub async fn get_anekdot(
     pool: &PgPool,
     http: &reqwest::Client,
     metrics: &Arc<Metrics>,
     tasks: &TaskTracker,
+    searches: &SyncCache<String, Arc<AnekSearchEntry>>,
+    base_url: &str,
+    request: AnekRequest,
 ) -> AppResult<Option<CachedJoke>> {
-    let unserved = anek::count_unserved_jokes(pool).await.unwrap_or(0);
-    if unserved == 0 {
-        // Cold or exhausted unserved cache: fetch once synchronously, falling back to cached jokes on failure
-        match fetch_and_cache_anekdots(pool, http, metrics).await {
-            Ok(n) => {
-                if n == 0 {
-                    warn!("anekdot.ru scrape returned 0 new jokes");
+    let (path, query) = match request {
+        AnekRequest::Category(category) => {
+            return get_category_anekdot(pool, http, metrics, tasks, base_url, category).await;
+        }
+        AnekRequest::PeriodMonth => (Cow::Borrowed(ANEKDOT_MONTH_PATH), None),
+        AnekRequest::PeriodYear => (Cow::Borrowed(ANEKDOT_YEAR_PATH), None),
+        AnekRequest::Year(year) => (Cow::Owned(format!("{ANEKDOT_YEAR_PATH}{year}/")), None),
+        AnekRequest::Search(query) => (Cow::Borrowed("/search/"), Some(query)),
+        AnekRequest::QueryTooLong => return Ok(None),
+    };
+    let key = match &query {
+        Some(query) => format!("search:{}", query.to_lowercase()),
+        None => path.to_string(),
+    };
+    let entry = if let Some(entry) = searches.get(&key) {
+        entry
+    } else {
+        let jokes = anekdot_fetch(
+            metrics,
+            async { fetch_anekdot_page(http, base_url, &path, query.as_deref()).await },
+            Vec::len,
+        )
+        .await?;
+        if jokes.is_empty() {
+            return Ok(None);
+        }
+        let entry = Arc::new(AnekSearchEntry {
+            jokes: jokes
+                .into_iter()
+                .map(|(body, source_url)| CachedJoke {
+                    id: 0,
+                    body,
+                    source_url,
+                })
+                .collect(),
+            cursor: AtomicUsize::new(0),
+        });
+        searches.entry(key).or_insert(entry).into_value()
+    };
+    let cursor = entry.cursor.fetch_add(1, Ordering::Relaxed);
+    Ok(Some(entry.jokes[cursor % entry.jokes.len()].clone()))
+}
+
+async fn get_category_anekdot(
+    pool: &PgPool,
+    http: &reqwest::Client,
+    metrics: &Arc<Metrics>,
+    tasks: &TaskTracker,
+    base_url: &str,
+    category: AnekCategory,
+) -> AppResult<Option<CachedJoke>> {
+    let hours = category.freshness_hours();
+    let stats = anek::count_category_buffer(pool, category.as_str(), hours).await?;
+    let available = if hours > 0 {
+        stats.fresh_unserved
+    } else {
+        stats.unserved
+    };
+    let mut stale_fallback = false;
+    if available == 0 {
+        let paths = category.path();
+        let paths = [paths.as_ref(), ANEKDOT_MONTH_PATH, ANEKDOT_YEAR_PATH];
+        let try_archive = category == AnekCategory::Best && stats.unserved == 0;
+        let paths = if try_archive { &paths[..] } else { &paths[..1] };
+        for path in paths {
+            match fetch_and_cache_anekdots(pool, http, metrics, base_url, category, path).await {
+                Ok(0) => continue,
+                Ok(_) if try_archive => {
+                    // A refreshed duplicate may already have been served.
+                    if let Some(joke) =
+                        anek::pop_joke(pool, category.as_str(), Some(hours), true).await?
+                    {
+                        return Ok(Some(joke));
+                    }
                 }
-            }
-            Err(err) => {
-                warn!(error = %err, "failed to fetch fresh jokes from anekdot.ru; falling back to cache");
+                Ok(_) => break,
+                Err(err) if !matches!(err, AppError::Database(_)) => {
+                    warn!(
+                        error_kind = err.kind_str(),
+                        "failed to fetch jokes from anekdot.ru"
+                    );
+                    stale_fallback = true;
+                    break;
+                }
+                Err(err) => return Err(err),
             }
         }
-    } else if unserved < 5
-        && ANEK_PREFETCH_IN_FLIGHT
+    } else if available < 5
+        && ANEK_PREFETCH_IN_FLIGHT[category as usize]
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     {
-        // Non-blocking background refill while serving immediately from the remaining unserved buffer
-        let pool_bg = pool.clone();
-        let http_bg = http.clone();
+        let guard = PrefetchResetGuard(category);
+        let pool = pool.clone();
+        let http = http.clone();
         let metrics = Arc::clone(metrics);
+        let base_url = base_url.to_owned();
         tasks.spawn(
             async move {
-                let _guard = PrefetchResetGuard;
-                match fetch_and_cache_anekdots(&pool_bg, &http_bg, &metrics).await {
-                    Ok(0) => warn!("background anekdot.ru prefetch returned 0 new jokes"),
-                    Ok(_) => {}
-                    Err(err) => warn!(error = %err, "background anekdot.ru prefetch failed"),
+                let _guard = guard;
+                if let Err(err) = fetch_and_cache_anekdots(
+                    &pool,
+                    &http,
+                    &metrics,
+                    &base_url,
+                    category,
+                    &category.path(),
+                )
+                .await
+                {
+                    warn!(
+                        error_kind = err.kind_str(),
+                        "background anekdot.ru prefetch failed"
+                    );
                 }
             }
             .in_current_span(),
         );
     }
-    anek::pop_lru_joke(pool).await
+
+    if hours > 0 {
+        let unserved_only = category == AnekCategory::Best;
+        let recent = anek::pop_joke(pool, category.as_str(), Some(hours), unserved_only).await?;
+        if recent.is_some() || (category == AnekCategory::Fresh && !stale_fallback) {
+            return Ok(recent);
+        }
+    }
+    anek::pop_lru_joke(pool, category.as_str()).await
 }
 
 async fn fetch_and_cache_anekdots(
     pool: &PgPool,
     http: &reqwest::Client,
     metrics: &Metrics,
+    base_url: &str,
+    category: AnekCategory,
+    path: &str,
 ) -> AppResult<usize> {
+    anekdot_fetch(
+        metrics,
+        async {
+            let jokes = fetch_anekdot_page(http, base_url, path, None).await?;
+            anek::store_jokes(pool, category.as_str(), &jokes).await
+        },
+        |count| *count,
+    )
+    .await
+}
+
+async fn anekdot_fetch<T>(
+    metrics: &Metrics,
+    fetch: impl Future<Output = AppResult<T>>,
+    count: impl FnOnce(&T) -> usize,
+) -> AppResult<T> {
     async {
-        let result = fetch_anekdot_page(pool, http).await;
+        let result = fetch.await;
         metrics.record_anekdot_fetch(match &result {
-            Ok(0) => AnekdotOutcome::Empty,
+            Ok(value) if count(value) == 0 => AnekdotOutcome::Empty,
             Ok(_) => AnekdotOutcome::Ok,
             Err(err) => {
                 record_span_error(err);
@@ -139,31 +376,38 @@ async fn fetch_and_cache_anekdots(
     .await
 }
 
-async fn fetch_anekdot_page(pool: &PgPool, http: &reqwest::Client) -> AppResult<usize> {
-    let resp = http
-        .get(ANEKDOT_RANDOM_URL)
-        .header(
-            reqwest::header::USER_AGENT,
-            "slovobot-pro/0.1 (+https://github.com/websanya/slovobot-pro)",
-        )
-        .timeout(Duration::from_secs(12))
+async fn fetch_anekdot_page(
+    http: &reqwest::Client,
+    base_url: &str,
+    path: &str,
+    query: Option<&str>,
+) -> AppResult<Vec<(String, Option<String>)>> {
+    let mut req = http
+        .get(format!("{}{path}", base_url.trim_end_matches('/')))
+        .header(reqwest::header::USER_AGENT, ANEKDOT_USER_AGENT)
+        .timeout(Duration::from_secs(12));
+    let jokes_only = query.is_some();
+    if let Some(query) = query {
+        req = req.query(&[("query", query)]);
+    }
+    let resp = req
         .send()
-        .await?
-        .error_for_status()?;
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(reqwest::Error::without_url)?;
     let bytes = read_response_bytes_limited(resp, MAX_ANEKDOT_HTML_BYTES)
         .await
         .ok_or_else(|| {
-            crate::error::AppError::Other(anyhow::anyhow!("anekdot.ru response too large"))
+            AppError::Other(anyhow::anyhow!(
+                "could not read anekdot.ru response within byte limit"
+            ))
         })?;
-    let parsed = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         let html = String::from_utf8_lossy(&bytes);
-        parse_anekdot_html(&html)
+        parse_anekdot_html_filtered(&html, jokes_only)
     })
     .await
-    .map_err(|err| {
-        crate::error::AppError::Other(anyhow::anyhow!("anek parse task failed: {err}"))
-    })?;
-    anek::store_jokes(pool, &parsed).await
+    .map_err(|err| AppError::Other(anyhow::anyhow!("anek parse task failed: {err}")))
 }
 
 pub fn format_anekdot_html(joke: &CachedJoke) -> String {
@@ -266,7 +510,7 @@ pub async fn generate_ai_joke(
         messages: vec![
             ChatMessage {
                 role: "system",
-                content: "Ты остроумный автор коротких анекдотов на русском языке. Отвечай ТОЛЬКО текстом самого анекдота (2-6 строк), без вступлений, пояснений и кавычек. Пиши е вместо ё.".to_owned(),
+                content: "Ты остроумный автор коротких анекдотов на русском языке. Отвечай ТОЛЬКО текстом самого анекдота (2-6 строк), без вступлений, пояснений и кавычек. Пиши е во всех словах, где возможен такой вариант.".to_owned(),
             },
             ChatMessage {
                 role: "user",
@@ -333,6 +577,10 @@ async fn request_ai_joke(req: reqwest::RequestBuilder) -> AiJokeOutcome {
 }
 
 #[cfg(test)]
+#[path = "../../tests/common/anek_mock.rs"]
+mod anek_mock;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -341,17 +589,96 @@ mod tests {
         let html = r#"
         <html><body>
             <div class="topicbox" data-id="123456">
-                <div class="text">— Почему программисты на Rust спокойные?<br>— Потому что компилятор уже всё проверил.</div>
+                <div class="text">Почему программисты на Rust спокойные?<br>Компилятор уже проверил код.</div>
             </div>
             <div class="topicbox" data-id="bad"><div class="text">tiny</div></div>
         </body></html>"#;
-        let parsed = parse_anekdot_html(html);
+        let parsed = parse_anekdot_html_filtered(html, false);
         assert_eq!(parsed.len(), 1);
-        assert!(parsed[0].0.contains("компилятор"));
+        assert!(parsed[0].0.contains("Компилятор"));
         assert!(parsed[0].0.contains('\n'));
         assert_eq!(
             parsed[0].1.as_deref(),
             Some("https://www.anekdot.ru/id/123456/")
         );
+    }
+    #[test]
+    fn parses_anek_modes_and_normalizes_search() {
+        use AnekCategory::{Best, Fresh, Old, Random};
+        use AnekRequest::*;
+
+        for (alias, expected) in [
+            (" ", Category(Random)),
+            ("TODAY", Category(Fresh)),
+            ("  Актуальные ", Category(Fresh)),
+            ("неделя", Category(Best)),
+            ("TOP", Category(Best)),
+            ("классика", Category(Old)),
+            ("old", Category(Old)),
+            ("месяц", PeriodMonth),
+            ("year", PeriodYear),
+            ("1996", Year(1996)),
+            ("2018", Year(2018)),
+            ("2019", Search("2019".to_owned())),
+            ("Поиск", Search("Поиск".to_owned())),
+            ("SEARCH   best", Search("best".to_owned())),
+            ("Поиск  Коты\nи   мыши", Search("Коты и мыши".to_owned())),
+        ] {
+            assert_eq!(parse_anek_request(alias), expected, "{alias:?}");
+        }
+        let query = "а".repeat(120);
+        assert_eq!(
+            parse_anek_request(&format!("search {query}")),
+            Search(query.clone())
+        );
+        assert_eq!(parse_anek_request(&format!("поиск {query}а")), QueryTooLong);
+    }
+
+    #[tokio::test]
+    async fn search_filters_content_shares_rotation_across_case_and_retries_failures() {
+        const HTML: &str = r#"
+          <div class="topicbox" data-id="500001" data-t="s"><div class="text">История вместо анекдота</div></div>
+          <div class="topicbox" data-id="500002" data-t="j"><div class="text">Первый анекдот из поиска</div></div>
+          <div class="topicbox" data-id="500003"><div class="text">Второй анекдот из поиска</div></div>
+        "#;
+        let mock = anek_mock::AnekMock::start(&[
+            ("/search/?query=%D0%9A%D0%BE%D1%82%26x", 500, ""),
+            ("/search/?query=%D0%9A%D0%BE%D1%82%26x", 200, ""),
+            ("/search/?query=%D0%9A%D0%BE%D1%82%26x", 200, HTML),
+        ])
+        .await;
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://unused@127.0.0.1:1/unused")
+            .unwrap();
+        let tasks = TaskTracker::new();
+        let metrics = Arc::new(Metrics::default());
+        let cache = anek_search_cache();
+        let request = |args| {
+            get_anekdot(
+                &pool,
+                &http,
+                &metrics,
+                &tasks,
+                &cache,
+                &mock.base_url,
+                parse_anek_request(args),
+            )
+        };
+        let error = request("поиск Кот&x").await.unwrap_err();
+        assert!(!error.to_string().contains("%D0%9A%D0%BE%D1%82%26x"));
+        assert!(request("поиск Кот&x").await.unwrap().is_none());
+        assert_eq!(cache.entry_count(), 0);
+        for (args, id) in [
+            ("поиск Кот&x", "500002"),
+            ("кот&X", "500003"),
+            ("КОТ&x", "500002"),
+        ] {
+            let joke = request(args).await.unwrap().unwrap();
+            assert!(joke.source_url.unwrap().ends_with(&format!("/{id}/")));
+        }
+        cache.run_pending_tasks();
+        assert_eq!(cache.entry_count(), 1);
+        mock.finish().await;
     }
 }
