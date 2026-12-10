@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use futures_util::stream::{self, StreamExt};
@@ -45,7 +44,7 @@ pub async fn handle_quote_command(
             "Ответьте командой <code>/q</code> на сообщение (или выделите часть текста для частичной цитаты в рамке) 💬\n\
              Примеры: <code>/q</code>, <code>/q 3</code>, <code>/q -2</code>, <code>/q r</code>, <code>/q m c</code>, <code>/q t</code>, <code>/q i</code>, <code>/q s</code>, <code>/q p s3</code>"
         };
-        send_html(bot, chat_id, thread_id, Some(msg.id), hint).await?;
+        send_html(bot, &state.metrics, chat_id, thread_id, Some(msg.id), hint).await?;
         return Ok(());
     };
 
@@ -199,41 +198,59 @@ pub(super) async fn render_and_send_quote(
         Ok(r) => {
             state
                 .metrics
-                .quotes_rendered_total
-                .fetch_add(1, Ordering::Relaxed);
-            state
-                .metrics
-                .quote_render_ms_sum
-                .fetch_add(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+                .record_quote_render_ms(started.elapsed().as_millis() as u64);
             r
         }
         Err(err) => {
-            state
-                .metrics
-                .quotes_failed_total
-                .fetch_add(1, Ordering::Relaxed);
+            state.metrics.record_quote_render_failure();
             warn!(target: super::LOG_TARGET, error = %err, "quote render failed");
             let _ = send_html(
                 bot,
+                &state.metrics,
                 chat_id,
                 thread_id,
                 reply_to,
                 "Не удалось отрендерить цитату. Попробуйте еще раз.",
             )
-            .await;
+            .await
+            .inspect_err(|err| state.metrics.record_app_error(err));
             return Ok(());
         }
     };
 
     match rendered.format {
         QuoteOutputFormat::PngImage => {
-            send_png_document(bot, chat_id, thread_id, reply_to, rendered.bytes).await?;
+            send_png_document(
+                bot,
+                &state.metrics,
+                chat_id,
+                thread_id,
+                reply_to,
+                rendered.bytes,
+            )
+            .await?;
         }
         QuoteOutputFormat::BackdropPhoto { .. } | QuoteOutputFormat::StoryPhoto { .. } => {
-            send_png_photo(bot, chat_id, thread_id, reply_to, rendered.bytes).await?;
+            send_png_photo(
+                bot,
+                &state.metrics,
+                chat_id,
+                thread_id,
+                reply_to,
+                rendered.bytes,
+            )
+            .await?;
         }
         QuoteOutputFormat::WebpSticker { .. } => {
-            send_webp_sticker(bot, chat_id, thread_id, reply_to, rendered.bytes).await?;
+            send_webp_sticker(
+                bot,
+                &state.metrics,
+                chat_id,
+                thread_id,
+                reply_to,
+                rendered.bytes,
+            )
+            .await?;
         }
     }
     Ok(())
@@ -576,14 +593,16 @@ pub(super) async fn hydrate_bubbles(
     };
 
     let roles_fut = async {
-        let fetched: Vec<((i64, i64), Option<String>)> =
-            stream::iter(role_targets)
-                .map(|(cid, uid)| async move {
-                    ((cid, uid), resolve_role_badge(bot, pool, cid, uid).await)
-                })
-                .buffer_unordered(8)
-                .collect()
-                .await;
+        let fetched: Vec<((i64, i64), Option<String>)> = stream::iter(role_targets)
+            .map(|(cid, uid)| async move {
+                (
+                    (cid, uid),
+                    resolve_role_badge(bot, pool, &state.metrics, cid, uid).await,
+                )
+            })
+            .buffer_unordered(8)
+            .collect()
+            .await;
         let mut map = HashMap::with_capacity(fetched.len());
         for (k, badge) in fetched {
             if let Some(badge) = badge {
@@ -598,7 +617,7 @@ pub(super) async fn hydrate_bubbles(
     let media_fut = async {
         let fetched: Vec<(String, Option<Arc<RgbaImage>>)> = stream::iter(media_file_ids)
             .map(|fid| async move {
-                let img = match download_file_bytes(bot, &fid).await {
+                let img = match download_file_bytes(bot, &state.metrics, &fid).await {
                     Some(b) => decode_rgba_bounded_async(b).await.map(Arc::new),
                     None => None,
                 };
@@ -808,7 +827,12 @@ async fn fetch_user_avatar(bot: &AppBot, state: &AppState, user_id: i64) -> Opti
     }
 
     let uid = u64::try_from(user_id).ok()?;
-    let Ok(photos) = bot.get_user_profile_photos(UserId(uid)).limit(1).await else {
+    let Ok(photos) = bot
+        .get_user_profile_photos(UserId(uid))
+        .limit(1)
+        .await
+        .inspect_err(|err| state.metrics.record_telegram_error(err))
+    else {
         return None;
     };
     let Some(sizes) = photos.photos.first() else {
@@ -824,7 +848,7 @@ async fn fetch_user_avatar(bot: &AppBot, state: &AppState, user_id: i64) -> Opti
         state.assets.put_negative_ram("avatars", &key).await;
         return None;
     };
-    let bytes = download_file_bytes(bot, &chosen.file.id.0).await?;
+    let bytes = download_file_bytes(bot, &state.metrics, &chosen.file.id.0).await?;
     state
         .assets
         .put_cached_raw_image("avatars", &key, bytes, Some(AVATAR_CACHE_MAX_EDGE))
@@ -876,7 +900,7 @@ async fn fetch_custom_emojis_batch(
 
                     let downloaded: Vec<(String, Option<Arc<RgbaImage>>)> = stream::iter(targets)
                         .map(|(cid, fid)| async move {
-                            let img = match download_file_bytes(bot, &fid).await {
+                            let img = match download_file_bytes(bot, &state.metrics, &fid).await {
                                 Some(bytes) => {
                                     state
                                         .assets
@@ -903,6 +927,7 @@ async fn fetch_custom_emojis_batch(
                     }
                 }
                 Err(err) => {
+                    state.metrics.record_telegram_error(&err);
                     debug!(
                         target: super::LOG_TARGET,
                         error = %err,

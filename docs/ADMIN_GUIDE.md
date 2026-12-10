@@ -114,7 +114,7 @@
 | `DB_MAX_CONNECTIONS` | `database.max_connections` | `16` | Размер пула соединений `sqlx` (`acquire_timeout_secs = 5`) |
 | `LOG_FORMAT` | `observability.log_format` | `json` | Формат логов в `stdout`: `json` (для Loki/Grafana) или `pretty` |
 | `RUST_LOG` | фильтр tracing | `info,slovobot_pro=info` | Уровень логирования по крейтам |
-| `METRICS_BIND` | `observability.metrics_bind` | loopback, порт `9095` | Адрес HTTP-сервера `/healthz` и `/metrics`. Пустая строка отключает сервер |
+| `METRICS_BIND` | `observability.metrics_bind` | loopback, порт `9095` | Адрес HTTP-сервера проб и метрик. Пустая строка отключает сервер |
 | `CACHE_DIR` | `storage.cache_dir` | `/var/lib/slovobot/cache` | Дисковый кэш сырых аватаров (TTL 24ч), Twemoji и Custom Emoji (RAM <= 24 МБ; суточная автоочистка файлов > 30д и `bot_sent_media` > 14д) |
 | `FONT_DIR` | переменная среды | `/usr/share/fonts/slovobot` | Каталог с 10 отобранными статическими TTF-шрифтами (4,1 МБ) в Distroless-образе |
 | `RULE_AUDIO_DIR` | `storage.rule_audio_dir` | не задан | Каталог с `.mp3`/`.ogg`/`.m4a` для `/rule` (симлинки и подкаталоги отклоняются); без него команда выключена |
@@ -200,13 +200,27 @@ SQL
 )
 ```
 
-### Мониторинг, healthcheck и graceful shutdown
+### Мониторинг и остановка
 
-Внутренний HTTP-сервер слушает порт `9095` на loopback и отдает два маршрута:
-- `GET /healthz`: выполняет `SELECT 1` в PostgreSQL с таймаутом 2 секунды, возвращает `200 OK` (`{"status":"ok"}`) или `503 Service Unavailable`. Эту же точку дергает встроенный Docker `HEALTHCHECK` (`slovobot-pro --healthcheck`), поэтому `curl` в runtime-образе не нужен.
-- `GET /metrics`: экспортирует 13 метрик в формате Prometheus: `slovobot_updates_total`, `slovobot_commands_total`, `slovobot_messages_archived_total`, `slovobot_rep_changes_total`, `slovobot_toxic_events_total`, `slovobot_nofuck_violations_total`, `slovobot_quotes_rendered_total`, `slovobot_quotes_failed_total`, `slovobot_quote_render_duration_ms_sum`, `slovobot_llm_requests_total`, `slovobot_llm_errors_total`, `slovobot_db_pool_connections`, `slovobot_db_pool_idle`.
+Внутренний HTTP-сервер по умолчанию слушает порт `9095` на loopback.
 
-При остановке контейнера (`docker compose stop bot`) процесс перехватывает `SIGTERM` и `SIGINT`, останавливает прием новых апдейтов через `Dispatcher::shutdown_token()`, сбрасывает накопленные батчи пересылок ЛС (до 10 секунд), дожидается завершения фоновых задач `TaskTracker` (до 20 секунд), мягко дренирует HTTP-сервер (до 3 секунд) и закрывает пул PostgreSQL. В Compose задан `stop_grace_period: 30s`.
+- `GET /livez` возвращает `200 OK` и `{"status":"alive"}`, пока HTTP-сервер отвечает. Запросов к PostgreSQL и Telegram в этой пробе нет.
+- `GET /readyz` возвращает `200 OK` и `{"status":"ready"}` после успешного `getMe`, завершения стартовой настройки и успешного `SELECT 1` в PostgreSQL. Таймаут SQL-запроса составляет 2 секунды. При ответе `503 Service Unavailable` поля `telegram_ready` и `db_ok` показывают, какое условие не выполнено.
+- `GET /healthz` проверяет PostgreSQL через `SELECT 1` с тем же таймаутом. Ответ `200 OK` содержит `{"status":"ok"}`, ответ `503 Service Unavailable` содержит `{"status":"degraded"}`. Эту пробу используют Docker `HEALTHCHECK` и сценарий развертывания.
+- `GET /metrics` отдает метрики Prometheus в текстовом формате 0.0.4. `slovobot_ready` отражает состояние запуска и остановки бота. Состояние PostgreSQL проверяет `/readyz`.
+
+Гистограмма `slovobot_quote_render_duration_ms` измеряет время успешного рендера в миллисекундах. Серии `_bucket` накапливают значения до верхней границы включительно (25, 50, 100, 150, 250, 400, 600, 1000, 2000, 5000 мс и `+Inf`). Серия `_sum` хранит суммарное время, `_count` хранит число наблюдений.
+
+Запросы PromQL для p95 и p99 за последние 5 минут возвращают оценку в миллисекундах.
+
+```promql
+histogram_quantile(0.95, sum by (le) (rate(slovobot_quote_render_duration_ms_bucket[5m])))
+histogram_quantile(0.99, sum by (le) (rate(slovobot_quote_render_duration_ms_bucket[5m])))
+```
+
+`slovobot_telegram_api_errors_total` считает ошибки запросов к Telegram, полученные ботом. `slovobot_telegram_api_429_total` считает ответы `RetryAfter`, а `slovobot_telegram_api_network_errors_total` показывает сетевые ошибки. Автоматические повторы внутри `Throttle<Bot>` могут обработать 429 до передачи ошибки приложению.
+
+По `SIGTERM` или `SIGINT` бот сразу сбрасывает готовность и останавливает прием новых обновлений. Пока завершаются обработчики, батчи пересылок и фоновые задачи, `/readyz` возвращает 503. Затем бот останавливает HTTP-сервер и закрывает пул PostgreSQL. В Compose задан `stop_grace_period: 30s`.
 
 ### Диагностика типовых сбоев
 

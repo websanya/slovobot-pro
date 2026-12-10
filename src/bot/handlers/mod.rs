@@ -37,6 +37,7 @@ pub async fn handle_callback_query(
         handle_qsettings_callback(&bot, &state, &q).await
     };
     if let Err(err) = res {
+        state.metrics.record_app_error(&err);
         warn!(error = %err, "error handling callback query");
     }
     Ok(())
@@ -46,8 +47,10 @@ fn spawn_heavy_command<F>(state: &AppState, chat_id: i64, msg_id: i32, fut: F)
 where
     F: std::future::Future<Output = AppResult<()>> + Send + 'static,
 {
+    let metrics = Arc::clone(&state.metrics);
     state.tasks.spawn(async move {
         if let Err(err) = fut.await {
+            metrics.record_app_error(&err);
             warn!(error = %err, chat_id, msg_id, "error handling offloaded command");
         }
     });

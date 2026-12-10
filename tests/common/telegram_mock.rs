@@ -73,7 +73,7 @@ impl MockTelegram {
         );
     }
 
-    fn enqueue(&self, method: &str, status: u16, response: Value) {
+    pub fn enqueue(&self, method: &str, status: u16, response: Value) {
         self.state
             .lock()
             .unwrap()

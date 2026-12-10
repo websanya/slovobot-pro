@@ -43,6 +43,7 @@ pub async fn handle_quote_save(
     if chat_id.0 > 0 {
         send_html(
             bot,
+            &state.metrics,
             chat_id,
             thread_id,
             Some(msg.id),
@@ -52,9 +53,10 @@ pub async fn handle_quote_save(
         return Ok(());
     }
 
-    if !is_message_from_chat_admin(bot, msg).await {
+    if !is_message_from_chat_admin(bot, &state.metrics, msg).await {
         send_html(
             bot,
+            &state.metrics,
             chat_id,
             thread_id,
             Some(msg.id),
@@ -67,6 +69,7 @@ pub async fn handle_quote_save(
     let Some(replied) = msg.reply_to_message() else {
         send_html(
             bot,
+            &state.metrics,
             chat_id,
             thread_id,
             Some(msg.id),
@@ -85,7 +88,15 @@ pub async fn handle_quote_save(
         match prepare_sticker_source(bot, state, chat_id, replied, &settings).await {
             Ok(v) => v,
             Err(friendly) => {
-                send_html(bot, chat_id, thread_id, Some(msg.id), &friendly).await?;
+                send_html(
+                    bot,
+                    &state.metrics,
+                    chat_id,
+                    thread_id,
+                    Some(msg.id),
+                    &friendly,
+                )
+                .await?;
                 return Ok(());
             }
         };
@@ -119,6 +130,7 @@ pub async fn handle_quote_save(
             drop(_pack_guard);
             send_owner_unreachable_prompt(
                 bot,
+                &state.metrics,
                 chat_id,
                 thread_id,
                 Some(msg.id),
@@ -132,7 +144,11 @@ pub async fn handle_quote_save(
 
         // Reconcile live Telegram count near or at the 120 limit (self-heals @Stickers deletions)
         if pack.sticker_count >= RECONCILE_STICKER_THRESHOLD {
-            match bot.get_sticker_set(&pack.pack_name).await {
+            match bot
+                .get_sticker_set(&pack.pack_name)
+                .await
+                .inspect_err(|err| state.metrics.record_telegram_error(err))
+            {
                 Ok(set) => {
                     let live_count = set.stickers.len() as i32;
                     let _ = quotes::sync_pack_state(
@@ -162,6 +178,7 @@ pub async fn handle_quote_save(
                     drop(_pack_guard);
                     send_deleted_pack_prompt(
                         bot,
+                        &state.metrics,
                         chat_id,
                         thread_id,
                         Some(msg.id),
@@ -199,6 +216,7 @@ pub async fn handle_quote_save(
             drop(_pack_guard);
             send_pack_full_prompt(
                 bot,
+                &state.metrics,
                 chat_id,
                 thread_id,
                 Some(msg.id),
@@ -224,7 +242,11 @@ pub async fn handle_quote_save(
         {
             Ok(_) => {
                 let mut live_count = pack.sticker_count + 1;
-                if let Ok(set) = bot.get_sticker_set(&pack.pack_name).await {
+                if let Ok(set) = bot
+                    .get_sticker_set(&pack.pack_name)
+                    .await
+                    .inspect_err(|err| state.metrics.record_telegram_error(err))
+                {
                     live_count = set.stickers.len() as i32;
                     let _ = quotes::sync_pack_state(
                         state.db.pool(),
@@ -255,6 +277,7 @@ pub async fn handle_quote_save(
                 let emoji_preview = emoji_list.join("");
                 send_html(
                     bot,
+                    &state.metrics,
                     chat_id,
                     thread_id,
                     Some(msg.id),
@@ -269,9 +292,14 @@ pub async fn handle_quote_save(
                 return Ok(());
             }
             Err(err) => {
+                state.metrics.record_telegram_error(&err);
                 let err_str = err.to_string();
                 if is_stickerset_full(&err_str) {
-                    let live_count = match bot.get_sticker_set(&pack.pack_name).await {
+                    let live_count = match bot
+                        .get_sticker_set(&pack.pack_name)
+                        .await
+                        .inspect_err(|err| state.metrics.record_telegram_error(err))
+                    {
                         Ok(set) => {
                             let cnt = set.stickers.len() as i32;
                             let _ = quotes::sync_pack_state(
@@ -302,6 +330,7 @@ pub async fn handle_quote_save(
                     drop(_pack_guard);
                     send_pack_full_prompt(
                         bot,
+                        &state.metrics,
                         chat_id,
                         thread_id,
                         Some(msg.id),
@@ -314,7 +343,11 @@ pub async fn handle_quote_save(
                 }
                 if is_stickerset_invalid(&err_str) || is_owner_unavailable(&err_str) {
                     // Distinguish genuinely deleted set from stale/wrong owner_user_id (e.g. after `/qpack link`)
-                    match bot.get_sticker_set(&pack.pack_name).await {
+                    match bot
+                        .get_sticker_set(&pack.pack_name)
+                        .await
+                        .inspect_err(|err| state.metrics.record_telegram_error(err))
+                    {
                         Err(e) if is_stickerset_invalid(&e.to_string()) => {
                             let _ = quotes::mark_pack_deleted(state.db.pool(), pack.id).await;
                             let next_idx =
@@ -333,6 +366,7 @@ pub async fn handle_quote_save(
                             drop(_pack_guard);
                             send_deleted_pack_prompt(
                                 bot,
+                                &state.metrics,
                                 chat_id,
                                 thread_id,
                                 Some(msg.id),
@@ -347,6 +381,7 @@ pub async fn handle_quote_save(
                             // Pack still exists: try alternate admin/owner candidates to self-heal owner_user_id
                             let alt_owners = resolve_alternate_pack_owners(
                                 bot,
+                                state,
                                 chat_id,
                                 caller_uid,
                                 state.cfg.telegram.owner_user_id,
@@ -369,6 +404,7 @@ pub async fn handle_quote_save(
                                         retry_sticker,
                                     )
                                     .await
+                                    .inspect_err(|err| state.metrics.record_telegram_error(err))
                                     .is_ok()
                                 {
                                     let _ = quotes::update_pack_owner(
@@ -378,7 +414,11 @@ pub async fn handle_quote_save(
                                     )
                                     .await;
                                     let mut live_count = pack.sticker_count + 1;
-                                    if let Ok(set) = bot.get_sticker_set(&pack.pack_name).await {
+                                    if let Ok(set) = bot
+                                        .get_sticker_set(&pack.pack_name)
+                                        .await
+                                        .inspect_err(|err| state.metrics.record_telegram_error(err))
+                                    {
                                         live_count = set.stickers.len() as i32;
                                         let _ = quotes::sync_pack_state(
                                             state.db.pool(),
@@ -414,6 +454,7 @@ pub async fn handle_quote_save(
                                     let emoji_preview = emoji_list.join("");
                                     send_html(
                                         bot,
+                                        &state.metrics,
                                         chat_id,
                                         thread_id,
                                         Some(msg.id),
@@ -447,6 +488,7 @@ pub async fn handle_quote_save(
                             drop(_pack_guard);
                             send_owner_unreachable_prompt(
                                 bot,
+                                &state.metrics,
                                 chat_id,
                                 thread_id,
                                 Some(msg.id),
@@ -469,6 +511,7 @@ pub async fn handle_quote_save(
                 drop(_pack_guard);
                 send_html(
                     bot,
+                    &state.metrics,
                     chat_id,
                     thread_id,
                     Some(msg.id),
@@ -500,6 +543,7 @@ pub async fn handle_quote_save(
             let emoji_preview = emoji_list.join("");
             send_html(
                 bot,
+                &state.metrics,
                 chat_id,
                 thread_id,
                 Some(msg.id),
@@ -536,12 +580,22 @@ pub async fn handle_quote_save(
                  Нажмите /start в ЛС с @{} и подтвердите создание кнопкой ниже (она передаст ваш личный ID).",
                 escape_html(&state.bot_username),
             );
-            send_html_with_kb(bot, chat_id, thread_id, Some(msg.id), &html, kb).await?;
+            send_html_with_kb(
+                bot,
+                &state.metrics,
+                chat_id,
+                thread_id,
+                Some(msg.id),
+                &html,
+                kb,
+            )
+            .await?;
         }
         Err(PackCreateError::NeedsPrivateStart) => {
             drop(_pack_guard);
             send_html(
                 bot,
+                &state.metrics,
                 chat_id,
                 thread_id,
                 Some(msg.id),
@@ -562,6 +616,7 @@ pub async fn handle_quote_save(
             drop(_pack_guard);
             send_html(
                 bot,
+                &state.metrics,
                 chat_id,
                 thread_id,
                 Some(msg.id),
@@ -582,6 +637,7 @@ pub async fn handle_quote_delete(bot: &AppBot, state: &AppState, msg: &Message) 
     if chat_id.0 > 0 {
         send_html(
             bot,
+            &state.metrics,
             chat_id,
             thread_id,
             Some(msg.id),
@@ -591,9 +647,10 @@ pub async fn handle_quote_delete(bot: &AppBot, state: &AppState, msg: &Message) 
         return Ok(());
     }
 
-    if !is_message_from_chat_admin(bot, msg).await {
+    if !is_message_from_chat_admin(bot, &state.metrics, msg).await {
         send_html(
             bot,
+            &state.metrics,
             chat_id,
             thread_id,
             Some(msg.id),
@@ -606,6 +663,7 @@ pub async fn handle_quote_delete(bot: &AppBot, state: &AppState, msg: &Message) 
     let Some(sticker) = msg.reply_to_message().and_then(|m| m.sticker()) else {
         send_html(
             bot,
+            &state.metrics,
             chat_id,
             thread_id,
             Some(msg.id),
@@ -618,6 +676,7 @@ pub async fn handle_quote_delete(bot: &AppBot, state: &AppState, msg: &Message) 
     let Some(set_name) = sticker.set_name.as_deref() else {
         send_html(
             bot,
+            &state.metrics,
             chat_id,
             thread_id,
             Some(msg.id),
@@ -638,6 +697,7 @@ pub async fn handle_quote_delete(bot: &AppBot, state: &AppState, msg: &Message) 
         drop(_pack_guard);
         send_html(
             bot,
+            &state.metrics,
             chat_id,
             thread_id,
             Some(msg.id),
@@ -650,11 +710,13 @@ pub async fn handle_quote_delete(bot: &AppBot, state: &AppState, msg: &Message) 
     match bot.delete_sticker_from_set(sticker.file.id.0.clone()).await {
         Ok(_) => {}
         Err(err) => {
+            state.metrics.record_telegram_error(&err);
             let err_str = err.to_string();
             if is_sticker_not_found(&err_str) {
                 let exact_cnt = bot
                     .get_sticker_set(&pack.pack_name)
                     .await
+                    .inspect_err(|err| state.metrics.record_telegram_error(err))
                     .ok()
                     .map(|s| s.stickers.len() as i32);
                 let _ = quotes::remove_pack_item(
@@ -670,6 +732,7 @@ pub async fn handle_quote_delete(bot: &AppBot, state: &AppState, msg: &Message) 
                 drop(_pack_guard);
                 send_html(
                     bot,
+                    &state.metrics,
                     chat_id,
                     thread_id,
                     Some(msg.id),
@@ -688,6 +751,7 @@ pub async fn handle_quote_delete(bot: &AppBot, state: &AppState, msg: &Message) 
             drop(_pack_guard);
             send_html(
                 bot,
+                &state.metrics,
                 chat_id,
                 thread_id,
                 Some(msg.id),
@@ -698,7 +762,11 @@ pub async fn handle_quote_delete(bot: &AppBot, state: &AppState, msg: &Message) 
         }
     }
 
-    let reply_text = match bot.get_sticker_set(&pack.pack_name).await {
+    let reply_text = match bot
+        .get_sticker_set(&pack.pack_name)
+        .await
+        .inspect_err(|err| state.metrics.record_telegram_error(err))
+    {
         Ok(set) => {
             let live_count = set.stickers.len() as i32;
             let _ = quotes::remove_pack_item(
@@ -740,7 +808,15 @@ pub async fn handle_quote_delete(bot: &AppBot, state: &AppState, msg: &Message) 
     };
 
     drop(_pack_guard);
-    send_html(bot, chat_id, thread_id, Some(msg.id), &reply_text).await?;
+    send_html(
+        bot,
+        &state.metrics,
+        chat_id,
+        thread_id,
+        Some(msg.id),
+        &reply_text,
+    )
+    .await?;
     Ok(())
 }
 
@@ -758,6 +834,7 @@ pub async fn handle_quote_position(
     if chat_id.0 > 0 {
         send_html(
             bot,
+            &state.metrics,
             chat_id,
             thread_id,
             Some(msg.id),
@@ -767,9 +844,10 @@ pub async fn handle_quote_position(
         return Ok(());
     }
 
-    if !is_message_from_chat_admin(bot, msg).await {
+    if !is_message_from_chat_admin(bot, &state.metrics, msg).await {
         send_html(
             bot,
+            &state.metrics,
             chat_id,
             thread_id,
             Some(msg.id),
@@ -784,6 +862,7 @@ pub async fn handle_quote_position(
         _ => {
             send_html(
                 bot,
+                &state.metrics,
                 chat_id,
                 thread_id,
                 Some(msg.id),
@@ -797,6 +876,7 @@ pub async fn handle_quote_position(
     let Some(sticker) = msg.reply_to_message().and_then(|m| m.sticker()) else {
         send_html(
             bot,
+            &state.metrics,
             chat_id,
             thread_id,
             Some(msg.id),
@@ -809,6 +889,7 @@ pub async fn handle_quote_position(
     let Some(set_name) = sticker.set_name.as_deref() else {
         send_html(
             bot,
+            &state.metrics,
             chat_id,
             thread_id,
             Some(msg.id),
@@ -821,6 +902,7 @@ pub async fn handle_quote_position(
     let Some(pack) = quotes::get_pack_by_name(state.db.pool(), chat_id.0, set_name).await? else {
         send_html(
             bot,
+            &state.metrics,
             chat_id,
             thread_id,
             Some(msg.id),
@@ -837,6 +919,7 @@ pub async fn handle_quote_position(
         Ok(_) => {
             send_html(
                 bot,
+                &state.metrics,
                 chat_id,
                 thread_id,
                 Some(msg.id),
@@ -849,6 +932,7 @@ pub async fn handle_quote_position(
             .await?;
         }
         Err(err) => {
+            state.metrics.record_telegram_error(&err);
             warn!(
                 target: super::LOG_TARGET,
                 error = %err,
@@ -858,6 +942,7 @@ pub async fn handle_quote_position(
             );
             send_html(
                 bot,
+                &state.metrics,
                 chat_id,
                 thread_id,
                 Some(msg.id),

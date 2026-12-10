@@ -55,7 +55,7 @@ pub(super) async fn import_external_pack_locked(
     source_pack_name: &str,
     caller_uid: Option<u64>,
 ) -> Result<PackImportReport, PackImportError> {
-    let set = bot.get_sticker_set(source_pack_name).await.map_err(|_| {
+    let set = bot.get_sticker_set(source_pack_name).await.inspect_err(|err| state.metrics.record_telegram_error(err)).map_err(|_| {
         PackImportError::Friendly(format!(
             "Не удалось найти стикерпак <code>{}</code> в Telegram. Проверьте ссылку или короткое имя.",
             escape_html(source_pack_name),
@@ -87,8 +87,14 @@ pub(super) async fn import_external_pack_locked(
     static_items.truncate(MAX_REGULAR_STICKERS_PER_PACK as usize);
 
     let is_anon_caller = caller_uid.is_none() || caller_uid == Some(GROUP_ANONYMOUS_BOT_ID);
-    let owner_candidates =
-        resolve_new_pack_owners(bot, chat_id, caller_uid, state.cfg.telegram.owner_user_id).await;
+    let owner_candidates = resolve_new_pack_owners(
+        bot,
+        state,
+        chat_id,
+        caller_uid,
+        state.cfg.telegram.owner_user_id,
+    )
+    .await;
     if owner_candidates.is_empty() {
         return Err(if is_anon_caller {
             PackImportError::AnonymousNeedsButton {
@@ -109,7 +115,7 @@ pub(super) async fn import_external_pack_locked(
     // Download & normalize all static stickers to strict 512px WebP concurrently while preserving order
     let downloaded: Vec<Option<PreparedImportSticker>> = stream::iter(static_items)
         .map(|(idx, fid, emojis)| async move {
-            let raw = download_file_bytes(bot, &fid).await?;
+            let raw = download_file_bytes(bot, &state.metrics, &fid).await?;
             let img = decode_rgba_bounded_async(raw).await?;
             let (webp, _, _) = tokio::task::spawn_blocking(move || {
                 crate::render::encode::encode_webp_sticker(&img, true, false)
@@ -178,6 +184,7 @@ pub(super) async fn import_external_pack_locked(
                 break;
             }
             Err(err) => {
+                state.metrics.record_telegram_error(&err);
                 last_err = Some(err.to_string());
             }
         }
@@ -228,6 +235,7 @@ pub(super) async fn import_external_pack_locked(
         {
             Ok(_) => imported_count += 1,
             Err(err) => {
+                state.metrics.record_telegram_error(&err);
                 let err_str = err.to_string();
                 if is_stickerset_full(&err_str) {
                     break;
@@ -246,6 +254,7 @@ pub(super) async fn import_external_pack_locked(
     let live_count = bot
         .get_sticker_set(&pack_name)
         .await
+        .inspect_err(|err| state.metrics.record_telegram_error(err))
         .ok()
         .map(|s| s.stickers.len() as i32)
         .unwrap_or(imported_count as i32)

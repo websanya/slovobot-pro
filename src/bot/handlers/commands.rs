@@ -58,6 +58,7 @@ pub(super) async fn dispatch_command(
             if is_group {
                 send_html(
                     bot,
+                    &state.metrics,
                     chat_id,
                     thread_id,
                     Some(msg.id),
@@ -69,6 +70,7 @@ pub(super) async fn dispatch_command(
             } else {
                 send_html(
                     bot,
+                    &state.metrics,
                     chat_id,
                     None,
                     Some(msg.id),
@@ -83,12 +85,13 @@ pub(super) async fn dispatch_command(
             } else {
                 dm_commands_text(rule_enabled)
             };
-            send_html(bot, chat_id, thread_id, Some(msg.id), &text).await?;
+            send_html(bot, &state.metrics, chat_id, thread_id, Some(msg.id), &text).await?;
         }
         BotCommand::Stat => {
             if !is_group {
                 send_html(
                     bot,
+                    &state.metrics,
                     chat_id,
                     None,
                     Some(msg.id),
@@ -115,6 +118,7 @@ pub(super) async fn dispatch_command(
                         .await?;
                 send_html(
                     &bot_c,
+                    &state_c.metrics,
                     chat_id,
                     thread_id,
                     Some(msg_id),
@@ -133,6 +137,7 @@ pub(super) async fn dispatch_command(
                 let title = format!("Топ-100 слов чата {}", msg.chat.title().unwrap_or(""));
                 send_html(
                     bot,
+                    &state.metrics,
                     chat_id,
                     thread_id,
                     Some(msg.id),
@@ -144,6 +149,7 @@ pub(super) async fn dispatch_command(
                     db_stats::get_user_top_words(state.db.pool(), user.id.0 as i64, 100).await?;
                 send_html(
                     bot,
+                    &state.metrics,
                     chat_id,
                     None,
                     Some(msg.id),
@@ -156,6 +162,7 @@ pub(super) async fn dispatch_command(
             if !is_group {
                 send_html(
                     bot,
+                    &state.metrics,
                     chat_id,
                     None,
                     Some(msg.id),
@@ -168,12 +175,27 @@ pub(super) async fn dispatch_command(
             let state_c = state.clone();
             let msg_id = msg.id;
             spawn_heavy_command(state, chat_id.0, msg_id.0, async move {
-                send_chat_action(&bot_c, chat_id, thread_id, ChatAction::Typing).await;
+                send_chat_action(
+                    &bot_c,
+                    &state_c.metrics,
+                    chat_id,
+                    thread_id,
+                    ChatAction::Typing,
+                )
+                .await;
                 let now = Utc::now();
                 let threads =
                     compute_hot_threads_24h(state_c.db.pool(), chat_id.0, now, 10).await?;
                 let html = format_hot_threads(chat_id.0, &threads, now);
-                send_html(&bot_c, chat_id, thread_id, Some(msg_id), &html).await?;
+                send_html(
+                    &bot_c,
+                    &state_c.metrics,
+                    chat_id,
+                    thread_id,
+                    Some(msg_id),
+                    &html,
+                )
+                .await?;
                 Ok(())
             });
         }
@@ -181,6 +203,7 @@ pub(super) async fn dispatch_command(
             if !is_group {
                 send_html(
                     bot,
+                    &state.metrics,
                     chat_id,
                     None,
                     Some(msg.id),
@@ -213,12 +236,21 @@ pub(super) async fn dispatch_command(
                         .to_owned()
                 }
             };
-            send_html(bot, chat_id, thread_id, Some(msg.id), &reply).await?;
+            send_html(
+                bot,
+                &state.metrics,
+                chat_id,
+                thread_id,
+                Some(msg.id),
+                &reply,
+            )
+            .await?;
         }
         BotCommand::NofuckChallenge => {
             if !is_group {
                 send_html(
                     bot,
+                    &state.metrics,
                     chat_id,
                     None,
                     Some(msg.id),
@@ -277,12 +309,13 @@ pub(super) async fn dispatch_command(
                     ));
                 }
             }
-            send_html(bot, chat_id, thread_id, Some(msg.id), &text).await?;
+            send_html(bot, &state.metrics, chat_id, thread_id, Some(msg.id), &text).await?;
         }
         BotCommand::Rating => {
             if !is_group {
                 send_html(
                     bot,
+                    &state.metrics,
                     chat_id,
                     None,
                     Some(msg.id),
@@ -295,6 +328,7 @@ pub(super) async fn dispatch_command(
             let title = msg.chat.title().unwrap_or("чата");
             send_html(
                 bot,
+                &state.metrics,
                 chat_id,
                 thread_id,
                 Some(msg.id),
@@ -306,9 +340,10 @@ pub(super) async fn dispatch_command(
             if !is_group {
                 return Ok(());
             }
-            if !is_message_from_chat_admin(bot, msg).await {
+            if !is_message_from_chat_admin(bot, &state.metrics, msg).await {
                 send_html(
                     bot,
+                    &state.metrics,
                     chat_id,
                     thread_id,
                     Some(msg.id),
@@ -324,7 +359,7 @@ pub(super) async fn dispatch_command(
             } else {
                 "Уведомления об изменении репутации выключены 🔕 (баллы продолжают начисляться)."
             };
-            send_html(bot, chat_id, thread_id, Some(msg.id), reply).await?;
+            send_html(bot, &state.metrics, chat_id, thread_id, Some(msg.id), reply).await?;
         }
         BotCommand::RatingMute => {
             if !is_group {
@@ -339,7 +374,7 @@ pub(super) async fn dispatch_command(
             } else {
                 "Упоминания при изменении репутации снова включены."
             };
-            send_html(bot, chat_id, thread_id, Some(msg.id), reply).await?;
+            send_html(bot, &state.metrics, chat_id, thread_id, Some(msg.id), reply).await?;
         }
         BotCommand::RatingCommands => {
             if !is_group {
@@ -351,6 +386,7 @@ pub(super) async fn dispatch_command(
                     let triggers = get_cached_rep_triggers(state, chat_id.0).await?;
                     send_html(
                         bot,
+                        &state.metrics,
                         chat_id,
                         thread_id,
                         Some(msg.id),
@@ -362,6 +398,7 @@ pub(super) async fn dispatch_command(
                     let triggers = get_cached_rep_triggers(state, chat_id.0).await?;
                     send_html(
                         bot,
+                        &state.metrics,
                         chat_id,
                         thread_id,
                         Some(msg.id),
@@ -378,9 +415,10 @@ pub(super) async fn dispatch_command(
                     op,
                     items,
                 } => {
-                    if !is_message_from_chat_admin(bot, msg).await {
+                    if !is_message_from_chat_admin(bot, &state.metrics, msg).await {
                         send_html(
                             bot,
+                            &state.metrics,
                             chat_id,
                             thread_id,
                             Some(msg.id),
@@ -403,6 +441,7 @@ pub(super) async fn dispatch_command(
                         .insert(chat_id.0, Arc::new(updated.clone()));
                     send_html(
                         bot,
+                        &state.metrics,
                         chat_id,
                         thread_id,
                         Some(msg.id),
@@ -411,9 +450,10 @@ pub(super) async fn dispatch_command(
                     .await?;
                 }
                 RatingCommandsAction::Reset { delta } => {
-                    if !is_message_from_chat_admin(bot, msg).await {
+                    if !is_message_from_chat_admin(bot, &state.metrics, msg).await {
                         send_html(
                             bot,
+                            &state.metrics,
                             chat_id,
                             thread_id,
                             Some(msg.id),
@@ -429,6 +469,7 @@ pub(super) async fn dispatch_command(
                         .insert(chat_id.0, Arc::new(updated.clone()));
                     send_html(
                         bot,
+                        &state.metrics,
                         chat_id,
                         thread_id,
                         Some(msg.id),
@@ -443,11 +484,19 @@ pub(super) async fn dispatch_command(
             let state_c = state.clone();
             let msg_id = msg.id;
             spawn_heavy_command(state, chat_id.0, msg_id.0, async move {
-                send_chat_action(&bot_c, chat_id, thread_id, ChatAction::Typing).await;
+                send_chat_action(
+                    &bot_c,
+                    &state_c.metrics,
+                    chat_id,
+                    thread_id,
+                    ChatAction::Typing,
+                )
+                .await;
                 match jokes::get_random_anekdot(state_c.db.pool(), &state_c.http).await? {
                     Some(joke) => {
                         send_html(
                             &bot_c,
+                            &state_c.metrics,
                             chat_id,
                             thread_id,
                             Some(msg_id),
@@ -458,6 +507,7 @@ pub(super) async fn dispatch_command(
                     None => {
                         send_html(
                             &bot_c,
+                            &state_c.metrics,
                             chat_id,
                             thread_id,
                             Some(msg_id),
@@ -484,7 +534,14 @@ pub(super) async fn dispatch_command(
             let msg_id = msg.id;
             let topic = args.to_owned();
             spawn_heavy_command(state, chat_id.0, msg_id.0, async move {
-                send_chat_action(&bot_c, chat_id, thread_id, ChatAction::Typing).await;
+                send_chat_action(
+                    &bot_c,
+                    &state_c.metrics,
+                    chat_id,
+                    thread_id,
+                    ChatAction::Typing,
+                )
+                .await;
                 match jokes::generate_ai_joke(
                     &state_c.llm_http,
                     &state_c.cfg.llm,
@@ -495,12 +552,20 @@ pub(super) async fn dispatch_command(
                 .await
                 {
                     AiJokeOutcome::Joke(j) => {
-                        send_html(&bot_c, chat_id, thread_id, Some(msg_id), &escape_html(&j))
-                            .await?;
+                        send_html(
+                            &bot_c,
+                            &state_c.metrics,
+                            chat_id,
+                            thread_id,
+                            Some(msg_id),
+                            &escape_html(&j),
+                        )
+                        .await?;
                     }
                     AiJokeOutcome::NotConfigured => {
                         send_html(
                             &bot_c,
+                            &state_c.metrics,
                             chat_id,
                             thread_id,
                             Some(msg_id),
@@ -511,6 +576,7 @@ pub(super) async fn dispatch_command(
                     AiJokeOutcome::Cooldown(secs) => {
                         send_html(
                             &bot_c,
+                            &state_c.metrics,
                             chat_id,
                             thread_id,
                             Some(msg_id),
@@ -526,6 +592,7 @@ pub(super) async fn dispatch_command(
                         warn!(target: super::LOG_TARGET, error = %err, "LLM joke request failed");
                         send_html(
                             &bot_c,
+                            &state_c.metrics,
                             chat_id,
                             thread_id,
                             Some(msg_id),
@@ -544,6 +611,7 @@ pub(super) async fn dispatch_command(
             if !get_cached_gif_enabled(state, chat_id.0).await? {
                 send_html(
                     bot,
+                    &state.metrics,
                     chat_id,
                     thread_id,
                     Some(msg.id),
@@ -568,7 +636,15 @@ pub(super) async fn dispatch_command(
                     } else {
                         "Непросмотренных гифок пока нет — отправьте пару GIF в чат, и пул начнет наполняться!"
                     };
-                    send_html(&bot_c, chat_id, thread_id, Some(msg_id), empty_msg).await?;
+                    send_html(
+                        &bot_c,
+                        &state_c.metrics,
+                        chat_id,
+                        thread_id,
+                        Some(msg_id),
+                        empty_msg,
+                    )
+                    .await?;
                     return Ok(());
                 }
                 // Send sequentially (Telegram Bot API forbids animations in sendMediaGroup) with gentle pacing
@@ -590,14 +666,21 @@ pub(super) async fn dispatch_command(
                     }
                     let sent = match req.await {
                         Ok(m) => Some(m),
-                        Err(err) if thread_id.is_some() && is_thread_not_found(&err) => bot_c
-                            .send_animation(
-                                chat_id,
-                                InputFile::file_id(teloxide::types::FileId(item.file_id.clone())),
-                            )
-                            .await
-                            .ok(),
+                        Err(err) if thread_id.is_some() && is_thread_not_found(&err) => {
+                            state_c.metrics.record_telegram_error(&err);
+                            bot_c
+                                .send_animation(
+                                    chat_id,
+                                    InputFile::file_id(teloxide::types::FileId(
+                                        item.file_id.clone(),
+                                    )),
+                                )
+                                .await
+                                .inspect_err(|err| state_c.metrics.record_telegram_error(err))
+                                .ok()
+                        }
                         Err(err) => {
+                            state_c.metrics.record_telegram_error(&err);
                             debug!(
                                 target: super::LOG_TARGET,
                                 error = %err,
@@ -624,9 +707,10 @@ pub(super) async fn dispatch_command(
             if !is_group {
                 return Ok(());
             }
-            if !is_message_from_chat_admin(bot, msg).await {
+            if !is_message_from_chat_admin(bot, &state.metrics, msg).await {
                 send_html(
                     bot,
+                    &state.metrics,
                     chat_id,
                     thread_id,
                     Some(msg.id),
@@ -642,7 +726,7 @@ pub(super) async fn dispatch_command(
             } else {
                 "Гифки в этом чате отключены 🚫"
             };
-            send_html(bot, chat_id, thread_id, Some(msg.id), reply).await?;
+            send_html(bot, &state.metrics, chat_id, thread_id, Some(msg.id), reply).await?;
         }
         BotCommand::Sfi | BotCommand::Sif => {
             if !is_group {
@@ -661,6 +745,7 @@ pub(super) async fn dispatch_command(
                 if items.is_empty() {
                     send_html(
                         &bot_c,
+                        &state_c.metrics,
                         chat_id,
                         thread_id,
                         Some(msg_id),
@@ -682,14 +767,21 @@ pub(super) async fn dispatch_command(
                     }
                     let sent = match req.await {
                         Ok(m) => Some(m),
-                        Err(err) if thread_id.is_some() && is_thread_not_found(&err) => bot_c
-                            .send_sticker(
-                                chat_id,
-                                InputFile::file_id(teloxide::types::FileId(item.file_id.clone())),
-                            )
-                            .await
-                            .ok(),
+                        Err(err) if thread_id.is_some() && is_thread_not_found(&err) => {
+                            state_c.metrics.record_telegram_error(&err);
+                            bot_c
+                                .send_sticker(
+                                    chat_id,
+                                    InputFile::file_id(teloxide::types::FileId(
+                                        item.file_id.clone(),
+                                    )),
+                                )
+                                .await
+                                .inspect_err(|err| state_c.metrics.record_telegram_error(err))
+                                .ok()
+                        }
                         Err(err) => {
+                            state_c.metrics.record_telegram_error(&err);
                             debug!(
                                 target: super::LOG_TARGET,
                                 error = %err,
@@ -716,6 +808,7 @@ pub(super) async fn dispatch_command(
             if is_group {
                 send_html(
                     bot,
+                    &state.metrics,
                     chat_id,
                     thread_id,
                     Some(msg.id),
@@ -727,6 +820,7 @@ pub(super) async fn dispatch_command(
             let Some(dir) = state.cfg.storage.rule_audio_dir.clone() else {
                 send_html(
                     bot,
+                    &state.metrics,
                     chat_id,
                     thread_id,
                     Some(msg.id),
@@ -743,7 +837,14 @@ pub(super) async fn dispatch_command(
             let state_c = state.clone();
             let msg_id = msg.id;
             spawn_heavy_command(state, chat_id.0, msg_id.0, async move {
-                send_chat_action(&bot_c, chat_id, thread_id, ChatAction::UploadVoice).await;
+                send_chat_action(
+                    &bot_c,
+                    &state_c.metrics,
+                    chat_id,
+                    thread_id,
+                    ChatAction::UploadVoice,
+                )
+                .await;
                 let mut files = Vec::new();
                 if let Ok(mut rd) = tokio::fs::read_dir(&dir).await {
                     while let Ok(Some(entry)) = rd.next_entry().await {
@@ -778,6 +879,7 @@ pub(super) async fn dispatch_command(
                         match req.await {
                             Ok(_) => {}
                             Err(err) if thread_id.is_some() && is_thread_not_found(&err) => {
+                                state_c.metrics.record_telegram_error(&err);
                                 bot_c
                                     .send_audio(chat_id, InputFile::file(full_path))
                                     .await?;
@@ -790,6 +892,7 @@ pub(super) async fn dispatch_command(
                     None => {
                         send_html(
                             &bot_c,
+                            &state_c.metrics,
                             chat_id,
                             thread_id,
                             Some(msg_id),
@@ -808,7 +911,14 @@ pub(super) async fn dispatch_command(
             let args_c = args.to_owned();
             spawn_heavy_command(state, chat_id.0, msg.id.0, async move {
                 if msg_c.reply_to_message().is_some() {
-                    send_chat_action(&bot_c, chat_id, thread_id, ChatAction::UploadPhoto).await;
+                    send_chat_action(
+                        &bot_c,
+                        &state_c.metrics,
+                        chat_id,
+                        thread_id,
+                        ChatAction::UploadPhoto,
+                    )
+                    .await;
                 }
                 handle_quote_command(&bot_c, &state_c, &msg_c, &args_c).await
             });
@@ -820,7 +930,14 @@ pub(super) async fn dispatch_command(
             let args_c = args.to_owned();
             spawn_heavy_command(state, chat_id.0, msg.id.0, async move {
                 if msg_c.reply_to_message().is_some() {
-                    send_chat_action(&bot_c, chat_id, thread_id, ChatAction::UploadPhoto).await;
+                    send_chat_action(
+                        &bot_c,
+                        &state_c.metrics,
+                        chat_id,
+                        thread_id,
+                        ChatAction::UploadPhoto,
+                    )
+                    .await;
                 }
                 handle_quote_save(&bot_c, &state_c, &msg_c, &args_c).await
             });
@@ -879,11 +996,12 @@ async fn handle_me_command(bot: &AppBot, state: &AppState, msg: &Message) -> App
             Some(stat) => {
                 let html =
                     format_user_chat_me(&user_display_name(user), &stat, &state.bot_username);
-                send_html(bot, chat_id, thread_id, Some(msg.id), &html).await?;
+                send_html(bot, &state.metrics, chat_id, thread_id, Some(msg.id), &html).await?;
             }
             None => {
                 send_html(
                     bot,
+                    &state.metrics,
                     chat_id,
                     thread_id,
                     Some(msg.id),
@@ -895,7 +1013,7 @@ async fn handle_me_command(bot: &AppBot, state: &AppState, msg: &Message) -> App
     } else {
         let stat = db_stats::get_user_global_stats(state.db.pool(), user.id.0 as i64).await?;
         let html = format_user_dm_me(&user_mention(user), &stat);
-        send_html(bot, chat_id, None, Some(msg.id), &html).await?;
+        send_html(bot, &state.metrics, chat_id, None, Some(msg.id), &html).await?;
     }
     Ok(())
 }
@@ -961,6 +1079,14 @@ pub(super) async fn handle_toxic_nomination(
         prev_mention.as_deref(),
         &outcome,
     );
-    send_html(bot, msg.chat.id, msg.thread_id, Some(msg.id), &reply).await?;
+    send_html(
+        bot,
+        &state.metrics,
+        msg.chat.id,
+        msg.thread_id,
+        Some(msg.id),
+        &reply,
+    )
+    .await?;
     Ok(())
 }

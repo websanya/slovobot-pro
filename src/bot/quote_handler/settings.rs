@@ -17,9 +17,10 @@ pub async fn handle_qsettings_command(
     let chat_id = msg.chat.id;
     let thread_id = msg.thread_id;
 
-    if !is_message_from_chat_admin(bot, msg).await {
+    if !is_message_from_chat_admin(bot, &state.metrics, msg).await {
         send_html(
             bot,
+            &state.metrics,
             chat_id,
             thread_id,
             Some(msg.id),
@@ -43,6 +44,7 @@ pub async fn handle_qsettings_command(
     }
     if let Err(err) = req.await {
         if thread_id.is_some() && crate::bot::telegram::is_thread_not_found(&err) {
+            state.metrics.record_telegram_error(&err);
             let (text2, kb2) = render_qsettings_ui(&settings);
             bot.send_message(chat_id, text2)
                 .parse_mode(ParseMode::Html)
@@ -81,7 +83,8 @@ pub async fn handle_qsettings_callback(
             .answer_callback_query(q.id.clone())
             .text("Эта панель настроек относится к другому чату.")
             .show_alert(true)
-            .await;
+            .await
+            .inspect_err(|err| state.metrics.record_telegram_error(err));
         return Ok(());
     }
 
@@ -90,16 +93,18 @@ pub async fn handle_qsettings_callback(
             .answer_callback_query(q.id.clone())
             .text("Нельзя менять чужие личные настройки цитат.")
             .show_alert(true)
-            .await;
+            .await
+            .inspect_err(|err| state.metrics.record_telegram_error(err));
         return Ok(());
     }
 
-    if scope_id < 0 && !is_chat_admin(bot, ChatId(scope_id), q.from.id).await {
+    if scope_id < 0 && !is_chat_admin(bot, &state.metrics, ChatId(scope_id), q.from.id).await {
         let _ = bot
             .answer_callback_query(q.id.clone())
             .text("Менять настройки цитат могут только администраторы чата.")
             .show_alert(true)
-            .await;
+            .await
+            .inspect_err(|err| state.metrics.record_telegram_error(err));
         return Ok(());
     }
 
@@ -173,12 +178,14 @@ pub async fn handle_qsettings_callback(
             .edit_message_text(msg.chat.id, msg.id, text)
             .parse_mode(ParseMode::Html)
             .reply_markup(kb)
-            .await;
+            .await
+            .inspect_err(|err| state.metrics.record_telegram_error(err));
     }
     let _ = bot
         .answer_callback_query(q.id.clone())
         .text("Сохранено")
-        .await;
+        .await
+        .inspect_err(|err| state.metrics.record_telegram_error(err));
     Ok(())
 }
 

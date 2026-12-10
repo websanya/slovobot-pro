@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::time::Instant;
 
 use teloxide::prelude::*;
 use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, ThreadId};
@@ -10,6 +11,7 @@ use crate::db::archive;
 use crate::db::quotes::{QuoteSettings, StickerPackRow};
 use crate::error::AppResult;
 use crate::features::text::escape_html;
+use crate::observability::Metrics;
 use crate::render::assets::decode_rgba_bounded_async;
 use crate::render::{QuoteBubbleStyle, QuoteOutputFormat, QuoteRenderJob};
 
@@ -34,7 +36,7 @@ pub(super) async fn prepare_sticker_source(
                     .to_owned(),
             );
         }
-        let raw = download_file_bytes(bot, &sticker.file.id.0)
+        let raw = download_file_bytes(bot, &state.metrics, &sticker.file.id.0)
             .await
             .ok_or_else(|| "Не удалось скачать стикер.".to_owned())?;
         let img = decode_rgba_bounded_async(raw).await.ok_or_else(|| {
@@ -56,7 +58,7 @@ pub(super) async fn prepare_sticker_source(
         if let Some(photos) = replied.photo()
             && let Some(best) = photos.iter().max_by_key(|p| p.width)
         {
-            let raw = download_file_bytes(bot, &best.file.id.0)
+            let raw = download_file_bytes(bot, &state.metrics, &best.file.id.0)
                 .await
                 .ok_or_else(|| "Не удалось скачать изображение.".to_owned())?;
             let img = decode_rgba_bounded_async(raw).await.ok_or_else(|| {
@@ -76,7 +78,7 @@ pub(super) async fn prepare_sticker_source(
             && let Some(mime) = doc.mime_type.as_ref()
             && matches!(mime.as_ref(), "image/jpeg" | "image/png")
         {
-            let raw = download_file_bytes(bot, &doc.file.id.0)
+            let raw = download_file_bytes(bot, &state.metrics, &doc.file.id.0)
                 .await
                 .ok_or_else(|| "Не удалось скачать файл изображения.".to_owned())?;
             let img = decode_rgba_bounded_async(raw).await.ok_or_else(|| {
@@ -121,7 +123,8 @@ pub(super) async fn prepare_sticker_source(
         .assets
         .prefetch_twemojis_for_texts(twemoji_texts)
         .await;
-    let rendered = state
+    let render_started = Instant::now();
+    let rendered = match state
         .renderer
         .render(QuoteRenderJob {
             messages: bubbles,
@@ -136,12 +139,25 @@ pub(super) async fn prepare_sticker_source(
             twemoji_map,
         })
         .await
-        .map_err(|_| "Не удалось отрендерить цитату для стикерпака.".to_owned())?;
+    {
+        Ok(rendered) => {
+            state
+                .metrics
+                .record_quote_render_ms(render_started.elapsed().as_millis() as u64);
+            rendered
+        }
+        Err(_) => {
+            state.metrics.record_quote_render_failure();
+            return Err("Не удалось отрендерить цитату для стикерпака.".to_owned());
+        }
+    };
     Ok((rendered.bytes, None))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn send_pack_full_prompt(
     bot: &AppBot,
+    metrics: &Metrics,
     chat_id: ChatId,
     thread_id: Option<ThreadId>,
     reply_to: Option<teloxide::types::MessageId>,
@@ -165,11 +181,13 @@ pub(super) async fn send_pack_full_prompt(
         format!("➕ Создать стикерпак #{next_idx}"),
         format!("qpack:new:{token}"),
     )]]);
-    send_html_with_kb(bot, chat_id, thread_id, reply_to, &html, kb).await
+    send_html_with_kb(bot, metrics, chat_id, thread_id, reply_to, &html, kb).await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn send_deleted_pack_prompt(
     bot: &AppBot,
+    metrics: &Metrics,
     chat_id: ChatId,
     thread_id: Option<ThreadId>,
     reply_to: Option<teloxide::types::MessageId>,
@@ -187,11 +205,13 @@ pub(super) async fn send_deleted_pack_prompt(
         format!("➕ Создать стикерпак #{next_idx}"),
         format!("qpack:new:{token}"),
     )]]);
-    send_html_with_kb(bot, chat_id, thread_id, reply_to, &html, kb).await
+    send_html_with_kb(bot, metrics, chat_id, thread_id, reply_to, &html, kb).await
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn send_owner_unreachable_prompt(
     bot: &AppBot,
+    metrics: &Metrics,
     chat_id: ChatId,
     thread_id: Option<ThreadId>,
     reply_to: Option<teloxide::types::MessageId>,
@@ -210,7 +230,7 @@ pub(super) async fn send_owner_unreachable_prompt(
         format!("➕ Создать стикерпак #{next_idx}"),
         format!("qpack:new:{token}"),
     )]]);
-    send_html_with_kb(bot, chat_id, thread_id, reply_to, &html, kb).await
+    send_html_with_kb(bot, metrics, chat_id, thread_id, reply_to, &html, kb).await
 }
 
 pub(super) fn is_stickerset_full(err_text: &str) -> bool {

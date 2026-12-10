@@ -15,6 +15,7 @@ use tracing::debug;
 use crate::bot::AppBot;
 use crate::db::archive;
 use crate::error::AppResult;
+use crate::observability::Metrics;
 use crate::render::{PollOptionCard, QuoteEntity, QuoteEntityKind, QuoteSpecialCard};
 
 /// Safe per-chunk ceiling (Telegram enforces 4096 UTF-16 code units for text messages).
@@ -25,6 +26,7 @@ const MAX_TELEGRAM_HTML_UTF16: usize = 3950;
 /// and retrying without thread_id if Telegram rejects General topic thread_id == 1.
 pub async fn send_html(
     bot: &AppBot,
+    metrics: &Metrics,
     chat_id: ChatId,
     thread_id: Option<ThreadId>,
     reply_to: Option<teloxide::types::MessageId>,
@@ -34,7 +36,7 @@ pub async fn send_html(
     let mut last_msg = None;
     for (idx, chunk) in chunks.iter().enumerate() {
         let r_to = if idx == 0 { reply_to } else { None };
-        let msg = send_html_single(bot, chat_id, thread_id, r_to, chunk).await?;
+        let msg = send_html_single(bot, metrics, chat_id, thread_id, r_to, chunk).await?;
         last_msg = Some(msg);
     }
     Ok(last_msg.expect("split_telegram_html always yields at least 1 chunk"))
@@ -42,6 +44,7 @@ pub async fn send_html(
 
 async fn send_html_single(
     bot: &AppBot,
+    metrics: &Metrics,
     chat_id: ChatId,
     thread_id: Option<ThreadId>,
     reply_to: Option<teloxide::types::MessageId>,
@@ -72,6 +75,7 @@ async fn send_html_single(
     match build(thread_id).await {
         Ok(m) => Ok(m),
         Err(err) if thread_id.is_some() && is_thread_not_found(&err) => {
+            metrics.record_telegram_error(&err);
             debug!(error = %err, "retrying send_message without message_thread_id");
             Ok(build(None).await?)
         }
@@ -82,6 +86,7 @@ async fn send_html_single(
 /// Best-effort chat action feedback (e.g., `Typing`, `ChooseSticker`) for slow/backgrounded commands.
 pub async fn send_chat_action(
     bot: &AppBot,
+    metrics: &Metrics,
     chat_id: ChatId,
     thread_id: Option<ThreadId>,
     action: ChatAction,
@@ -90,11 +95,14 @@ pub async fn send_chat_action(
     if let Some(tid) = thread_id {
         req = req.message_thread_id(tid);
     }
-    if let Err(err) = req.await
-        && thread_id.is_some()
-        && is_thread_not_found(&err)
-    {
-        let _ = bot.send_chat_action(chat_id, action).await;
+    if let Err(err) = req.await {
+        metrics.record_telegram_error(&err);
+        if thread_id.is_some()
+            && is_thread_not_found(&err)
+            && let Err(err) = bot.send_chat_action(chat_id, action).await
+        {
+            metrics.record_telegram_error(&err);
+        }
     }
 }
 
@@ -162,6 +170,7 @@ pub fn split_telegram_html(html: &str, max_utf16: usize) -> Vec<String> {
 
 pub async fn send_webp_sticker(
     bot: &AppBot,
+    metrics: &Metrics,
     chat_id: ChatId,
     thread_id: Option<ThreadId>,
     reply_to: Option<teloxide::types::MessageId>,
@@ -181,6 +190,7 @@ pub async fn send_webp_sticker(
     match build(thread_id, bytes.clone()).await {
         Ok(m) => Ok(m),
         Err(err) if thread_id.is_some() && is_thread_not_found(&err) => {
+            metrics.record_telegram_error(&err);
             Ok(build(None, bytes).await?)
         }
         Err(err) => Err(err.into()),
@@ -189,6 +199,7 @@ pub async fn send_webp_sticker(
 
 pub async fn send_png_document(
     bot: &AppBot,
+    metrics: &Metrics,
     chat_id: ChatId,
     thread_id: Option<ThreadId>,
     reply_to: Option<teloxide::types::MessageId>,
@@ -208,6 +219,7 @@ pub async fn send_png_document(
     match build(thread_id, bytes.clone()).await {
         Ok(m) => Ok(m),
         Err(err) if thread_id.is_some() && is_thread_not_found(&err) => {
+            metrics.record_telegram_error(&err);
             Ok(build(None, bytes).await?)
         }
         Err(err) => Err(err.into()),
@@ -216,6 +228,7 @@ pub async fn send_png_document(
 
 pub async fn send_png_photo(
     bot: &AppBot,
+    metrics: &Metrics,
     chat_id: ChatId,
     thread_id: Option<ThreadId>,
     reply_to: Option<teloxide::types::MessageId>,
@@ -235,6 +248,7 @@ pub async fn send_png_photo(
     match build(thread_id, bytes.clone()).await {
         Ok(m) => Ok(m),
         Err(err) if thread_id.is_some() && is_thread_not_found(&err) => {
+            metrics.record_telegram_error(&err);
             Ok(build(None, bytes).await?)
         }
         Err(err) => Err(err.into()),
@@ -278,7 +292,12 @@ pub const GROUP_ANONYMOUS_BOT_ID: u64 = 1_087_968_824;
 const MAX_TELEGRAM_DOWNLOAD_BYTES: usize = 10 * 1024 * 1024;
 
 /// Check if user is an administrator or owner in a group chat (always true in private DM).
-pub async fn is_chat_admin(bot: &AppBot, chat_id: ChatId, user_id: UserId) -> bool {
+pub async fn is_chat_admin(
+    bot: &AppBot,
+    metrics: &Metrics,
+    chat_id: ChatId,
+    user_id: UserId,
+) -> bool {
     if chat_id.0 > 0 {
         return true;
     }
@@ -287,7 +306,10 @@ pub async fn is_chat_admin(bot: &AppBot, chat_id: ChatId, user_id: UserId) -> bo
             member.kind,
             ChatMemberKind::Owner(_) | ChatMemberKind::Administrator(_)
         ),
-        Err(_) => false,
+        Err(err) => {
+            metrics.record_telegram_error(&err);
+            false
+        }
     }
 }
 
@@ -295,7 +317,7 @@ pub async fn is_chat_admin(bot: &AppBot, chat_id: ChatId, user_id: UserId) -> bo
 /// Rejects messages where `msg.from` is `None` (e.g., linked channel posts),
 /// permits genuine anonymous admins posting as this exact group, and verifies
 /// membership via `getChatMember` for regular users.
-pub async fn is_message_from_chat_admin(bot: &AppBot, msg: &Message) -> bool {
+pub async fn is_message_from_chat_admin(bot: &AppBot, metrics: &Metrics, msg: &Message) -> bool {
     let chat_id = msg.chat.id;
     if chat_id.0 > 0 {
         return true;
@@ -308,13 +330,14 @@ pub async fn is_message_from_chat_admin(bot: &AppBot, msg: &Message) -> bool {
     {
         return true;
     }
-    is_chat_admin(bot, chat_id, user.id).await
+    is_chat_admin(bot, metrics, chat_id, user.id).await
 }
 
 /// Resolve and cache Telegram admin custom_title / role badge ("владелец" / "админ") for QuotLy bubbles.
 pub async fn resolve_role_badge(
     bot: &AppBot,
     pool: &PgPool,
+    metrics: &Metrics,
     chat_id: i64,
     user_id: i64,
 ) -> Option<String> {
@@ -349,7 +372,10 @@ pub async fn resolve_role_badge(
             }
             _ => (false, None),
         },
-        Err(_) => return None,
+        Err(err) => {
+            metrics.record_telegram_error(&err);
+            return None;
+        }
     };
 
     let _ =
@@ -402,10 +428,15 @@ impl tokio::io::AsyncWrite for BoundedWriter {
     }
 }
 
-pub async fn download_file_bytes(bot: &AppBot, file_id: &str) -> Option<Vec<u8>> {
+pub async fn download_file_bytes(
+    bot: &AppBot,
+    metrics: &Metrics,
+    file_id: &str,
+) -> Option<Vec<u8>> {
     let file = bot
         .get_file(teloxide::types::FileId(file_id.to_owned()))
         .await
+        .inspect_err(|err| metrics.record_telegram_error(err))
         .ok()?;
     if (file.size as usize) > MAX_TELEGRAM_DOWNLOAD_BYTES {
         debug!(size = file.size, "skipping oversized Telegram file");
@@ -415,6 +446,11 @@ pub async fn download_file_bytes(bot: &AppBot, file_id: &str) -> Option<Vec<u8>>
     bot.inner()
         .download_file(&file.path, &mut writer)
         .await
+        .inspect_err(|err| {
+            if let teloxide::DownloadError::Network(err) = err {
+                metrics.record_telegram_error(&teloxide::RequestError::Network(err.clone()));
+            }
+        })
         .ok()?;
     Some(writer.buf)
 }

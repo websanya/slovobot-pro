@@ -37,6 +37,7 @@ use super::{
 pub async fn handle_message(bot: AppBot, msg: Message, state: AppState) -> ResponseResult<()> {
     state.metrics.updates_total.fetch_add(1, Ordering::Relaxed);
     if let Err(err) = process_message(&bot, &msg, &state).await {
+        state.metrics.record_app_error(&err);
         warn!(
             target: super::LOG_TARGET,
             error = %err,
@@ -55,6 +56,7 @@ pub async fn handle_edited_message(
 ) -> ResponseResult<()> {
     state.metrics.updates_total.fetch_add(1, Ordering::Relaxed);
     if let Err(err) = process_edited_message(&bot, &msg, &state).await {
+        state.metrics.record_app_error(&err);
         warn!(
             target: super::LOG_TARGET,
             error = %err,
@@ -134,12 +136,14 @@ async fn process_message(bot: &AppBot, msg: &Message, state: &AppState) -> AppRe
                     let status_ru = media_rating_status(&outcome.pool_kind, &outcome.new_status);
                     let _ = send_html(
                         bot,
+                        &state.metrics,
                         chat_id,
                         thread_id,
                         Some(msg.id),
                         &format!("{status_ru} (рейтинг: {})", outcome.score),
                     )
-                    .await;
+                    .await
+                    .inspect_err(|err| state.metrics.record_app_error(err));
                     return Ok(());
                 }
             }
@@ -195,8 +199,16 @@ async fn process_message(bot: &AppBot, msg: &Message, state: &AppState) -> AppRe
                         if let Some(reply_text) =
                             format_rep_outcome(&giver_label, &target_label, &outcome)
                         {
-                            let _ =
-                                send_html(bot, chat_id, thread_id, Some(msg.id), &reply_text).await;
+                            let _ = send_html(
+                                bot,
+                                &state.metrics,
+                                chat_id,
+                                thread_id,
+                                Some(msg.id),
+                                &reply_text,
+                            )
+                            .await
+                            .inspect_err(|err| state.metrics.record_app_error(err));
                         }
                     }
                     return Ok(());
@@ -266,7 +278,9 @@ async fn process_message(bot: &AppBot, msg: &Message, state: &AppState) -> AppRe
                     .metrics
                     .toxic_events_total
                     .fetch_add(1, Ordering::Relaxed);
-                let _ = send_html(bot, chat_id, thread_id, Some(msg.id), &text).await;
+                let _ = send_html(bot, &state.metrics, chat_id, thread_id, Some(msg.id), &text)
+                    .await
+                    .inspect_err(|err| state.metrics.record_app_error(err));
             }
         }
     }
@@ -329,7 +343,16 @@ async fn check_nofuck_violation(
             escape_html(&label),
             dur,
         );
-        let _ = send_html(bot, chat_id, thread_id, Some(msg.id), &alert).await;
+        let _ = send_html(
+            bot,
+            &state.metrics,
+            chat_id,
+            thread_id,
+            Some(msg.id),
+            &alert,
+        )
+        .await
+        .inspect_err(|err| state.metrics.record_app_error(err));
     }
     Ok(())
 }

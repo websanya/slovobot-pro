@@ -6,6 +6,11 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+
+- Added `/livez` for process liveness and `/readyz` for bot and PostgreSQL readiness. The readiness probe returns 503 during shutdown.
+- Exported a Prometheus quote render histogram in milliseconds, a bot readiness gauge, and Telegram API error counters for total errors, HTTP 429 responses returned to the bot, and network errors.
+
 ### Changed
 
 - Decomposed `src/bot/handlers.rs`, `src/bot/quote_handler.rs`, and `src/render/painter.rs` into focused submodules without altering public APIs or log targets.
@@ -56,7 +61,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 - Migrated production runtime container from `debian:trixie-slim` to `gcr.io/distroless/cc-debian13:nonroot` with `cargo-auditable` ELF dependency embedding, BuildKit `/build/target` cache mounts, and 10 curated static TTF fonts (`FONT_DIR=/usr/share/fonts/slovobot`, 4.1 MB).
-- Hardened and tuned `postgres:19-alpine` (`read_only: true`, `tmpfs` on `/tmp` and `/var/run/postgresql`, `io_method=worker`, `wal_compression=zstd`, 512m cgroup memory tuning) and migrated message ingestion to a single-RTT idempotent multi-CTE transaction with `SET LOCAL synchronous_commit = off`, HOT `fillfactor` tuning, `WITH RECURSIVE` `/🔥` thread resolution, `O(1)` `anek` LRU + `UNNEST`, and indexed `rand_key` media selection.
+- Hardened and tuned `postgres:19-alpine` (`read_only: true`, `tmpfs` on `/tmp` and `/var/run/postgresql`, `io_method=worker`, `wal_compression=zstd`, 512m cgroup memory tuning) and migrated message ingestion to a single-RTT idempotent multi-CTE transaction with `SET LOCAL synchronous_commit = off`, HOT `fillfactor` tuning, `WITH RECURSIVE` `/hot` thread resolution, `O(1)` `anek` LRU + `UNNEST`, and indexed `rand_key` media selection.
 - Upgraded runtime allocator to `mimalloc`, enabled `reqwest` HTTP/2 multiplexing and TCP/pool tuning, added bounded `moka`/`DashSet` caches (dirty-checked chat/user upserts, `active_nofuck`, triggers, toxic holders, chat ranks), and optimized `profanity.rs`/`text.rs`/`jokes.rs` allocations.
 - Upgraded quote rendering pipeline with a lock-free `(FontSystem, SwashCache)` worker pool, `fast_image_resize` SIMD zero-copy cropping and resizing, fixed-point alpha LUTs, smart photo/text WebP encoding, byte-weighted 24 MiB RAM asset cache with pre-downscaled avatars/custom emojis, and batched concurrent bubble hydration.
 - Fixed `/q r` single-message reply lookup, Forum General-topic `/q N` isolation, DM forward batching debounce race, `/qs` concurrent creation and broken/full pack auto-rotation, DM-only `/rule` enforcement, and scoped `TELEGRAM_PROXY` strictly to the Telegram Bot API client (allowing direct Twemoji/`anekdot.ru`/LLM requests when using an allowlisted Telegram-only proxy).

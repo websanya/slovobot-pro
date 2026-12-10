@@ -128,6 +128,7 @@ pub async fn handle_my_chat_member(
         match retry_bot_membership_with_lock(&state, chat_id, Some(seq)).await {
             Ok(()) => break,
             Err(err) => {
+                state.metrics.record_app_error(&err);
                 warn!(
                     target: super::LOG_TARGET,
                     error = %err,

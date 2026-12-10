@@ -8,6 +8,7 @@ use teloxide::adaptors::throttle::Limits as ThrottleLimits;
 use teloxide::payloads::SetMyCommandsSetters;
 use teloxide::prelude::*;
 use teloxide::types::{BotCommand as TgBotCommand, BotCommandScope};
+use teloxide::update_listeners::{Polling, UpdateListener};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -122,6 +123,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
     let me = bot
         .get_me()
         .await
+        .inspect_err(|err| metrics.record_telegram_error(err))
         .context("failed to authenticate Telegram bot via getMe")?;
     let bot_username = me
         .username
@@ -130,7 +132,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
     let bot_user_id = me.id.0 as i64;
     info!(bot_username = %bot_username, bot_user_id, "authenticated with Telegram Bot API");
 
-    register_bot_commands(&bot, cfg.storage.rule_audio_dir.is_some()).await;
+    register_bot_commands(&bot, &metrics, cfg.storage.rule_audio_dir.is_some()).await;
 
     let assets = AssetCache::new(
         cfg.storage.cache_dir.clone(),
@@ -230,7 +232,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
         llm_http,
         renderer: QuoteRenderer::new(cfg.quotes.max_render_workers),
         assets,
-        metrics,
+        metrics: Arc::clone(&metrics),
         bot_username: Arc::new(bot_username),
         bot_user_id,
         llm_cooldowns,
@@ -253,6 +255,24 @@ async fn async_main(args: Vec<String>) -> Result<()> {
     let bot_for_shutdown = bot.clone();
     let state_for_shutdown = state.clone();
 
+    match bot.get_webhook_info().await {
+        Ok(webhook) if webhook.url.is_some() => {
+            if let Err(err) = bot.delete_webhook().await {
+                metrics.record_telegram_error(&err);
+                warn!(error = %err, "failed to delete Telegram webhook");
+            }
+        }
+        Ok(_) => {}
+        Err(err) => {
+            metrics.record_telegram_error(&err);
+            warn!(error = %err, "failed to get Telegram webhook info");
+        }
+    }
+    let mut listener = Polling::builder(bot.clone())
+        .timeout(Duration::from_secs(10))
+        .build();
+    let stop_polling = listener.stop_token();
+
     let handler = dptree::entry()
         .branch(Update::filter_message().endpoint(handle_message))
         .branch(Update::filter_edited_message().endpoint(handle_edited_message))
@@ -263,19 +283,31 @@ async fn async_main(args: Vec<String>) -> Result<()> {
     let mut dispatcher = Dispatcher::builder(bot, handler)
         .dependencies(dptree::deps![state])
         .build();
-    let shutdown_token = dispatcher.shutdown_token();
-
-    tokio::spawn(async move {
+    let shutdown_metrics = Arc::clone(&metrics);
+    metrics.set_ready(true);
+    let shutdown_task = tokio::spawn(async move {
         wait_for_shutdown_signal().await;
+        shutdown_metrics.set_ready(false);
         info!("shutdown signal received; draining Telegram dispatcher, tasks, and HTTP server");
         shutdown.cancel();
-        let _ = http_shutdown_tx.send(true);
-        if let Err(err) = shutdown_token.shutdown() {
-            warn!(error = ?err, "dispatcher shutdown token already triggered");
-        }
+        stop_polling.stop();
     });
 
-    dispatcher.dispatch().await;
+    let polling_metrics = Arc::clone(&metrics);
+    let dispatch_result = dispatcher
+        .try_dispatch_with_listener(
+            listener,
+            Arc::new(move |err: teloxide::RequestError| {
+                polling_metrics.record_telegram_error(&err);
+                async move { warn!(error = %err, "Telegram polling error") }
+            }),
+        )
+        .await;
+    metrics.set_ready(false);
+    shutdown_task.abort();
+    if let Err(err) = &dispatch_result {
+        metrics.record_telegram_error(err);
+    }
 
     // Flush any pending DM forwarded quote batches and drain in-flight background commands
     let _ = tokio::time::timeout(
@@ -291,13 +323,14 @@ async fn async_main(args: Vec<String>) -> Result<()> {
         warn!("timed out waiting for background tasks to finish during shutdown");
     }
 
+    let _ = http_shutdown_tx.send(true);
     if let Some(task) = http_server_task {
         let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
     }
     db_pool_for_shutdown.close().await;
 
     info!("slovobot-pro shut down cleanly");
-    Ok(())
+    dispatch_result.context("failed to initialize Telegram dispatcher")
 }
 
 async fn wait_for_shutdown_signal() {
@@ -322,7 +355,7 @@ async fn wait_for_shutdown_signal() {
     }
 }
 
-async fn register_bot_commands(bot: &AppBot, rule_enabled: bool) {
+async fn register_bot_commands(bot: &AppBot, metrics: &Metrics, rule_enabled: bool) {
     let group_cmds = vec![
         TgBotCommand::new("commands", "Список всех команд"),
         TgBotCommand::new("stat", "Статистика чата"),
@@ -361,6 +394,7 @@ async fn register_bot_commands(bot: &AppBot, rule_enabled: bool) {
         .scope(BotCommandScope::AllGroupChats)
         .await
     {
+        metrics.record_telegram_error(&err);
         warn!(error = %err, "failed registering group bot commands");
     }
 
@@ -369,6 +403,7 @@ async fn register_bot_commands(bot: &AppBot, rule_enabled: bool) {
         .scope(BotCommandScope::AllChatAdministrators)
         .await
     {
+        metrics.record_telegram_error(&err);
         warn!(error = %err, "failed registering group admin bot commands");
     }
 
@@ -389,6 +424,7 @@ async fn register_bot_commands(bot: &AppBot, rule_enabled: bool) {
         .scope(BotCommandScope::AllPrivateChats)
         .await
     {
+        metrics.record_telegram_error(&err);
         warn!(error = %err, "failed registering DM bot commands");
     }
 }

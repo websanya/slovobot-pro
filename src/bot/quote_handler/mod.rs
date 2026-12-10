@@ -27,12 +27,14 @@ use teloxide::types::{
 use crate::bot::AppBot;
 use crate::bot::telegram::is_thread_not_found;
 use crate::error::AppResult;
+use crate::observability::Metrics;
 
 // Keep tracing filters on the original module target.
 const LOG_TARGET: &str = module_path!();
 
 async fn send_html_returning(
     bot: &AppBot,
+    metrics: &Metrics,
     chat_id: ChatId,
     thread_id: Option<ThreadId>,
     reply_to: Option<teloxide::types::MessageId>,
@@ -62,13 +64,17 @@ async fn send_html_returning(
 
     match build(thread_id).await {
         Ok(m) => Ok(m),
-        Err(err) if thread_id.is_some() && is_thread_not_found(&err) => Ok(build(None).await?),
+        Err(err) if thread_id.is_some() && is_thread_not_found(&err) => {
+            metrics.record_telegram_error(&err);
+            Ok(build(None).await?)
+        }
         Err(err) => Err(err.into()),
     }
 }
 
 async fn send_html_with_kb(
     bot: &AppBot,
+    metrics: &Metrics,
     chat_id: ChatId,
     thread_id: Option<ThreadId>,
     reply_to: Option<teloxide::types::MessageId>,
@@ -101,6 +107,7 @@ async fn send_html_with_kb(
     match build(thread_id, kb.clone()).await {
         Ok(_) => Ok(()),
         Err(err) if thread_id.is_some() && is_thread_not_found(&err) => {
+            metrics.record_telegram_error(&err);
             build(None, kb).await?;
             Ok(())
         }

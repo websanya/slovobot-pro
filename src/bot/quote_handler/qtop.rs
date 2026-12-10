@@ -71,6 +71,7 @@ pub async fn handle_sticker_top_command(
     if chat_id.0 > 0 {
         send_html(
             bot,
+            &state.metrics,
             chat_id,
             thread_id,
             Some(msg.id),
@@ -82,7 +83,16 @@ pub async fn handle_sticker_top_command(
 
     let filter = parse_qtop_filter(args);
     let (html, kb) = build_qtop_ui(state, chat_id.0, filter).await?;
-    send_html_with_kb(bot, chat_id, thread_id, Some(msg.id), &html, kb).await
+    send_html_with_kb(
+        bot,
+        &state.metrics,
+        chat_id,
+        thread_id,
+        Some(msg.id),
+        &html,
+        kb,
+    )
+    .await
 }
 
 /// Handle `qtop:<chat_id>:<filter>:<view|send3|send5>` inline callbacks.
@@ -117,7 +127,8 @@ pub async fn handle_qtop_callback(
             .answer_callback_query(q.id.clone())
             .text("Эта панель относится к другому чату.")
             .show_alert(true)
-            .await;
+            .await
+            .inspect_err(|err| state.metrics.record_telegram_error(err));
         return Ok(());
     }
 
@@ -130,8 +141,12 @@ pub async fn handle_qtop_callback(
                 .edit_message_text(chat_id, msg.id, html)
                 .parse_mode(ParseMode::Html)
                 .reply_markup(kb)
-                .await;
-            let _ = bot.answer_callback_query(q.id.clone()).await;
+                .await
+                .inspect_err(|err| state.metrics.record_telegram_error(err));
+            let _ = bot
+                .answer_callback_query(q.id.clone())
+                .await
+                .inspect_err(|err| state.metrics.record_telegram_error(err));
         }
         "send3" | "send5" => {
             let count = if action == "send5" { 5 } else { 3 };
@@ -144,7 +159,8 @@ pub async fn handle_qtop_callback(
                     .answer_callback_query(q.id.clone())
                     .text("Подождите несколько секунд перед повторной отправкой топа стикеров.")
                     .show_alert(true)
-                    .await;
+                    .await
+                    .inspect_err(|err| state.metrics.record_telegram_error(err));
                 return Ok(());
             }
             cooldowns.insert(scope_id, now);
@@ -155,16 +171,19 @@ pub async fn handle_qtop_callback(
                     .answer_callback_query(q.id.clone())
                     .text("Нет стикеров для отправки в выбранном периоде.")
                     .show_alert(true)
-                    .await;
+                    .await
+                    .inspect_err(|err| state.metrics.record_telegram_error(err));
                 return Ok(());
             }
 
             let _ = bot
                 .answer_callback_query(q.id.clone())
                 .text(format!("Отправляю топ-{}...", rows.len()))
-                .await;
+                .await
+                .inspect_err(|err| state.metrics.record_telegram_error(err));
 
             let bot_c = bot.clone();
+            let metrics = state.metrics.clone();
             state.tasks.spawn(async move {
                 for (idx, row) in rows.into_iter().enumerate() {
                     if row.file_id.is_empty() {
@@ -181,11 +200,14 @@ pub async fn handle_qtop_callback(
                     match req.await {
                         Ok(_) => {}
                         Err(err) if thread_id.is_some() && is_thread_not_found(&err) => {
+                            metrics.record_telegram_error(&err);
                             let _ = bot_c
                                 .send_sticker(chat_id, InputFile::file_id(FileId(row.file_id)))
-                                .await;
+                                .await
+                                .inspect_err(|err| metrics.record_telegram_error(err));
                         }
                         Err(err) => {
+                            metrics.record_telegram_error(&err);
                             debug!(
                                 target: super::LOG_TARGET,
                                 error = %err,

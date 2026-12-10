@@ -6,10 +6,13 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use moka::sync::Cache;
+use reqwest::Method;
 use serde_json::{Value, json};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use teloxide::adaptors::throttle::Limits;
 use teloxide::prelude::*;
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
 
 use slovobot_pro::bot::handlers::{
     handle_callback_query, handle_edited_message, handle_message, handle_my_chat_member,
@@ -17,6 +20,7 @@ use slovobot_pro::bot::handlers::{
 use slovobot_pro::bot::{AppBot, AppState};
 use slovobot_pro::config::AppConfig;
 use slovobot_pro::db::Database;
+use slovobot_pro::observability::{Metrics, run_http_server};
 use slovobot_pro::render::{QuoteRenderer, assets::AssetCache};
 
 use telegram_mock::{CapturedRequest, MockTelegram};
@@ -248,6 +252,136 @@ async fn chat_settings(pool: &PgPool, chat_id: i64) -> (bool, bool, bool, bool) 
 }
 
 #[tokio::test]
+async fn observability_http_reports_liveness_and_readiness() {
+    let Some(ctx) = TestContext::new(&[], &[]).await else {
+        return;
+    };
+    let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = reservation.local_addr().unwrap();
+    drop(reservation);
+    let metrics = Arc::new(Metrics::default());
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let server = tokio::spawn(run_http_server(
+        address.to_string(),
+        ctx.pool().clone(),
+        Arc::clone(&metrics),
+        shutdown_rx,
+    ));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while TcpStream::connect(address).await.is_err() {
+            assert!(
+                !server.is_finished(),
+                "observability server exited before listening"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("observability server started");
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let request = async |method, path| {
+        let response = client
+            .request(method, format!("http://{address}{path}"))
+            .send()
+            .await
+            .unwrap();
+        let headers = response.headers();
+        assert_eq!(headers["x-content-type-options"], "nosniff");
+        assert_eq!(headers["cache-control"], "no-store");
+        let content_type = headers["content-type"].to_str().unwrap().to_owned();
+        let status = response.status().as_u16();
+        (status, content_type, response.text().await.unwrap())
+    };
+    let assert_json = |(status, content_type, body): (u16, String, String), code, expected| {
+        assert_eq!(status, code);
+        assert_eq!(content_type, "application/json");
+        assert_eq!(body, expected);
+    };
+
+    assert_json(
+        request(Method::GET, "/livez").await,
+        200,
+        "{\"status\":\"alive\"}\n",
+    );
+    assert_json(
+        request(Method::GET, "/readyz").await,
+        503,
+        "{\"status\":\"not_ready\",\"telegram_ready\":false,\"db_ok\":true}\n",
+    );
+    assert_json(
+        request(Method::GET, "/healthz").await,
+        200,
+        "{\"status\":\"ok\"}\n",
+    );
+    metrics.set_ready(true);
+    for path in ["/readyz", "/readyz?check=1"] {
+        assert_json(
+            request(Method::GET, path).await,
+            200,
+            "{\"status\":\"ready\"}\n",
+        );
+    }
+
+    let (status, content_type, output) = request(Method::GET, "/metrics").await;
+    assert_eq!(status, 200);
+    assert_eq!(content_type, "text/plain; version=0.0.4; charset=utf-8");
+    for line in [
+        "# TYPE slovobot_quote_render_duration_ms histogram",
+        "slovobot_quote_render_duration_ms_bucket{le=\"+Inf\"} 0",
+        "slovobot_quote_render_duration_ms_sum 0",
+        "slovobot_quote_render_duration_ms_count 0",
+        "slovobot_telegram_api_errors_total 0",
+        "slovobot_telegram_api_429_total 0",
+        "slovobot_telegram_api_network_errors_total 0",
+        "slovobot_ready 1",
+    ] {
+        assert!(
+            output.lines().any(|sample| sample == line),
+            "missing {line}"
+        );
+    }
+    assert_eq!(request(Method::POST, "/livez").await.0, 405);
+    assert_eq!(request(Method::GET, "/unknown").await.0, 404);
+
+    metrics.set_ready(false);
+    assert_json(
+        request(Method::GET, "/readyz").await,
+        503,
+        "{\"status\":\"not_ready\",\"telegram_ready\":false,\"db_ok\":true}\n",
+    );
+    metrics.set_ready(true);
+
+    ctx.pool().close().await;
+    assert_json(
+        request(Method::GET, "/livez").await,
+        200,
+        "{\"status\":\"alive\"}\n",
+    );
+    assert_json(
+        request(Method::GET, "/readyz").await,
+        503,
+        "{\"status\":\"not_ready\",\"telegram_ready\":true,\"db_ok\":false}\n",
+    );
+    assert_json(
+        request(Method::GET, "/healthz").await,
+        503,
+        "{\"status\":\"degraded\"}\n",
+    );
+
+    shutdown_tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("observability server shut down")
+        .unwrap()
+        .unwrap();
+}
+
+#[tokio::test]
 async fn admin_commands_fail_closed_and_callbacks_are_chat_bound() {
     const GROUP: i64 = -1008880111;
     const OTHER_GROUP: i64 = -1008880112;
@@ -329,6 +463,27 @@ async fn admin_commands_fail_closed_and_callbacks_are_chat_bound() {
         "Переключать уведомления о репутации могут только администраторы чата."
     );
     assert_eq!(chat_settings(ctx.pool(), GROUP).await, original);
+    let metrics = ctx.state.metrics.render_prometheus(ctx.pool());
+    assert!(metrics.contains("slovobot_telegram_api_errors_total 1\n"));
+    assert!(metrics.contains("slovobot_telegram_api_429_total 0\n"));
+    ctx.mock.take_requests();
+
+    ctx.mock.enqueue(
+        "getChatMember",
+        429,
+        json!({
+            "ok": false,
+            "error_code": 429,
+            "description": "Too Many Requests: retry after 1",
+            "parameters": {"retry_after": 1}
+        }),
+    );
+    ctx.send(message(GROUP, 41, ADMIN, "/rating_switch")).await;
+    assert_membership_lookup(&ctx.mock, GROUP, ADMIN);
+    assert_eq!(chat_settings(ctx.pool(), GROUP).await, original);
+    let metrics = ctx.state.metrics.render_prometheus(ctx.pool());
+    assert!(metrics.contains("slovobot_telegram_api_errors_total 2\n"));
+    assert!(metrics.contains("slovobot_telegram_api_429_total 1\n"));
     ctx.mock.take_requests();
 
     let data = format!("qset:{GROUP}:reply");
@@ -519,6 +674,13 @@ async fn quote_rendering_and_forward_batch() {
         .await;
     ctx.drain().await;
     let before_edit = sent_quote_sticker(&ctx.mock, GROUP);
+    let metrics = ctx.state.metrics.render_prometheus(ctx.pool());
+    assert!(metrics.contains("slovobot_quote_render_duration_ms_bucket{le=\"+Inf\"} 1\n"));
+    assert!(metrics.contains("slovobot_quote_render_duration_ms_count 1\n"));
+    assert!(metrics.lines().any(|line| {
+        line.strip_prefix("slovobot_quote_render_duration_ms_sum ")
+            .is_some_and(|sum| sum.parse::<u64>().is_ok())
+    }));
     ctx.mock.take_requests();
 
     let mut edited = message(GROUP, 1, USER, "Edited message");

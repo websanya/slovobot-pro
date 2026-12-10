@@ -198,6 +198,7 @@ async fn render_dm_batch(
     )
     .await
     {
+        state.metrics.record_app_error(&err);
         warn!(
             target: super::LOG_TARGET,
             error = %err,
