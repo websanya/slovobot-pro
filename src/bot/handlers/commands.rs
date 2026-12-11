@@ -142,38 +142,23 @@ async fn run_command(
             )
             .await?;
         }
-        BotCommand::ChangelogPost => {
+        BotCommand::ChangelogPost | BotCommand::ChangelogStatus => {
             let text = if !is_group {
-                "Уведомления о релизах можно настроить в группе."
+                "Рассылка о релизах работает в группах."
+            } else if cmd == BotCommand::ChangelogStatus {
+                match releases::subscription_enabled(state.db.pool(), chat_id).await? {
+                    true => "Рассылка о релизах включена.",
+                    false => "Рассылка о релизах выключена.",
+                }
             } else if !is_message_from_chat_admin(bot, &state.metrics, msg).await {
-                "Только администраторы группы могут настроить уведомления о релизах."
+                "Только администраторы группы могут переключать рассылку о релизах."
+            } else if !args.is_empty() {
+                "<code>/changelog_post</code> переключает рассылку, <code>/changelog_status</code> показывает ее состояние."
             } else {
-                let pool = state.db.pool();
-                match args {
-                    "" | "on" => {
-                        releases::set_subscription(pool, chat_id, true).await?;
-                        "Буду сообщать о новых релизах в этой группе."
-                    }
-                    "off" => {
-                        releases::set_subscription(pool, chat_id, false).await?;
-                        "Уведомления о релизах выключены."
-                    }
-                    "status" => {
-                        if sqlx::query_scalar::<_, bool>(
-                            "SELECT release_notifications FROM chats WHERE chat_id = $1",
-                        )
-                        .bind(chat_id.0)
-                        .fetch_one(pool)
-                        .await?
-                        {
-                            "Уведомления о релизах включены."
-                        } else {
-                            "Уведомления о релизах выключены."
-                        }
-                    }
-                    _ => {
-                        "Используйте <code>/changelog_post</code> для включения, <code>/changelog_post off</code> для выключения или <code>/changelog_post status</code> для проверки."
-                    }
+                match releases::toggle_subscription(state.db.pool(), chat_id, msg.id).await? {
+                    Some(true) => "Рассылка включена. Буду писать сюда о новых релизах.",
+                    Some(false) => "Рассылка о релизах выключена.",
+                    None => return Ok(()),
                 }
             };
             send_html(bot, &state.metrics, chat_id, thread_id, Some(msg.id), text).await?;

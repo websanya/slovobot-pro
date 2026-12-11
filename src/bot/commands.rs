@@ -33,10 +33,11 @@ pub enum BotCommand {
     Service,
     Changelog,
     ChangelogPost,
+    ChangelogStatus,
 }
 
 impl BotCommand {
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 30] = [
         Self::Start,
         Self::Help,
         Self::Commands,
@@ -66,6 +67,7 @@ impl BotCommand {
         Self::Service,
         Self::Changelog,
         Self::ChangelogPost,
+        Self::ChangelogStatus,
     ];
 
     pub fn metric_name(&self) -> &'static str {
@@ -75,6 +77,7 @@ impl BotCommand {
             Self::Service => "service",
             Self::Changelog => "changelog",
             Self::ChangelogPost => "changelog_post",
+            Self::ChangelogStatus => "changelog_status",
             Self::Commands => "commands",
             Self::Stat => "stat",
             Self::Me => "me",
@@ -141,6 +144,7 @@ pub fn parse_command(text: &str, bot_username: &str) -> Option<ParsedCommand> {
         "service" => BotCommand::Service,
         "changelog" => BotCommand::Changelog,
         "changelog_post" => BotCommand::ChangelogPost,
+        "changelog_status" => BotCommand::ChangelogStatus,
         "commands" => BotCommand::Commands,
         "stat" => BotCommand::Stat,
         "me" => BotCommand::Me,
@@ -367,10 +371,11 @@ pub fn service_commands_text(is_group: bool) -> &'static str {
     }
     "<b>Служебные команды</b>\n\n\
      /changelog последние релизы\n\
+     /changelog_status состояние рассылки о релизах\n\
      /rating_mute скрыть или вернуть ваши упоминания\n\
      /rating_commands посмотреть слова и эмодзи для репутации\n\n\
      <b>Для администраторов</b>\n\
-     /changelog_post включить посты о релизах, <code>/changelog_post off</code> или <code>/changelog_post status</code>\n\
+     /changelog_post переключить рассылку о релизах\n\
      /rating_switch переключить уведомления о репутации\n\
      /rating_commands настроить слова и эмодзи для репутации\n\
      /gif_off переключить гифки в чате\n\

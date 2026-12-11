@@ -1316,14 +1316,20 @@ async fn full_postgres_integration_suite() {
     let (bot, state) = test_bot_state(&db);
     let membership = verify_membership_updates(&bot, &state, old_group_id, alice).await;
 
-    use slovobot_pro::bot::releases::set_subscription;
-    use teloxide::types::ChatId;
-    set_subscription(pool, ChatId(old_group_id), true)
-        .await
-        .unwrap();
-    set_subscription(pool, ChatId(new_supergroup_id), false)
-        .await
-        .unwrap();
+    use slovobot_pro::bot::releases::toggle_subscription;
+    use teloxide::types::{ChatId, MessageId};
+    for (chat, id, enabled) in [
+        (old_group_id, 1, true),
+        (new_supergroup_id, 1, true),
+        (new_supergroup_id, 2, false),
+    ] {
+        assert_eq!(
+            toggle_subscription(pool, ChatId(chat), MessageId(id))
+                .await
+                .unwrap(),
+            Some(enabled)
+        );
+    }
 
     // Perform atomic group -> supergroup migration
     assert!(

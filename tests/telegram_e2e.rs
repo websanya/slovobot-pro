@@ -1103,6 +1103,7 @@ async fn changelog_returns_two_releases_without_appearing_in_help() {
     for cmd in [
         "changelog",
         "changelog_post",
+        "changelog_status",
         "rating_commands",
         "qsettings",
         "gif_off",
@@ -1139,7 +1140,30 @@ async fn release_announcements_respect_opt_in_and_concurrent_startup() {
 
     ctx.mock
         .set_response("getChatMember", member(ADMIN, "administrator"));
-    ctx.send(message(GROUP, 1, ADMIN, "/changelog_post")).await;
+    ctx.mock.take_requests();
+    ctx.send(message(GROUP, 1, USER, "/changelog_status")).await;
+    assert!(
+        only_request(&ctx.mock, "sendMessage").fields["text"]
+            .as_str()
+            .unwrap()
+            .contains("выключена")
+    );
+    ctx.mock.take_requests();
+    ctx.send(message(GROUP, 2, ADMIN, "/changelog_post")).await;
+    ctx.mock.take_requests();
+    ctx.send(message(GROUP, 2, ADMIN, "/changelog_post")).await;
+    assert!(
+        ctx.mock.requests("sendMessage").is_empty(),
+        "replayed command must not toggle again"
+    );
+    ctx.mock.take_requests();
+    ctx.send(message(GROUP, 3, USER, "/changelog_status")).await;
+    assert!(
+        only_request(&ctx.mock, "sendMessage").fields["text"]
+            .as_str()
+            .unwrap()
+            .contains("включена")
+    );
     ctx.mock.take_requests();
     announce_releases(&ctx.bot, &ctx.state).await.unwrap();
     assert!(
@@ -1176,20 +1200,31 @@ async fn release_announcements_respect_opt_in_and_concurrent_startup() {
     let post = only_request(&ctx.mock, "sendMessage");
     assert_eq!(post.fields["chat_id"].as_i64(), Some(GROUP));
     assert!(post.fields["text"].as_str().unwrap().contains(concat!(
-        "<b>v",
+        "<b>Словобот v",
         env!("CARGO_PKG_VERSION"),
         "</b>"
     )));
+    assert!(
+        post.fields["text"]
+            .as_str()
+            .unwrap()
+            .contains("/releases/tag/v")
+    );
+    assert!(
+        post.fields["text"]
+            .as_str()
+            .unwrap()
+            .contains("<code>/changelog_post</code>")
+    );
     ctx.mock.take_requests();
 
-    ctx.send(message(GROUP, 2, ADMIN, "/changelog_post off"))
-        .await;
+    ctx.send(message(GROUP, 4, ADMIN, "/changelog_post")).await;
     let response = only_request(&ctx.mock, "sendMessage");
     assert!(
         response.fields["text"]
             .as_str()
             .unwrap()
-            .contains("выключены")
+            .contains("выключена")
     );
     ctx.mock.take_requests();
     announce_releases(&ctx.bot, &ctx.state).await.unwrap();

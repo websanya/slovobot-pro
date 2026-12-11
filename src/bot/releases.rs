@@ -3,7 +3,7 @@ use std::time::Duration;
 use sqlx::PgPool;
 use sqlx::postgres::{PgAdvisoryLock, PgAdvisoryLockKey};
 use teloxide::RequestError;
-use teloxide::types::ChatId;
+use teloxide::types::{ChatId, MessageId};
 use tracing::warn;
 
 use crate::bot::telegram::send_html;
@@ -36,15 +36,29 @@ fn releases() -> impl Iterator<Item = (&'static str, &'static str)> {
     })
 }
 
-fn append_release(reply: &mut String, version: &str, notes: &str) {
-    reply.push_str(&format!("<b>v{}</b>\n", escape_html(version)));
+fn append_notes(reply: &mut String, notes: &str) {
     for note in notes
         .lines()
         .filter_map(|line| line.strip_prefix("- "))
         .take(5)
     {
-        let note: String = note.chars().take(120).collect();
-        reply.push_str(&format!("• {}\n", escape_html(&note)));
+        let mut chars = note.chars();
+        let note: String = chars.by_ref().take(120).collect();
+        let end = if chars.next().is_some() { "…" } else { "" };
+        reply.push_str("• ");
+        let mut rest = note.as_str();
+        while let Some((before, after)) = rest.split_once('`')
+            && let Some((literal, tail)) = after.split_once('`')
+        {
+            reply.push_str(&escape_html(before));
+            reply.push_str("<code>");
+            reply.push_str(&escape_html(literal));
+            reply.push_str("</code>");
+            rest = tail;
+        }
+        reply.push_str(&escape_html(rest));
+        reply.push_str(end);
+        reply.push('\n');
     }
     reply.push('\n');
 }
@@ -52,37 +66,51 @@ fn append_release(reply: &mut String, version: &str, notes: &str) {
 pub fn changelog_reply() -> String {
     let mut reply = String::new();
     for (version, notes) in releases().take(2) {
-        append_release(&mut reply, version, notes);
+        reply.push_str(&format!("<b>v{}</b>\n", escape_html(version)));
+        append_notes(&mut reply, notes);
     }
     reply.push_str(CHANGELOG_LINK);
     reply
 }
 
-pub async fn set_subscription(pool: &PgPool, chat_id: ChatId, enabled: bool) -> AppResult<()> {
+pub async fn subscription_enabled(pool: &PgPool, chat_id: ChatId) -> AppResult<bool> {
+    Ok(
+        sqlx::query_scalar("SELECT release_notifications FROM chats WHERE chat_id = $1")
+            .bind(chat_id.0)
+            .fetch_one(pool)
+            .await?,
+    )
+}
+
+pub async fn toggle_subscription(
+    pool: &PgPool,
+    chat_id: ChatId,
+    message_id: MessageId,
+) -> AppResult<Option<bool>> {
     let current = current_version()?;
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock($1)")
         .bind(chat_id.0)
         .execute(&mut *tx)
         .await?;
-    let updated = sqlx::query(
+    let enabled = sqlx::query_scalar(
         "UPDATE chats
-         SET release_notifications = $2,
-             release_notification_version = CASE WHEN $2 AND NOT release_notifications
-                 THEN GREATEST(release_notification_version, $3)
-                 ELSE COALESCE(release_notification_version, $3) END
-         WHERE chat_id = $1",
+         SET release_notifications = NOT release_notifications,
+             release_notification_command_id = $3,
+             release_notification_version = CASE WHEN NOT release_notifications
+                 THEN GREATEST(release_notification_version, $2) ELSE release_notification_version END
+         WHERE chat_id = $1
+           AND (release_notification_command_id IS NULL OR release_notification_command_id < $3)
+           AND NOT EXISTS (SELECT 1 FROM chat_migrations WHERE old_chat_id = $1)
+         RETURNING release_notifications",
     )
     .bind(chat_id.0)
-    .bind(enabled)
     .bind(&current[..])
-    .execute(&mut *tx)
+    .bind(message_id.0)
+    .fetch_optional(&mut *tx)
     .await?;
     tx.commit().await?;
-    if updated.rows_affected() == 0 {
-        return Err(sqlx::Error::RowNotFound.into());
-    }
-    Ok(())
+    Ok(enabled)
 }
 
 fn current_version() -> AppResult<[i32; 3]> {
@@ -120,9 +148,9 @@ pub async fn announce_releases(bot: &AppBot, state: &AppState) -> AppResult<bool
             if &version[..] <= checkpoint.as_slice() {
                 continue;
             }
-            let mut reply = String::from("Вышел новый релиз бота\n\n");
-            append_release(&mut reply, label, notes);
-            reply.push_str(CHANGELOG_LINK);
+            let mut reply = format!("<b>Словобот v{label}</b>\n\n");
+            append_notes(&mut reply, notes);
+            reply.push_str(&format!("<a href=\"https://github.com/websanya/slovobot-pro/releases/tag/v{label}\">Релиз на GitHub</a> · {CHANGELOG_LINK}"));
 
             // Use the same key as chat migration so it cannot copy a claim that Telegram rejects
             // for the old group ID. The lock spans the committed claim and the bounded API call.
