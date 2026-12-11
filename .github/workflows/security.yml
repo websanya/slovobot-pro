@@ -141,6 +141,20 @@ jobs:
             --sarif --output /src/semgrep.sarif \
             --error /src
 
+      - name: Drop nosemgrep-suppressed findings from SARIF
+        if: always() && hashFiles('semgrep.sarif') != ''
+        run: |
+          # Semgrep OSS (pinned image, v1.187.0) writes nosemgrep-suppressed findings
+          # into the SARIF (marked suppressions.kind=inSource) even though the console
+          # summary counts them as 0 and --error exits 0. GitHub code scanning does not
+          # honor SARIF suppressions, so leaked results (re)create alerts for findings
+          # the team deliberately suppressed in source. Strip them before upload.
+          before=$(jq '[.runs[].results[]?] | length' semgrep.sarif)
+          jq '.runs[].results |= map(select(.suppressions | not))' semgrep.sarif > semgrep.filtered.sarif
+          after=$(jq '[.runs[].results[]?] | length' semgrep.filtered.sarif)
+          echo "semgrep.sarif: $before result(s) before filter, $after after dropping suppressed"
+          mv semgrep.filtered.sarif semgrep.sarif
+
       - name: Upload Semgrep SARIF (public repos / non-fork PRs)
         if: always() && hashFiles('semgrep.sarif') != '' && github.event.repository.private == false && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
         uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4

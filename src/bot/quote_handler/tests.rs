@@ -109,3 +109,42 @@ fn sanitizes_imported_pack_titles() {
     let fallback = sanitize_import_pack_title("   ", "Чат", 1, "mybot");
     assert!(fallback.contains("Чат"));
 }
+
+#[test]
+fn image_document_card_does_not_duplicate_rendered_media() {
+    use super::render::document_card_duplicates_media;
+    use crate::render::QuoteSpecialCard;
+
+    let image_doc = |thumbnail: Option<&str>| {
+        Some(QuoteSpecialCard::Document {
+            file_name: "photo.jpg".to_owned(),
+            size_bytes: 204_800,
+            mime: Some("image/jpeg".to_owned()),
+            thumbnail_file_id: thumbnail.map(str::to_owned),
+        })
+    };
+
+    // Rendered image already shows the file content; the card would duplicate it.
+    assert!(document_card_duplicates_media(
+        true,
+        image_doc(None).as_ref()
+    ));
+    // With its own thumbnail the rendered media is a small preview beside the card,
+    // which still carries the filename and metadata — not a duplicate.
+    assert!(!document_card_duplicates_media(
+        true,
+        image_doc(Some("thumb_123")).as_ref()
+    ));
+    // Without rendered media the card is the file's only representation.
+    assert!(!document_card_duplicates_media(
+        false,
+        image_doc(None).as_ref()
+    ));
+    // Other special cards are never suppressed by rendered media.
+    let voice = Some(QuoteSpecialCard::Voice {
+        duration_secs: 5,
+        seed: 1,
+    });
+    assert!(!document_card_duplicates_media(true, voice.as_ref()));
+    assert!(!document_card_duplicates_media(true, None));
+}
