@@ -4,14 +4,16 @@ use std::time::Instant;
 use chrono::{DateTime, Utc};
 use rand::RngExt;
 use teloxide::prelude::*;
-use teloxide::types::MessageEntityKind;
+use teloxide::types::{
+    MessageEntityKind, MessageId, MessageReactionUpdated, ReactionType, ThreadId, User,
+};
 use tracing::{Instrument, Span, field, info_span, warn};
 
 use crate::bot::commands::parse_command;
 use crate::bot::quote_handler::{enqueue_dm_forwarded_quote, extract_forward_json};
 use crate::bot::telegram::{
-    chat_type_str, extract_media_info, extract_profanity_skip_ranges, extract_quote_entities,
-    extract_special_card, is_forum_chat, is_group_chat, send_html,
+    EventNotice, chat_type_str, extract_media_info, extract_profanity_skip_ranges,
+    extract_quote_entities, extract_special_card, is_forum_chat, is_group_chat, send_event_notice,
 };
 use crate::bot::{AppBot, AppState, ChatMeta, UserMeta};
 use crate::db::archive::{self, EditedMessage, NewMessage};
@@ -23,7 +25,7 @@ use crate::db::stats::{self as db_stats, CounterIncrement};
 use crate::db::toxic;
 use crate::error::AppResult;
 use crate::features::profanity::contains_profanity;
-use crate::features::reputation::{format_rep_outcome, match_rep_trigger};
+use crate::features::reputation::{format_rep_outcome, match_rep_emoji, match_rep_trigger};
 use crate::features::text::{count_emojis, escape_html, format_ru_duration, tokenize_words};
 use crate::features::toxic::{format_passive_outcome, is_toxic_reply_trigger};
 use crate::observability::{HandlerKind, UpdateKind, record_span_error};
@@ -131,7 +133,6 @@ async fn process_message(bot: &AppBot, msg: &Message, state: &AppState) -> AppRe
             return Ok(());
         }
 
-        let mut applied_negative_rating = false;
         if let Some(text) = text_opt {
             // 5a. Rating a bot-sent GIF or sticker with "+" / "-"
             if replied.from.as_ref().map(|u| u.id.0 as i64) == Some(state.bot_user_id) {
@@ -152,12 +153,18 @@ async fn process_message(bot: &AppBot, msg: &Message, state: &AppState) -> AppRe
                     .await?
                 {
                     let status_ru = media_rating_status(&outcome.pool_kind, &outcome.new_status);
-                    let _ = send_html(
+                    let kind = if outcome.pool_kind == "gif" {
+                        EventNotice::GifVote
+                    } else {
+                        EventNotice::StickerVote
+                    };
+                    let _ = send_event_notice(
                         bot,
-                        &state.metrics,
+                        state,
                         chat_id,
                         thread_id,
-                        Some(msg.id),
+                        msg.id,
+                        kind,
                         &format!("{status_ru} (рейтинг: {})", outcome.score),
                     )
                     .await
@@ -198,118 +205,246 @@ async fn process_message(bot: &AppBot, msg: &Message, state: &AppState) -> AppRe
                         Utc::now(),
                     )
                     .await?;
-                    state
-                        .metrics
-                        .rep_changes_total
-                        .fetch_add(1, Ordering::Relaxed);
-
-                    let notify_chat = get_cached_rating_enabled(state, chat_id.0).await?;
-                    if notify_chat {
-                        let muted =
-                            rep::is_rating_muted(state.db.pool(), chat_id.0, target.id.0 as i64)
-                                .await?;
-                        let giver_label = user_display_name(actor);
-                        let target_label = if muted {
-                            user_display_name(target)
-                        } else {
-                            format_user_label(target)
-                        };
-                        if let Some(reply_text) =
-                            format_rep_outcome(&giver_label, &target_label, &outcome)
-                        {
-                            let _ = send_html(
-                                bot,
-                                &state.metrics,
-                                chat_id,
-                                thread_id,
-                                Some(msg.id),
-                                &reply_text,
-                            )
-                            .await
-                            .inspect_err(|err| state.metrics.record_app_error(err));
-                        }
-                    }
-                    applied_negative_rating = matches!(
+                    report_rating(
+                        bot,
+                        state,
+                        (chat_id, thread_id, msg.id),
+                        actor,
+                        target,
                         outcome,
-                        rep::RepChangeOutcome::Applied { delta, .. } if delta < 0
-                    );
+                    )
+                    .await?;
                 }
-            }
-        }
-
-        // Passive rolls follow a successful reputation decrease.
-        if !applied_negative_rating {
-            return Ok(());
-        }
-
-        if let Some(target) = replied.from.as_ref()
-            && !target.is_bot
-        {
-            let actor_id = actor.id.0 as i64;
-            let target_id = target.id.0 as i64;
-
-            // Fast RAM short-circuit: skip DB when cached toxic holder is None or someone else
-            if let Some(cached_holder) = state.toxic_holders.get(&chat_id.0)
-                && cached_holder != Some(target_id)
-            {
-                return Ok(());
-            }
-
-            let (roll_knockoff, roll_contagion) = {
-                let mut rng = rand::rng();
-                (
-                    rng.random_range(0u16..10_000),
-                    rng.random_range(0u16..10_000),
-                )
-            };
-
-            // Roll RNG before hitting PostgreSQL on cache miss (skips ~89% of replies outright)
-            let could_knockoff = roll_knockoff < state.cfg.toxic.knockoff_bps;
-            let could_contagion =
-                actor_id != target_id && roll_contagion < state.cfg.toxic.contagion_bps;
-            if !could_knockoff && !could_contagion {
-                return Ok(());
-            }
-
-            let passive = toxic::try_passive_toxic_interaction(
-                state.db.pool(),
-                chat_id.0,
-                actor_id,
-                target_id,
-                roll_knockoff,
-                roll_contagion,
-                &state.cfg.toxic,
-                Utc::now(),
-            )
-            .await?;
-
-            match &passive {
-                toxic::PassiveToxicOutcome::KnockedOff { .. } => {
-                    state.toxic_holders.insert(chat_id.0, None);
-                }
-                toxic::PassiveToxicOutcome::Contagion { new_toxic_id, .. } => {
-                    state.toxic_holders.insert(chat_id.0, Some(*new_toxic_id));
-                }
-                toxic::PassiveToxicOutcome::None => {}
-            }
-
-            if let Some(text) = format_passive_outcome(
-                &user_mention(actor),
-                &user_mention(target),
-                &passive,
-                &state.cfg.toxic,
-            ) {
-                state
-                    .metrics
-                    .toxic_events_total
-                    .fetch_add(1, Ordering::Relaxed);
-                let _ = send_html(bot, &state.metrics, chat_id, thread_id, Some(msg.id), &text)
-                    .await
-                    .inspect_err(|err| state.metrics.record_app_error(err));
             }
         }
     }
 
+    Ok(())
+}
+
+pub async fn handle_message_reaction(
+    bot: AppBot,
+    reaction: MessageReactionUpdated,
+    state: AppState,
+) -> ResponseResult<()> {
+    state.metrics.record_update(UpdateKind::MessageReaction);
+    async {
+        if let Err(err) = process_message_reaction(&bot, &reaction, &state).await {
+            record_span_error(&err);
+            state
+                .metrics
+                .record_handler_error(HandlerKind::MessageReaction, &err);
+            warn!(
+                chat_id = reaction.chat.id.0,
+                msg_id = reaction.message_id.0,
+                error_kind = err.kind_str(),
+                "error handling message reaction"
+            );
+        }
+        Ok(())
+    }
+    .instrument(update_span("message_reaction", Some(&reaction.chat)))
+    .await
+}
+
+async fn process_message_reaction(
+    bot: &AppBot,
+    reaction: &MessageReactionUpdated,
+    state: &AppState,
+) -> AppResult<()> {
+    let Some(actor) = reaction.user().filter(|actor| !actor.is_bot) else {
+        return Ok(());
+    };
+    if !is_group_chat(&reaction.chat) {
+        return Ok(());
+    }
+    let added = reaction
+        .new_reaction
+        .iter()
+        .filter_map(|kind| match kind {
+            ReactionType::Emoji { emoji } if !reaction.old_reaction.contains(kind) => {
+                Some(emoji.as_str())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if added.is_empty() {
+        return Ok(());
+    }
+    let chat_id = reaction.chat.id;
+    let triggers = get_cached_rep_triggers(state, chat_id.0).await?;
+    let Some((delta, trigger)) = added
+        .into_iter()
+        .find_map(|emoji| match_rep_emoji(emoji, &triggers))
+    else {
+        return Ok(());
+    };
+    let pool = state.db.pool();
+    let Some((target_id, first_name, last_name, username, thread_id)) =
+        sqlx::query_as::<_, (i64, String, Option<String>, Option<String>, Option<i32>)>(
+            "SELECT u.user_id, u.first_name, u.last_name, u.username, m.message_thread_id
+         FROM messages m JOIN users u ON u.user_id = m.user_id
+         WHERE m.chat_id = $1 AND m.message_id = $2 AND m.sender_chat_id IS NULL
+         AND NOT m.migrated_history AND NOT u.is_bot AND u.user_id <> $3",
+        )
+        .bind(chat_id.0)
+        .bind(reaction.message_id.0)
+        .bind(actor.id.0 as i64)
+        .fetch_optional(pool)
+        .await?
+    else {
+        return Ok(());
+    };
+    let target = User {
+        id: UserId(target_id as u64),
+        first_name,
+        last_name,
+        username,
+        is_bot: false,
+        language_code: None,
+        is_premium: false,
+        added_to_attachment_menu: false,
+    };
+    archive::upsert_user(
+        pool,
+        actor.id.0 as i64,
+        actor.username.as_deref(),
+        &actor.first_name,
+        actor.last_name.as_deref(),
+        false,
+    )
+    .await?;
+    let outcome = rep::apply_reaction_reputation_change(
+        pool,
+        chat_id.0,
+        actor.id.0 as i64,
+        target_id,
+        reaction.message_id.0,
+        delta,
+        trigger,
+        &state.cfg.reputation,
+        Utc::now(),
+    )
+    .await?;
+    if let Some(outcome) = outcome {
+        report_rating(
+            bot,
+            state,
+            (
+                chat_id,
+                thread_id.map(|id| ThreadId(MessageId(id))),
+                reaction.message_id,
+            ),
+            actor,
+            &target,
+            outcome,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn report_rating(
+    bot: &AppBot,
+    state: &AppState,
+    (chat_id, thread_id, reply_to): (ChatId, Option<ThreadId>, MessageId),
+    actor: &User,
+    target: &User,
+    outcome: rep::RepChangeOutcome,
+) -> AppResult<()> {
+    state
+        .metrics
+        .rep_changes_total
+        .fetch_add(1, Ordering::Relaxed);
+    let target_id = target.id.0 as i64;
+    if get_cached_rating_enabled(state, chat_id.0).await? {
+        let muted = rep::is_rating_muted(state.db.pool(), chat_id.0, target_id).await?;
+        let target_label = if muted {
+            user_display_name(target)
+        } else {
+            format_user_label(target)
+        };
+        if let Some(text) = format_rep_outcome(&user_display_name(actor), &target_label, &outcome) {
+            let kind = if matches!(outcome, rep::RepChangeOutcome::Applied { .. }) {
+                EventNotice::Reputation
+            } else {
+                EventNotice::ReputationRejected
+            };
+            let _ = send_event_notice(bot, state, chat_id, thread_id, reply_to, kind, &text)
+                .await
+                .inspect_err(|err| state.metrics.record_app_error(err));
+        }
+    }
+    if !matches!(outcome, rep::RepChangeOutcome::Applied { delta, .. } if delta < 0) {
+        return Ok(());
+    }
+
+    let actor_id = actor.id.0 as i64;
+    if let Some(cached_holder) = state.toxic_holders.get(&chat_id.0)
+        && cached_holder != Some(target_id)
+    {
+        return Ok(());
+    }
+
+    let (roll_knockoff, roll_contagion) = {
+        let mut rng = rand::rng();
+        (
+            rng.random_range(0u16..10_000),
+            rng.random_range(0u16..10_000),
+        )
+    };
+
+    // Roll RNG before hitting PostgreSQL on cache miss (skips ~89% of replies outright)
+    let could_knockoff = roll_knockoff < state.cfg.toxic.knockoff_bps;
+    let could_contagion = roll_contagion < state.cfg.toxic.contagion_bps;
+    if !could_knockoff && !could_contagion {
+        return Ok(());
+    }
+
+    let passive = toxic::try_passive_toxic_interaction(
+        state.db.pool(),
+        chat_id.0,
+        actor_id,
+        target_id,
+        roll_knockoff,
+        roll_contagion,
+        &state.cfg.toxic,
+        Utc::now(),
+    )
+    .await?;
+
+    match &passive {
+        toxic::PassiveToxicOutcome::KnockedOff { .. } => {
+            state.toxic_holders.insert(chat_id.0, None);
+        }
+        toxic::PassiveToxicOutcome::Contagion { new_toxic_id, .. } => {
+            state.toxic_holders.insert(chat_id.0, Some(*new_toxic_id));
+        }
+        toxic::PassiveToxicOutcome::None => {}
+    }
+
+    if let Some(text) = format_passive_outcome(
+        &user_mention(actor),
+        &user_mention(target),
+        &passive,
+        &state.cfg.toxic,
+    ) {
+        state
+            .metrics
+            .toxic_events_total
+            .fetch_add(1, Ordering::Relaxed);
+        let _ = send_event_notice(
+            bot,
+            state,
+            chat_id,
+            thread_id,
+            reply_to,
+            EventNotice::Toxic,
+            &text,
+        )
+        .await
+        .inspect_err(|err| state.metrics.record_app_error(err));
+    }
     Ok(())
 }
 
@@ -368,12 +503,13 @@ async fn check_nofuck_violation(
             escape_html(&label),
             dur,
         );
-        let _ = send_html(
+        let _ = send_event_notice(
             bot,
-            &state.metrics,
+            state,
             chat_id,
             thread_id,
-            Some(msg.id),
+            msg.id,
+            EventNotice::NoFuck,
             &alert,
         )
         .await

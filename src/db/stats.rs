@@ -109,7 +109,16 @@ pub async fn ingest_message_and_analytics(
                 special_payload, is_topic_message, created_at
             )
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $32, $33, $14, $15)
-            ON CONFLICT (chat_id, message_id) DO NOTHING
+            ON CONFLICT (chat_id, message_id) DO UPDATE SET
+                message_thread_id = EXCLUDED.message_thread_id, user_id = EXCLUDED.user_id,
+                sender_chat_id = EXCLUDED.sender_chat_id, sender_name_cache = EXCLUDED.sender_name_cache,
+                reply_to_message_id = EXCLUDED.reply_to_message_id, forward_origin = EXCLUDED.forward_origin,
+                text = EXCLUDED.text, entities = EXCLUDED.entities, media_type = EXCLUDED.media_type,
+                file_id = EXCLUDED.file_id, file_unique_id = EXCLUDED.file_unique_id,
+                media_group_id = EXCLUDED.media_group_id, special_payload = EXCLUDED.special_payload,
+                is_topic_message = EXCLUDED.is_topic_message, created_at = EXCLUDED.created_at,
+                edited_at = NULL, migrated_history = FALSE
+            WHERE messages.migrated_history
             RETURNING 1
         ),
         ucc AS (

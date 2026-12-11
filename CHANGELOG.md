@@ -15,11 +15,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ### Changed
 
+- Chat notices for reputation, toxic crown changes, media votes, and profanity challenges replace the previous notice of the same kind in that topic.
 - Message bubbles in a quote share the width of the widest bubble.
 - Passive toxic crown rolls occur only after a successful reputation decrease. Manual nominations remain available.
 
 ### Fixed
 
+- Configured emoji now count as reputation votes when added as Telegram reactions.
+- Replies like `3/10` and `-3/10` change reputation by three points. Multi-point votes cost the giver the same number of points in either direction and use a proportional cooldown.
 - Quote rendering bounds file downloads, image decoding, retained previews, and concurrent jobs. Files without a supported preview use metadata cards.
 
 ## [1.0.2] - 2026-12-10

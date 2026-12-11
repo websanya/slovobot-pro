@@ -580,27 +580,37 @@ async fn full_postgres_integration_suite() {
     assert_eq!(defaults.neg_words, ["-"]);
     assert!(defaults.pos_emojis.is_empty());
     assert!(defaults.neg_emojis.is_empty());
-    for (input, delta) in [("+", 1), ("-", -1), ("+10", 10), ("-10", -10)] {
+    for (input, delta) in [
+        ("+", 1),
+        ("-", -1),
+        ("+10", 10),
+        ("-10", -10),
+        ("2/10", 2),
+        ("-2/10", -2),
+        ("10/10", 10),
+        ("-10/10", -10),
+    ] {
         assert_eq!(
             match_rep_trigger(input, &defaults, 10).map(|m| m.0),
             Some(delta)
         );
     }
-    for input in ["молодец", "👍", "кринж"] {
+    for input in ["молодец", "👍", "кринж", "1/10", "11/10", "3/5"] {
         assert!(match_rep_trigger(input, &defaults, 10).is_none());
     }
     let rep_cfg = ReputationConfig::default();
-    let res1 = rep::apply_reputation_change(pool, chat_id, alice, bob, 200, 5, "5", &rep_cfg, now)
-        .await
-        .unwrap();
+    let res1 =
+        rep::apply_reputation_change(pool, chat_id, alice, bob, 200, 5, "5/10", &rep_cfg, now)
+            .await
+            .unwrap();
     assert!(matches!(
         res1,
         RepChangeOutcome::Applied {
-            giver_balance: 0,
+            giver_balance: -5,
             target_balance: 5,
             delta: 5,
-            self_cost: 0,
-            ..
+            self_cost: 5,
+            cooldown_secs: 600,
         }
     ));
 
@@ -622,7 +632,7 @@ async fn full_postgres_integration_suite() {
 
     // Bob gives -3 to Carol -> Bob pays -3 from his own balance (5 -> 2), Carol becomes -3
     let res_neg =
-        rep::apply_reputation_change(pool, chat_id, bob, carol, 202, -3, "-3", &rep_cfg, now)
+        rep::apply_reputation_change(pool, chat_id, bob, carol, 202, -3, "-3/10", &rep_cfg, now)
             .await
             .unwrap();
     assert!(matches!(
@@ -632,7 +642,7 @@ async fn full_postgres_integration_suite() {
             target_balance: -3,
             delta: -3,
             self_cost: 3,
-            ..
+            cooldown_secs: 360,
         }
     ));
 

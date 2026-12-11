@@ -17,7 +17,8 @@ use crate::bot::quote_handler::{
     handle_quote_position, handle_quote_save, handle_sticker_top_command,
 };
 use crate::bot::telegram::{
-    is_group_chat, is_message_from_chat_admin, is_thread_not_found, send_chat_action, send_html,
+    EventNotice, is_group_chat, is_message_from_chat_admin, is_thread_not_found, send_chat_action,
+    send_event_notice, send_html,
 };
 use crate::bot::{AppBot, AppState, releases};
 use crate::db::archive;
@@ -1063,14 +1064,12 @@ pub(super) async fn handle_toxic_nomination(
         prev_mention.as_deref(),
         &outcome,
     );
-    send_html(
-        bot,
-        &state.metrics,
-        msg.chat.id,
-        msg.thread_id,
-        Some(msg.id),
-        &reply,
-    )
-    .await?;
+    let kind = match outcome {
+        toxic::ToxicNominationOutcome::ActorIsAlreadyToxic
+        | toxic::ToxicNominationOutcome::TargetIsAlreadyToxic { .. }
+        | toxic::ToxicNominationOutcome::Cooldown { .. } => EventNotice::ToxicRejected,
+        _ => EventNotice::Toxic,
+    };
+    send_event_notice(bot, state, msg.chat.id, msg.thread_id, msg.id, kind, &reply).await?;
     Ok(())
 }

@@ -16,7 +16,8 @@ use tokio_util::task::TaskTracker;
 use tracing::{debug, info, warn};
 
 use slovobot_pro::bot::handlers::{
-    handle_callback_query, handle_edited_message, handle_message, handle_my_chat_member,
+    handle_callback_query, handle_edited_message, handle_message, handle_message_reaction,
+    handle_my_chat_member,
 };
 use slovobot_pro::bot::quote_handler::flush_all_dm_batches;
 use slovobot_pro::bot::{AppBot, AppState, releases};
@@ -203,6 +204,23 @@ async fn async_main(args: Vec<String>) -> Result<()> {
     let gc_assets = assets.clone();
     let gc_pool = db.pool().clone();
     let gc_cancel = shutdown.clone();
+    let cleanup_bot = bot.clone();
+    let cleanup_metrics = Arc::clone(&metrics);
+    let cleanup_pool = db.pool().clone();
+    let cleanup_cancel = shutdown.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            tokio::select! {
+                _ = cleanup_cancel.cancelled() => break,
+                _ = interval.tick() => {
+                    if let Err(error) = slovobot_pro::bot::telegram::delete_event_notices(&cleanup_bot, &cleanup_metrics, &cleanup_pool, None).await {
+                        warn!(error_kind = error.kind_str(), "could not process pending bot notice deletions");
+                    }
+                }
+            }
+        }
+    });
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(24 * 3600));
         loop {
@@ -349,6 +367,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
     let handler = dptree::entry()
         .branch(Update::filter_message().endpoint(handle_message))
         .branch(Update::filter_edited_message().endpoint(handle_edited_message))
+        .branch(Update::filter_message_reaction_updated().endpoint(handle_message_reaction))
         .branch(Update::filter_my_chat_member().endpoint(handle_my_chat_member))
         .branch(Update::filter_callback_query().endpoint(handle_callback_query));
 

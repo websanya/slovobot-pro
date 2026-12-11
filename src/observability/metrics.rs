@@ -24,8 +24,8 @@ macro_rules! labels {
         }
     };
 }
-labels!(UpdateKind { Message => "message", EditedMessage => "edited_message", MyChatMember => "my_chat_member", CallbackQuery => "callback_query" });
-labels!(HandlerKind { Message => "message", EditedMessage => "edited_message", MyChatMember => "my_chat_member", CallbackQuery => "callback_query", OffloadedCommand => "offloaded_command", DmBatch => "dm_batch" });
+labels!(UpdateKind { Message => "message", EditedMessage => "edited_message", MessageReaction => "message_reaction", MyChatMember => "my_chat_member", CallbackQuery => "callback_query" });
+labels!(HandlerKind { Message => "message", EditedMessage => "edited_message", MessageReaction => "message_reaction", MyChatMember => "my_chat_member", CallbackQuery => "callback_query", OffloadedCommand => "offloaded_command", DmBatch => "dm_batch" });
 labels!(TwemojiOutcome { RamHit => "ram_hit", DiskHit => "disk_hit", NetworkOk => "network_ok", NotFound => "not_found", Error => "error", OfflineSkip => "offline_skip" });
 labels!(AnekdotOutcome { Ok => "ok", Empty => "empty", Error => "error" });
 labels!(StickerPackOp { Create => "create", Add => "add", Delete => "delete", Reorder => "reorder", Rename => "rename", Link => "link", Import => "import" });
@@ -111,9 +111,9 @@ pub struct Metrics {
     quote_duration: FixedHistogram<10>,
     command_duration: FixedHistogram<12>,
     db_duration: FixedHistogram<11>,
-    updates: [AtomicU64; 4],
+    updates: [AtomicU64; UpdateKind::LABELS.len()],
     commands: [AtomicU64; BotCommand::ALL.len()],
-    handler_errors: [[AtomicU64; 6]; 6],
+    handler_errors: [[AtomicU64; ERROR_KINDS.len()]; HandlerKind::LABELS.len()],
     twemoji: [AtomicU64; 6],
     anekdot: [AtomicU64; 3],
     sticker_ops: [[AtomicU64; 4]; 7],

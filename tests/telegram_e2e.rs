@@ -17,7 +17,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
 use slovobot_pro::bot::handlers::{
-    handle_callback_query, handle_edited_message, handle_message, handle_my_chat_member,
+    handle_callback_query, handle_edited_message, handle_message, handle_message_reaction,
+    handle_my_chat_member,
 };
 use slovobot_pro::bot::{AppBot, AppState};
 use slovobot_pro::config::AppConfig;
@@ -163,6 +164,7 @@ async fn clean_rows(pool: &PgPool, chats: &[i64], users: &[i64]) {
         "DELETE FROM rep_cooldowns WHERE chat_id = ANY($1)",
         "DELETE FROM rep_triggers WHERE chat_id = ANY($1)",
         "DELETE FROM rep_ledger WHERE chat_id = ANY($1)",
+        "DELETE FROM rep_reaction_votes WHERE chat_id = ANY($1)",
         "DELETE FROM toxic_state WHERE chat_id = ANY($1)",
         "DELETE FROM toxic_user_stats WHERE chat_id = ANY($1)",
         "DELETE FROM toxic_events WHERE chat_id = ANY($1)",
@@ -882,6 +884,199 @@ fn album_photo(chat_id: i64, id: i32, from: i64, album: &str) -> Value {
     }]);
     msg["caption"] = json!("Album caption");
     msg
+}
+
+#[tokio::test]
+async fn multi_point_reputation_charges_the_giver_and_replaces_notices_in_its_topic() {
+    const GROUP: i64 = -1008880147;
+    const TARGET: i64 = 880050;
+    const VOTER: i64 = 880051;
+    let Some(ctx) = TestContext::new(&[GROUP], &[TARGET, VOTER]).await else {
+        return;
+    };
+    let in_topic = |mut message: Value, thread: i32| {
+        message["chat"]["is_forum"] = json!(true);
+        message["message_thread_id"] = json!(thread);
+        message["is_topic_message"] = json!(true);
+        message
+    };
+    for (id, thread) in [(1, 21), (2, 22)] {
+        ctx.send(in_topic(
+            message(GROUP, id, TARGET, "Сообщение для оценки"),
+            thread,
+        ))
+        .await;
+    }
+    sqlx::query("INSERT INTO rep_balances (chat_id, user_id, balance) VALUES ($1, $2, 20)")
+        .bind(GROUP)
+        .bind(VOTER)
+        .execute(ctx.pool())
+        .await
+        .unwrap();
+    let read_balance = |user| {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT balance FROM rep_balances WHERE chat_id = $1 AND user_id = $2",
+        )
+        .bind(GROUP)
+        .bind(user)
+        .fetch_one(ctx.pool())
+    };
+    for (offset, (input, thread, points, giver, target)) in [
+        ("3/10", 21, 3, 17, 3),
+        ("-2/10", 22, 2, 15, 1),
+        ("-10/10", 21, 10, 5, -9),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let notice_id = 900 + offset as i32;
+        ctx.mock.set_response(
+            "sendMessage",
+            in_topic(message(GROUP, notice_id, BOT_ID, "Notice"), thread),
+        );
+        ctx.mock.set_response("deleteMessage", json!(true));
+        if offset == 2 {
+            ctx.mock
+                .enqueue_error("deleteMessage", 500, "Internal Server Error: try again");
+        }
+        let target_id = if thread == 21 { 1 } else { 2 };
+        ctx.send(reply(
+            in_topic(message(GROUP, 10 + offset as i32, VOTER, input), thread),
+            in_topic(
+                message(GROUP, target_id, TARGET, "Сообщение для оценки"),
+                thread,
+            ),
+        ))
+        .await;
+        let post = only_request(&ctx.mock, "sendMessage");
+        assert!(
+            post.fields["text"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("С баланса отправителя списал {points}"))
+        );
+        if offset == 2 {
+            let deletion = only_request(&ctx.mock, "deleteMessage");
+            assert_eq!(deletion.fields["chat_id"], GROUP);
+            assert_eq!(deletion.fields["message_id"], 900);
+            let pending = sqlx::query("UPDATE bot_event_notice_deletions SET next_attempt_at = NOW() WHERE chat_id = $1 AND message_id = 900")
+                .bind(GROUP).execute(ctx.pool()).await.unwrap();
+            assert_eq!(pending.rows_affected(), 1);
+            ctx.mock.take_requests();
+            slovobot_pro::bot::telegram::delete_event_notices(
+                &ctx.bot,
+                &ctx.state.metrics,
+                ctx.pool(),
+                Some(ChatId(GROUP)),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                only_request(&ctx.mock, "deleteMessage").fields["message_id"],
+                900
+            );
+        } else {
+            assert!(ctx.mock.requests("deleteMessage").is_empty());
+        }
+        assert_eq!(read_balance(VOTER).await.unwrap(), giver);
+        assert_eq!(read_balance(TARGET).await.unwrap(), target);
+        let cooldown: i64 = sqlx::query_scalar("SELECT EXTRACT(EPOCH FROM (cooldown_until - updated_at))::BIGINT FROM rep_cooldowns WHERE chat_id = $1 AND giver_id = $2")
+            .bind(GROUP).bind(VOTER).fetch_one(ctx.pool()).await.unwrap();
+        assert_eq!(
+            cooldown,
+            points * i64::try_from(ctx.state.cfg.reputation.base_cooldown_secs).unwrap()
+        );
+        sqlx::query("UPDATE rep_cooldowns SET cooldown_until = NOW() - INTERVAL '1 second' WHERE chat_id = $1")
+            .bind(GROUP).execute(ctx.pool()).await.unwrap();
+        ctx.mock.take_requests();
+    }
+}
+
+#[tokio::test]
+async fn native_reactions_apply_configured_reputation_only_once() {
+    const GROUP: i64 = -1008880146;
+    const AUTHOR: i64 = 880048;
+    const VOTER: i64 = 880049;
+    let Some(ctx) = TestContext::new(&[GROUP], &[AUTHOR, VOTER]).await else {
+        return;
+    };
+    let source = message(GROUP, 1, AUTHOR, "Сообщение для реакции");
+    ctx.send(source.clone()).await;
+    ctx.mock
+        .set_response("getChatMember", member(AUTHOR, "administrator"));
+    ctx.send(message(GROUP, 2, AUTHOR, "/rating_commands emoji + add ❤️"))
+        .await;
+    ctx.mock.take_requests();
+    let make_reaction = |voter, old: &[&str], new: &[&str]| {
+        let emoji = |values: &[&str]| {
+            values
+                .iter()
+                .map(|value| json!({"type": "emoji", "emoji": value}))
+                .collect::<Vec<_>>()
+        };
+        let payload = json!({
+            "chat": source["chat"], "message_id": 1, "user": user(voter), "date": 1_767_100_000,
+            "old_reaction": emoji(old), "new_reaction": emoji(new)
+        });
+        let update: Update = serde_json::from_str(&format!(
+            r#"{{"update_id":1,"message_reaction":{payload}}}"#
+        ))
+        .unwrap();
+        let teloxide::types::UpdateKind::MessageReaction(reaction) = update.kind else {
+            panic!(
+                "expected a reaction: {:?}",
+                serde_json::from_value::<teloxide::types::MessageReactionUpdated>(payload)
+            );
+        };
+        reaction
+    };
+    for (voter, old, new) in [
+        (AUTHOR, Vec::new(), vec!["❤"]),
+        (VOTER, Vec::new(), vec!["🔥"]),
+    ] {
+        handle_message_reaction(
+            ctx.bot.clone(),
+            make_reaction(voter, &old, &new),
+            ctx.state.clone(),
+        )
+        .await
+        .unwrap();
+    }
+    assert!(ctx.mock.take_requests().is_empty());
+
+    let valid = make_reaction(VOTER, &[], &["❤"]);
+    handle_message_reaction(ctx.bot.clone(), valid.clone(), ctx.state.clone())
+        .await
+        .unwrap();
+    let reply = only_request(&ctx.mock, "sendMessage");
+    assert!(
+        reply.fields["text"]
+            .as_str()
+            .unwrap()
+            .contains("повысил репутацию")
+    );
+    ctx.mock.take_requests();
+    sqlx::query(
+        "UPDATE rep_cooldowns SET cooldown_until = NOW() - INTERVAL '1 second' WHERE chat_id = $1",
+    )
+    .bind(GROUP)
+    .execute(ctx.pool())
+    .await
+    .unwrap();
+    for reaction in [make_reaction(VOTER, &["❤"], &[]), valid.clone(), valid] {
+        handle_message_reaction(ctx.bot.clone(), reaction, ctx.state.clone())
+            .await
+            .unwrap();
+    }
+    assert!(ctx.mock.take_requests().is_empty());
+    let balance: i64 =
+        sqlx::query_scalar("SELECT balance FROM rep_balances WHERE chat_id = $1 AND user_id = $2")
+            .bind(GROUP)
+            .bind(AUTHOR)
+            .fetch_one(ctx.pool())
+            .await
+            .unwrap();
+    assert_eq!(balance, 1);
 }
 
 #[tokio::test]

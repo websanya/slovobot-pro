@@ -2,7 +2,7 @@ mod commands;
 mod ingest;
 mod lifecycle;
 
-pub use ingest::{handle_edited_message, handle_message};
+pub use ingest::{handle_edited_message, handle_message, handle_message_reaction};
 pub use lifecycle::{PendingBotMembership, handle_my_chat_member};
 
 use std::sync::Arc;
