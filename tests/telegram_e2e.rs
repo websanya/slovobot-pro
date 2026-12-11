@@ -1611,6 +1611,7 @@ async fn passive_toxic_roll_requires_an_applied_reputation_decrease() {
         return;
     };
     let cfg = Arc::make_mut(&mut ctx.state.cfg);
+    cfg.reputation.allow_negative_self_balance = false;
     cfg.toxic.backfire_bps = 0;
     cfg.toxic.contagion_bps = 10_000;
     cfg.toxic.knockoff_bps = 0;
@@ -1634,6 +1635,24 @@ async fn passive_toxic_roll_requires_an_applied_reputation_decrease() {
                 .unwrap();
         assert_eq!(actual, Some(holder), "reply {text:?} from {actor}");
     }
+    assert_eq!(reputation_balance(ctx.pool(), CHAT, CAROL).await, 0);
+    assert_eq!(reputation_balance(ctx.pool(), CHAT, ALICE).await, 0);
+    let notice = ctx
+        .mock
+        .requests("sendMessage")
+        .into_iter()
+        .find(|r| {
+            r.fields["text"]
+                .as_str()
+                .is_some_and(|text| text.contains("снял 1 очко"))
+        })
+        .expect("bot confirms the single-point decrease");
+    assert!(
+        !notice.fields["text"]
+            .as_str()
+            .unwrap()
+            .contains("С баланса отправителя")
+    );
 }
 
 #[tokio::test]

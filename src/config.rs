@@ -23,6 +23,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub quotes: QuotesConfig,
     #[serde(default)]
+    pub messages: MessageConfig,
+    #[serde(default)]
     pub analytics: AnalyticsConfig,
 }
 
@@ -168,8 +170,6 @@ impl Default for LlmConfig {
 pub struct ReputationConfig {
     #[serde(default = "default_max_delta")]
     pub max_delta: i32,
-    #[serde(default = "default_self_cost_multiplier")]
-    pub negative_self_cost_multiplier: f64,
     #[serde(default = "default_true")]
     pub allow_negative_self_balance: bool,
     #[serde(default = "default_base_cooldown_secs")]
@@ -180,7 +180,6 @@ impl Default for ReputationConfig {
     fn default() -> Self {
         Self {
             max_delta: default_max_delta(),
-            negative_self_cost_multiplier: default_self_cost_multiplier(),
             allow_negative_self_balance: true,
             base_cooldown_secs: default_base_cooldown_secs(),
         }
@@ -190,17 +189,6 @@ impl Default for ReputationConfig {
 impl ReputationConfig {
     pub fn cooldown_for_delta(&self, delta: i32) -> i64 {
         self.base_cooldown_secs.clamp(1, 86_400) as i64 * i64::from(delta.unsigned_abs().max(1))
-    }
-
-    pub fn self_cost_for_delta(&self, delta: i32) -> i32 {
-        if delta.unsigned_abs() > 1 {
-            return delta.saturating_abs();
-        }
-        if delta >= 0 {
-            return 0;
-        }
-        let raw = (delta.unsigned_abs() as f64) * self.negative_self_cost_multiplier;
-        raw.ceil() as i32
     }
 }
 
@@ -341,11 +329,6 @@ impl AppConfig {
             "reputation.max_delta must be in 1..=100"
         );
         anyhow::ensure!(
-            self.reputation.negative_self_cost_multiplier.is_finite()
-                && self.reputation.negative_self_cost_multiplier >= 0.0,
-            "reputation.negative_self_cost_multiplier must be finite and >= 0"
-        );
-        anyhow::ensure!(
             self.quotes.max_messages > 0 && self.quotes.max_messages <= 20,
             "quotes.max_messages must be in 1..=20"
         );
@@ -401,9 +384,6 @@ fn default_llm_cooldown_secs() -> u64 {
 fn default_max_delta() -> i32 {
     10
 }
-fn default_self_cost_multiplier() -> f64 {
-    1.0
-}
 fn default_true() -> bool {
     true
 }
@@ -436,4 +416,43 @@ fn default_render_workers() -> usize {
 }
 fn default_min_word_len() -> usize {
     4
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct MessageConfig {
+    pub quote_group_intro: String,
+    pub quote_private_intro: String,
+    pub quote_examples: String,
+    pub group_help: String,
+    pub private_help: String,
+    pub group_service: String,
+    pub private_service: String,
+    pub release_group_only: String,
+    pub release_enabled: String,
+    pub release_disabled: String,
+    pub release_admin_only: String,
+    pub release_usage: String,
+    pub release_subscribed: String,
+}
+
+impl Default for MessageConfig {
+    fn default() -> Self {
+        Self {
+            quote_group_intro: include_str!("message_defaults/quote_group_intro.html").to_owned(),
+            quote_private_intro: include_str!("message_defaults/quote_private_intro.html")
+                .to_owned(),
+            quote_examples: include_str!("message_defaults/quote_examples.html").to_owned(),
+            group_help: include_str!("message_defaults/group_help.html").to_owned(),
+            private_help: include_str!("message_defaults/private_help.html").to_owned(),
+            group_service: include_str!("message_defaults/group_service.html").to_owned(),
+            private_service: include_str!("message_defaults/private_service.html").to_owned(),
+            release_group_only: include_str!("message_defaults/release_group_only.html").to_owned(),
+            release_enabled: include_str!("message_defaults/release_enabled.html").to_owned(),
+            release_disabled: include_str!("message_defaults/release_disabled.html").to_owned(),
+            release_admin_only: include_str!("message_defaults/release_admin_only.html").to_owned(),
+            release_usage: include_str!("message_defaults/release_usage.html").to_owned(),
+            release_subscribed: include_str!("message_defaults/release_subscribed.html").to_owned(),
+        }
+    }
 }

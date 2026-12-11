@@ -43,9 +43,7 @@ user_cooldown_secs = 30
 [reputation]
 # Allowed explicit delta range: [-max_delta .. +max_delta]
 max_delta = 10
-# Cost of a single negative vote. Multi-point changes of either sign cost one point per point changed.
-negative_self_cost_multiplier = 1.0
-# Allow giver's balance to drop below zero when paying self-cost
+# Allow the giver's balance to drop below zero when paying for a multi-point vote.
 allow_negative_self_balance = true
 # Cooldown in seconds for one point. Multi-point changes multiply this by the number of points.
 base_cooldown_secs = 120
@@ -71,3 +69,19 @@ max_render_workers = 2
 [analytics]
 # Minimum word length (in Unicode characters) for /top and lexicon counting
 min_word_len = 4
+
+[messages]
+# Optional Telegram HTML overrides. Defaults are in src/message_defaults/.
+# group_help = "<b>Ваш текст</b>"
+# private_help = "<b>Ваш текст</b>"
+# group_service = "<b>Ваш текст</b>"
+# private_service = "<b>Ваш текст</b>"
+# release_group_only = "<b>Ваш текст</b>"
+# release_enabled = "<b>Ваш текст</b>"
+# release_disabled = "<b>Ваш текст</b>"
+# release_admin_only = "<b>Ваш текст</b>"
+# release_usage = "<b>Ваш текст</b>"
+# release_subscribed = "<b>Ваш текст</b>"
+# quote_group_intro = "<b>Ваш текст</b>"
+# quote_private_intro = "<b>Ваш текст</b>"
+# quote_examples = "<b>Ваш текст</b>"
