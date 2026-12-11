@@ -82,3 +82,6 @@ min_word_len = 4
 # release_admin_only = "<b>Ваш текст</b>"
 # release_usage = "<b>Ваш текст</b>"
 # release_subscribed = "<b>Ваш текст</b>"
+# quote_group_intro = "<b>Ваш текст</b>"
+# quote_private_intro = "<b>Ваш текст</b>"
+# quote_examples = "<b>Ваш текст</b>"

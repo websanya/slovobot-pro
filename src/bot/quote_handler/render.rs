@@ -9,7 +9,7 @@ use teloxide::prelude::*;
 use teloxide::types::{CustomEmojiId, MessageOrigin, ThreadId};
 use tracing::{debug, warn};
 
-use crate::bot::commands::{QUOTE_EXAMPLES, QuoteFlagOutput, parse_quote_flags};
+use crate::bot::commands::{QuoteFlagOutput, parse_quote_flags};
 use crate::bot::telegram::{
     convert_message_entities, download_file_bytes, download_file_bytes_limited, extract_media_info,
     extract_quote_entities, extract_special_card, is_forum_chat, resolve_role_badge, send_html,
@@ -117,12 +117,13 @@ pub async fn handle_quote_command(
     let thread_id = msg.thread_id;
 
     let Some(replied) = msg.reply_to_message() else {
+        let messages = &state.cfg.messages;
         let intro = if msg.chat.is_private() {
-            "Ответьте командой на сообщение или перешлите сообщения сюда."
+            &messages.quote_private_intro
         } else {
-            "Ответьте командой на сообщение. Для частичной цитаты выделите текст."
+            &messages.quote_group_intro
         };
-        let hint = format!("{intro}\n{QUOTE_EXAMPLES}");
+        let hint = format!("{intro}\n{}", messages.quote_examples);
         send_html(bot, &state.metrics, chat_id, thread_id, Some(msg.id), &hint).await?;
         return Ok(());
     };

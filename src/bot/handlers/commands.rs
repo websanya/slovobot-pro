@@ -127,7 +127,7 @@ async fn run_command(
             } else {
                 &state.cfg.messages.private_help
             };
-            send_html(bot, &state.metrics, chat_id, thread_id, Some(msg.id), &text).await?;
+            send_html(bot, &state.metrics, chat_id, thread_id, Some(msg.id), text).await?;
         }
         BotCommand::Service => {
             send_html(

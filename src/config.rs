@@ -421,6 +421,9 @@ fn default_min_word_len() -> usize {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct MessageConfig {
+    pub quote_group_intro: String,
+    pub quote_private_intro: String,
+    pub quote_examples: String,
     pub group_help: String,
     pub private_help: String,
     pub group_service: String,
@@ -436,6 +439,10 @@ pub struct MessageConfig {
 impl Default for MessageConfig {
     fn default() -> Self {
         Self {
+            quote_group_intro: include_str!("message_defaults/quote_group_intro.html").to_owned(),
+            quote_private_intro: include_str!("message_defaults/quote_private_intro.html")
+                .to_owned(),
+            quote_examples: include_str!("message_defaults/quote_examples.html").to_owned(),
             group_help: include_str!("message_defaults/group_help.html").to_owned(),
             private_help: include_str!("message_defaults/private_help.html").to_owned(),
             group_service: include_str!("message_defaults/group_service.html").to_owned(),
