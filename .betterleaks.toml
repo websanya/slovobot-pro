@@ -9,3 +9,9 @@ commits = ["ab8fe9a0358edb3fcfc2306eecb07ed973ed2cf2"]
 regexes = [
   '''(testpass|ci_test_password|CHANGE_ME_LOCAL_ONLY|CHANGE_ME_BEFORE_DEPLOY)''',
 ]
+
+[[allowlists]]
+description = "Synthetic postgres password for the throwaway backup-restore CI test (tests/backup_restore.sh)"
+regexes = [
+  '''restore-test''',
+]

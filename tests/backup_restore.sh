@@ -7,7 +7,8 @@ trap 'rm -rf -- "$test_dir"' EXIT
 cp "$repo_dir/docker-compose.yml" "$test_dir/compose.yml"
 cd "$test_dir"
 
-export COMPOSE_PROJECT_NAME="slovobot-restore-$(printf '%s' "${test_dir##*.}" | tr '[:upper:]' '[:lower:]')"
+restore_project_name="slovobot-restore-$(printf '%s' "${test_dir##*.}" | tr '[:upper:]' '[:lower:]')"
+export COMPOSE_PROJECT_NAME="$restore_project_name"
 export COMPOSE_FILE=compose.yml
 export POSTGRES_USER=slovobot POSTGRES_DB=slovobot_source POSTGRES_PASSWORD=restore-test
 export TELOXIDE_TOKEN=unused BACKUP_DIR="$test_dir/backups" RETENTION_DAYS=7
