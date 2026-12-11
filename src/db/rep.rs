@@ -469,7 +469,8 @@ async fn apply_reputation_change_inner(
         .map(|(_, b)| *b)
         .unwrap_or(0);
 
-    let self_cost = cfg.self_cost_for_delta(delta);
+    let points = delta.saturating_abs();
+    let self_cost = if points > 1 { points } else { 0 };
     if self_cost > 0 && !cfg.allow_negative_self_balance && giver_curr < i64::from(self_cost) {
         tx.rollback().await?;
         return Ok(Some(RepChangeOutcome::InsufficientSelfBalance {

@@ -120,7 +120,7 @@
 | `LLM_MODEL` | `llm.model` | `gpt-4o-mini` | Имя модели (`timeout_secs = 25`, `user_cooldown_secs = 30`) |
 
 Дополнительные игровые и рендер-параметры настраиваются через `config.toml` (валидируются при старте):
-- `[reputation]`: `max_delta = 10` (`1..=100`), `negative_self_cost_multiplier = 1.0`, `allow_negative_self_balance = true`, `base_cooldown_secs = 120`, `cooldown_exponent = 1.6`.
+- В `[reputation]` задаются `max_delta = 10` (`1..=100`) и `base_cooldown_secs = 120`. При `allow_negative_self_balance = true` оценка от двух очков может увести баланс отправителя в минус.
 - `[toxic]`: вероятности в базисных пунктах (`10000 = 100%`): `backfire_bps = 1500` (15%), `contagion_bps = 1000` (10%), `knockoff_bps = 100` (1%), `nomination_cooldown_secs = 60`.
 - `[quotes]` задает лимит цитаты `max_messages = 10` (`1..=20`). Альбом считается одним сообщением. В ЛС бот ждет `dm_forward_debounce_ms = 650` мс между пересылками и до 6 секунд с первой. Разрешение рендера задает `default_scale = 2.0` (`1.0..=4.0`), параллелизм ограничивает `max_render_workers = 2`.
 - `[analytics]`: `min_word_len = 4`.

@@ -9,9 +9,7 @@ use teloxide::prelude::*;
 use teloxide::types::{ChatAction, InputFile, ReplyParameters};
 use tracing::{Instrument, debug, field, info_span, warn};
 
-use crate::bot::commands::{
-    BotCommand, dm_commands_text, group_commands_text, parse_batch_count, service_commands_text,
-};
+use crate::bot::commands::{BotCommand, parse_batch_count};
 use crate::bot::quote_handler::{
     handle_qsettings_command, handle_quote_command, handle_quote_delete, handle_quote_pack_command,
     handle_quote_position, handle_quote_save, handle_sticker_top_command,
@@ -118,16 +116,16 @@ async fn run_command(
                     chat_id,
                     None,
                     Some(msg.id),
-                    &dm_commands_text(),
+                    &state.cfg.messages.private_help,
                 )
                 .await?;
             }
         }
         BotCommand::Help | BotCommand::Commands => {
             let text = if is_group {
-                group_commands_text()
+                &state.cfg.messages.group_help
             } else {
-                dm_commands_text()
+                &state.cfg.messages.private_help
             };
             send_html(bot, &state.metrics, chat_id, thread_id, Some(msg.id), &text).await?;
         }
@@ -138,26 +136,30 @@ async fn run_command(
                 chat_id,
                 thread_id,
                 Some(msg.id),
-                service_commands_text(is_group),
+                if is_group {
+                    &state.cfg.messages.group_service
+                } else {
+                    &state.cfg.messages.private_service
+                },
             )
             .await?;
         }
         BotCommand::ChangelogPost | BotCommand::ChangelogStatus => {
             let text = if !is_group {
-                "Рассылка о релизах работает в группах."
+                state.cfg.messages.release_group_only.as_str()
             } else if cmd == BotCommand::ChangelogStatus {
                 match releases::subscription_enabled(state.db.pool(), chat_id).await? {
-                    true => "Рассылка о релизах включена.",
-                    false => "Рассылка о релизах выключена.",
+                    true => state.cfg.messages.release_enabled.as_str(),
+                    false => state.cfg.messages.release_disabled.as_str(),
                 }
             } else if !is_message_from_chat_admin(bot, &state.metrics, msg).await {
-                "Только администраторы группы могут переключать рассылку о релизах."
+                state.cfg.messages.release_admin_only.as_str()
             } else if !args.is_empty() {
-                "<code>/changelog_post</code> переключает рассылку, <code>/changelog_status</code> показывает ее состояние."
+                state.cfg.messages.release_usage.as_str()
             } else {
                 match releases::toggle_subscription(state.db.pool(), chat_id, msg.id).await? {
-                    Some(true) => "Рассылка включена. Буду писать сюда о новых релизах.",
-                    Some(false) => "Рассылка о релизах выключена.",
+                    Some(true) => state.cfg.messages.release_subscribed.as_str(),
+                    Some(false) => state.cfg.messages.release_disabled.as_str(),
                     None => return Ok(()),
                 }
             };
