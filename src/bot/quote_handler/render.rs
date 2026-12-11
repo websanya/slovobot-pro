@@ -843,6 +843,14 @@ pub(super) async fn hydrate_bubbles(
             None
         };
 
+        // An image file is already rendered as embedded media; its document card
+        // (name + extension badge) would only duplicate the picture. The card stays
+        // when no media was rendered (media off, decode failure, or a non-image
+        // file), so the file keeps its representation in the quote.
+        if document_card_duplicates_media(media_rgba.is_some(), special.as_ref()) {
+            special = None;
+        }
+
         // For `/q t` (text-only), suppress special card when plain text exists
         if opts.text_only && msg.text.as_deref().is_some_and(|t| !t.trim().is_empty()) {
             special = None;
@@ -909,6 +917,18 @@ pub(super) async fn hydrate_bubbles(
     }
 
     bubbles
+}
+
+/// A document card next to successfully rendered image media is pure duplication:
+/// the picture already shows the file content, while the card would repeat the
+/// filename and extension badge right beside it. Returns true when the card should
+/// be dropped; it must stay whenever no media was rendered, because then the card
+/// is the file's only representation in the quote.
+pub(super) fn document_card_duplicates_media(
+    media_rendered: bool,
+    special: Option<&QuoteSpecialCard>,
+) -> bool {
+    media_rendered && matches!(special, Some(QuoteSpecialCard::Document { .. }))
 }
 
 fn resolve_sender_identity_cached(
