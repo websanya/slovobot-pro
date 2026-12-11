@@ -8,11 +8,11 @@ use teloxide::payloads::{
 use teloxide::prelude::*;
 use teloxide::types::{
     ChatAction, ChatKind, ChatMemberKind, InputFile, LinkPreviewOptions, MessageEntity,
-    MessageEntityKind, ParseMode, PollType, ReplyParameters, ThreadId,
+    MessageEntityKind, MessageId, ParseMode, PollType, ReplyParameters, ThreadId,
 };
-use tracing::debug;
+use tracing::{debug, warn};
 
-use crate::bot::AppBot;
+use crate::bot::{AppBot, AppState};
 use crate::db::archive;
 use crate::error::AppResult;
 use crate::observability::Metrics;
@@ -36,7 +36,7 @@ pub async fn send_html(
     let mut last_msg = None;
     for (idx, chunk) in chunks.iter().enumerate() {
         let r_to = if idx == 0 { reply_to } else { None };
-        let msg = send_html_single(bot, metrics, chat_id, thread_id, r_to, chunk).await?;
+        let msg = send_html_single(bot, metrics, chat_id, thread_id, r_to, chunk, true).await?;
         last_msg = Some(msg);
     }
     Ok(last_msg.expect("split_telegram_html always yields at least 1 chunk"))
@@ -49,6 +49,7 @@ async fn send_html_single(
     thread_id: Option<ThreadId>,
     reply_to: Option<teloxide::types::MessageId>,
     html: &str,
+    allow_topic_fallback: bool,
 ) -> AppResult<Message> {
     let no_preview = LinkPreviewOptions {
         is_disabled: true,
@@ -74,13 +75,150 @@ async fn send_html_single(
 
     match build(thread_id).await {
         Ok(m) => Ok(m),
-        Err(err) if thread_id.is_some() && is_thread_not_found(&err) => {
+        Err(err)
+            if thread_id.is_some_and(|id| allow_topic_fallback || id.0.0 == 1)
+                && is_thread_not_found(&err) =>
+        {
             metrics.record_telegram_error(&err);
             debug!(error = %err, "retrying send_message without message_thread_id");
             Ok(build(None).await?)
         }
         Err(err) => Err(err.into()),
     }
+}
+
+#[derive(Clone, Copy)]
+pub enum EventNotice {
+    Reputation,
+    ReputationRejected,
+    Toxic,
+    ToxicRejected,
+    NoFuck,
+    GifVote,
+    StickerVote,
+}
+
+impl EventNotice {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Reputation => "reputation",
+            Self::ReputationRejected => "reputation_rejected",
+            Self::Toxic => "toxic",
+            Self::ToxicRejected => "toxic_rejected",
+            Self::NoFuck => "nofuck",
+            Self::GifVote => "gif_vote",
+            Self::StickerVote => "sticker_vote",
+        }
+    }
+}
+
+pub async fn send_event_notice(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: ChatId,
+    thread_id: Option<ThreadId>,
+    reply_to: MessageId,
+    kind: EventNotice,
+    text: &str,
+) -> AppResult<()> {
+    let sent = send_html_single(
+        bot,
+        &state.metrics,
+        chat_id,
+        thread_id,
+        Some(reply_to),
+        text,
+        false,
+    )
+    .await?;
+    let actual_thread = sent.thread_id.map_or(1, |id| id.0.0);
+    if sent.id.0 <= 0 || thread_id.is_some_and(|id| id.0.0 > 1 && id.0.0 != actual_thread) {
+        return Ok(());
+    }
+    let thread_id = actual_thread.max(1);
+    // Keep the newest ID even if two send requests return in reverse order.
+    sqlx::query(
+        "WITH previous AS (
+             INSERT INTO bot_event_notices AS n (chat_id, thread_id, kind, message_id)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (chat_id, thread_id, kind) DO UPDATE SET
+                 message_id = GREATEST(n.message_id, EXCLUDED.message_id),
+                 sent_at = CASE WHEN n.message_id < EXCLUDED.message_id THEN EXCLUDED.sent_at ELSE n.sent_at END
+             RETURNING OLD.message_id AS id, OLD.sent_at
+         )
+         INSERT INTO bot_event_notice_deletions (chat_id, message_id, expires_at)
+         SELECT $1, LEAST(id, $4), (CASE WHEN id < $4 THEN sent_at ELSE NOW() END) + INTERVAL '48 hours'
+         FROM previous WHERE id <> $4
+           AND (id > $4 OR sent_at > NOW() - INTERVAL '48 hours')
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(chat_id.0)
+    .bind(thread_id)
+    .bind(kind.name())
+    .bind(sent.id.0)
+    .execute(state.db.pool())
+    .await?;
+    delete_event_notices(bot, &state.metrics, state.db.pool(), Some(chat_id)).await?;
+    Ok(())
+}
+
+pub async fn delete_event_notices(
+    bot: &AppBot,
+    metrics: &Metrics,
+    pool: &PgPool,
+    chat: Option<ChatId>,
+) -> AppResult<()> {
+    let chat_id = chat.map(|id| id.0);
+    if chat_id.is_none() {
+        sqlx::query("DELETE FROM bot_event_notice_deletions WHERE expires_at <= NOW()")
+            .execute(pool)
+            .await?;
+    }
+    let pending = sqlx::query_as::<_, (i64, i32)>(
+        "WITH due AS (
+             SELECT chat_id, message_id FROM bot_event_notice_deletions
+             WHERE next_attempt_at <= NOW() AND expires_at > NOW()
+               AND ($1::BIGINT IS NULL OR chat_id = $1)
+             ORDER BY next_attempt_at LIMIT $2 FOR UPDATE SKIP LOCKED
+         )
+         UPDATE bot_event_notice_deletions d SET next_attempt_at = NOW() + INTERVAL '1 minute'
+         FROM due WHERE (d.chat_id, d.message_id) = (due.chat_id, due.message_id)
+         RETURNING d.chat_id, d.message_id",
+    )
+    .bind(chat_id)
+    .bind(if chat_id.is_some() { 1_i64 } else { 10 })
+    .fetch_all(pool)
+    .await?;
+    for (chat_id, message_id) in pending {
+        let Ok(deleted) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            bot.delete_message(ChatId(chat_id), MessageId(message_id)),
+        )
+        .await
+        else {
+            continue;
+        };
+        match deleted {
+            Ok(_)
+            | Err(teloxide::RequestError::Api(
+                teloxide::ApiError::MessageToDeleteNotFound
+                | teloxide::ApiError::MessageCantBeDeleted,
+            )) => {
+                sqlx::query(
+                    "DELETE FROM bot_event_notice_deletions WHERE chat_id = $1 AND message_id = $2",
+                )
+                .bind(chat_id)
+                .bind(message_id)
+                .execute(pool)
+                .await?;
+            }
+            Err(error) => {
+                metrics.record_telegram_error(&error);
+                warn!(chat_id, message_id, "could not remove older bot notice");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Best-effort chat action feedback (e.g., `Typing`, `ChooseSticker`) for slow/backgrounded commands.
@@ -433,16 +571,25 @@ pub async fn download_file_bytes(
     metrics: &Metrics,
     file_id: &str,
 ) -> Option<Vec<u8>> {
+    download_file_bytes_limited(bot, metrics, file_id, MAX_TELEGRAM_DOWNLOAD_BYTES).await
+}
+
+pub async fn download_file_bytes_limited(
+    bot: &AppBot,
+    metrics: &Metrics,
+    file_id: &str,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
     let file = bot
         .get_file(teloxide::types::FileId(file_id.to_owned()))
         .await
         .inspect_err(|err| metrics.record_telegram_error(err))
         .ok()?;
-    if (file.size as usize) > MAX_TELEGRAM_DOWNLOAD_BYTES {
+    if (file.size as usize) > max_bytes {
         debug!(size = file.size, "skipping oversized Telegram file");
         return None;
     }
-    let mut writer = BoundedWriter::with_capacity(file.size as usize, MAX_TELEGRAM_DOWNLOAD_BYTES);
+    let mut writer = BoundedWriter::with_capacity(file.size as usize, max_bytes);
     bot.inner()
         .download_file(&file.path, &mut writer)
         .await
@@ -541,6 +688,7 @@ pub fn extract_special_card(msg: &Message) -> Option<QuoteSpecialCard> {
             title,
             performer: audio.performer.clone(),
             duration_secs: audio.duration.seconds(),
+            thumbnail_file_id: audio.thumbnail.as_ref().map(|t| t.file.id.0.clone()),
         });
     }
     if let Some(vn) = msg.video_note() {
@@ -583,6 +731,7 @@ pub fn extract_special_card(msg: &Message) -> Option<QuoteSpecialCard> {
                 .unwrap_or_else(|| "Файл".to_owned()),
             size_bytes: doc.file.size,
             mime: doc.mime_type.as_ref().map(|m| m.to_string()),
+            thumbnail_file_id: doc.thumbnail.as_ref().map(|t| t.file.id.0.clone()),
         });
     }
     if let Some(gw) = msg.giveaway() {

@@ -337,8 +337,18 @@ pub async fn apply_message_edit(pool: &PgPool, edit: &EditedMessage<'_>) -> AppR
             file_id = EXCLUDED.file_id,
             file_unique_id = EXCLUDED.file_unique_id,
             special_payload = EXCLUDED.special_payload,
-            edited_at = EXCLUDED.edited_at
-        WHERE messages.edited_at IS NULL OR messages.edited_at <= EXCLUDED.edited_at
+            message_thread_id = CASE WHEN messages.migrated_history THEN EXCLUDED.message_thread_id ELSE messages.message_thread_id END,
+            user_id = CASE WHEN messages.migrated_history THEN EXCLUDED.user_id ELSE messages.user_id END,
+            sender_chat_id = CASE WHEN messages.migrated_history THEN EXCLUDED.sender_chat_id ELSE messages.sender_chat_id END,
+            sender_name_cache = CASE WHEN messages.migrated_history THEN EXCLUDED.sender_name_cache ELSE messages.sender_name_cache END,
+            reply_to_message_id = CASE WHEN messages.migrated_history THEN EXCLUDED.reply_to_message_id ELSE messages.reply_to_message_id END,
+            forward_origin = CASE WHEN messages.migrated_history THEN EXCLUDED.forward_origin ELSE messages.forward_origin END,
+            media_group_id = CASE WHEN messages.migrated_history THEN EXCLUDED.media_group_id ELSE messages.media_group_id END,
+            is_topic_message = CASE WHEN messages.migrated_history THEN EXCLUDED.is_topic_message ELSE messages.is_topic_message END,
+            created_at = CASE WHEN messages.migrated_history THEN EXCLUDED.created_at ELSE messages.created_at END,
+            edited_at = EXCLUDED.edited_at,
+            migrated_history = FALSE
+        WHERE messages.migrated_history OR messages.edited_at IS NULL OR messages.edited_at <= EXCLUDED.edited_at
         "#,
     )
     .bind(msg.chat_id)
@@ -679,11 +689,13 @@ pub async fn migrate_chat_id(pool: &PgPool, old_chat_id: i64, new_chat_id: i64) 
         INSERT INTO chats (
             chat_id, chat_type, title, username, is_forum,
             rating_enabled, gif_enabled, custom_rep_triggers, created_at, updated_at,
-            bot_status, bot_is_admin, bot_status_updated_at
+            bot_status, bot_is_admin, bot_status_updated_at,
+            release_notifications, release_notification_version
         )
         SELECT $2, 'supergroup', title, username, is_forum,
                rating_enabled, gif_enabled, custom_rep_triggers, created_at, NOW(),
-               bot_status, bot_is_admin, bot_status_updated_at
+               bot_status, bot_is_admin, bot_status_updated_at,
+               release_notifications, release_notification_version
         FROM chats
         WHERE chat_id = $1
         ON CONFLICT (chat_id) DO UPDATE SET
@@ -698,6 +710,9 @@ pub async fn migrate_chat_id(pool: &PgPool, old_chat_id: i64, new_chat_id: i64) 
             bot_is_admin = CASE WHEN chats.bot_status_updated_at IS NULL
                                 THEN EXCLUDED.bot_is_admin ELSE chats.bot_is_admin END,
             bot_status_updated_at = COALESCE(chats.bot_status_updated_at, EXCLUDED.bot_status_updated_at),
+            release_notifications = CASE WHEN chats.release_notification_version IS NULL
+                                         THEN EXCLUDED.release_notifications ELSE chats.release_notifications END,
+            release_notification_version = GREATEST(chats.release_notification_version, EXCLUDED.release_notification_version),
             created_at = LEAST(chats.created_at, EXCLUDED.created_at),
             updated_at = NOW()
         "#,
@@ -853,13 +868,13 @@ pub async fn migrate_chat_id(pool: &PgPool, old_chat_id: i64, new_chat_id: i64) 
             chat_id, message_id, message_thread_id, user_id, sender_chat_id,
             sender_name_cache, reply_to_message_id, forward_origin, text, entities,
             media_type, file_id, file_unique_id, media_group_id, special_payload,
-            is_topic_message, created_at, edited_at
+            is_topic_message, created_at, edited_at, migrated_history
         )
         SELECT $2, message_id, message_thread_id, user_id,
                CASE WHEN sender_chat_id = $1 THEN $2 ELSE sender_chat_id END,
                sender_name_cache, reply_to_message_id, forward_origin, text, entities,
                media_type, file_id, file_unique_id, media_group_id, special_payload,
-               is_topic_message, created_at, edited_at
+               is_topic_message, created_at, edited_at, TRUE
         FROM messages
         WHERE chat_id = $1
         ON CONFLICT (chat_id, message_id) DO NOTHING
@@ -953,6 +968,11 @@ pub async fn migrate_chat_id(pool: &PgPool, old_chat_id: i64, new_chat_id: i64) 
         .await?;
 
     // 5. Reputation
+    sqlx::query("DELETE FROM rep_reaction_votes WHERE chat_id = $1")
+        .bind(old_chat_id)
+        .execute(&mut *tx)
+        .await?;
+
     sqlx::query(
         r#"
         INSERT INTO rep_balances (

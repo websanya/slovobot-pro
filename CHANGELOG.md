@@ -4,6 +4,35 @@ All notable changes to `slovobot-pro` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.3] - 2026-12-11
+
+### Added
+
+- `/changelog` shows the two most recent releases and links to the full changelog.
+- Group admins can opt in to release posts. The bot announces new versions when it starts after a deployment.
+- `/service` lists release commands and settings separately from everyday commands.
+- Quotes can display document thumbnails, JPEG, PNG, and WebP files, and audio cover art.
+
+### Changed
+
+- Chat notices for reputation, toxic crown changes, media votes, and profanity challenges replace the previous notice of the same kind in that topic.
+- Message bubbles in a quote share the width of the widest bubble.
+- Passive toxic crown rolls occur only after a successful reputation decrease. Manual nominations remain available.
+
+### Fixed
+
+- Configured emoji now count as reputation votes when added as Telegram reactions.
+- Replies like `3/10` and `-3/10` change reputation by three points. Multi-point votes cost the giver the same number of points in either direction and use a proportional cooldown.
+- Quote rendering bounds file downloads, image decoding, retained previews, and concurrent jobs. Files without a supported preview use metadata cards.
+
+## [1.0.2] - 2026-12-10
+
+### Changed
+
+- Reworded Russian replies and help for commands, reputation, quotes, sticker packs, and media pools.
+- When AI jokes are unavailable, the bot points readers to `/anek`. Temporary provider errors use plain language.
+- Formatted counts, durations, and toxic crown probabilities for Russian readers.
+
 ## [1.0.1] - 2026-12-10
 
 ### Fixed

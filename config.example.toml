@@ -43,13 +43,12 @@ user_cooldown_secs = 30
 [reputation]
 # Allowed explicit delta range: [-max_delta .. +max_delta]
 max_delta = 10
-# Self-cost multiplier on negative reputation (1.0 => giving -K costs you -K)
+# Cost of a single negative vote. Multi-point changes of either sign cost one point per point changed.
 negative_self_cost_multiplier = 1.0
 # Allow giver's balance to drop below zero when paying self-cost
 allow_negative_self_balance = true
-# Progressive cooldown in seconds: base_cooldown_secs * (|delta| ^ cooldown_exponent)
+# Cooldown in seconds for one point. Multi-point changes multiply this by the number of points.
 base_cooldown_secs = 120
-cooldown_exponent = 1.6
 
 [toxic]
 # Probabilities in basis points (10000 = 100%, 1500 = 15%, 1000 = 10%, 100 = 1%)

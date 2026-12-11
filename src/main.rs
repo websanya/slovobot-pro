@@ -16,10 +16,11 @@ use tokio_util::task::TaskTracker;
 use tracing::{debug, info, warn};
 
 use slovobot_pro::bot::handlers::{
-    handle_callback_query, handle_edited_message, handle_message, handle_my_chat_member,
+    handle_callback_query, handle_edited_message, handle_message, handle_message_reaction,
+    handle_my_chat_member,
 };
 use slovobot_pro::bot::quote_handler::flush_all_dm_batches;
-use slovobot_pro::bot::{AppBot, AppState};
+use slovobot_pro::bot::{AppBot, AppState, releases};
 use slovobot_pro::config::AppConfig;
 use slovobot_pro::db::{Database, media_pool, nofuck};
 use slovobot_pro::features::jokes::{ANEKDOT_BASE_URL, anek_search_cache};
@@ -203,6 +204,23 @@ async fn async_main(args: Vec<String>) -> Result<()> {
     let gc_assets = assets.clone();
     let gc_pool = db.pool().clone();
     let gc_cancel = shutdown.clone();
+    let cleanup_bot = bot.clone();
+    let cleanup_metrics = Arc::clone(&metrics);
+    let cleanup_pool = db.pool().clone();
+    let cleanup_cancel = shutdown.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            tokio::select! {
+                _ = cleanup_cancel.cancelled() => break,
+                _ = interval.tick() => {
+                    if let Err(error) = slovobot_pro::bot::telegram::delete_event_notices(&cleanup_bot, &cleanup_metrics, &cleanup_pool, None).await {
+                        warn!(error_kind = error.kind_str(), "could not process pending bot notice deletions");
+                    }
+                }
+            }
+        }
+    });
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(24 * 3600));
         loop {
@@ -349,6 +367,7 @@ async fn async_main(args: Vec<String>) -> Result<()> {
     let handler = dptree::entry()
         .branch(Update::filter_message().endpoint(handle_message))
         .branch(Update::filter_edited_message().endpoint(handle_edited_message))
+        .branch(Update::filter_message_reaction_updated().endpoint(handle_message_reaction))
         .branch(Update::filter_my_chat_member().endpoint(handle_my_chat_member))
         .branch(Update::filter_callback_query().endpoint(handle_callback_query));
 
@@ -358,6 +377,21 @@ async fn async_main(args: Vec<String>) -> Result<()> {
         .build();
     let shutdown_metrics = Arc::clone(&metrics);
     metrics.set_ready(true);
+    let notification_bot = bot_for_shutdown.clone();
+    let notification_state = state_for_shutdown.clone();
+    tasks.spawn(async move {
+        loop {
+            match releases::announce_releases(&notification_bot, &notification_state).await {
+                Ok(false) => break,
+                Ok(true) => {}
+                Err(error) => warn!(error = %error, "could not process release notifications"),
+            }
+            tokio::select! {
+                _ = notification_state.shutdown.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_secs(60)) => {}
+            }
+        }
+    });
     let shutdown_task = tokio::spawn(async move {
         wait_for_shutdown_signal().await;
         shutdown_metrics.set_ready(false);
@@ -434,7 +468,8 @@ async fn wait_for_shutdown_signal() {
 
 async fn register_bot_commands(bot: &AppBot, metrics: &Metrics) {
     let group_cmds = vec![
-        TgBotCommand::new("commands", "Список всех команд"),
+        TgBotCommand::new("commands", "Список команд"),
+        TgBotCommand::new("service", "Служебные команды"),
         TgBotCommand::new("stat", "Статистика чата"),
         TgBotCommand::new("me", "Моя активность и лексикон"),
         TgBotCommand::new("top", "Топ-100 слов чата"),
@@ -443,8 +478,6 @@ async fn register_bot_commands(bot: &AppBot, metrics: &Metrics) {
         TgBotCommand::new("toxic", "Кто токсик чата"),
         TgBotCommand::new("nofuck_challenge", "Вызов «Без мата»"),
         TgBotCommand::new("rating", "Рейтинг репутации"),
-        TgBotCommand::new("rating_commands", "Слова и эмодзи рейтинга"),
-        TgBotCommand::new("rating_mute", "Скрыть упоминания рейтинга"),
         TgBotCommand::new("anek", "Анекдот с anekdot.ru"),
         TgBotCommand::new("ia", "Анекдот от нейросети"),
         TgBotCommand::new("gif", "Одобренная гифка"),
@@ -453,21 +486,8 @@ async fn register_bot_commands(bot: &AppBot, metrics: &Metrics) {
         TgBotCommand::new("sif", "Часто используемый стикер"),
     ];
 
-    // Telegram overrides AllGroupChats for chat admins, so admin scope repeats member commands
-    // and appends admin-only moderation & stickerpack controls.
-    let mut admin_cmds = group_cmds.clone();
-    admin_cmds.extend([
-        TgBotCommand::new("qs", "Сохранить в стикерпак чата"),
-        TgBotCommand::new("qd", "Удалить стикер из пака чата"),
-        TgBotCommand::new("qpos", "Переместить стикер в паке"),
-        TgBotCommand::new("qpack", "Управление стикерпаками чата"),
-        TgBotCommand::new("qsettings", "Настройки цитат чата"),
-        TgBotCommand::new("rating_switch", "Уведомления о репутации"),
-        TgBotCommand::new("gif_off", "Вкл/выкл гифки в чате"),
-    ]);
-
     if let Err(err) = bot
-        .set_my_commands(group_cmds)
+        .set_my_commands(group_cmds.clone())
         .scope(BotCommandScope::AllGroupChats)
         .await
     {
@@ -476,7 +496,7 @@ async fn register_bot_commands(bot: &AppBot, metrics: &Metrics) {
     }
 
     if let Err(err) = bot
-        .set_my_commands(admin_cmds)
+        .set_my_commands(group_cmds)
         .scope(BotCommandScope::AllChatAdministrators)
         .await
     {
@@ -486,9 +506,9 @@ async fn register_bot_commands(bot: &AppBot, metrics: &Metrics) {
 
     let dm_cmds = vec![
         TgBotCommand::new("commands", "Список команд"),
+        TgBotCommand::new("service", "Служебные команды"),
         TgBotCommand::new("me", "Моя глобальная статистика"),
         TgBotCommand::new("top", "Мои топ-100 слов"),
-        TgBotCommand::new("qsettings", "Настройки цитат"),
         TgBotCommand::new("anek", "Анекдот с anekdot.ru"),
         TgBotCommand::new("ia", "Анекдот от нейросети"),
     ];

@@ -174,8 +174,6 @@ pub struct ReputationConfig {
     pub allow_negative_self_balance: bool,
     #[serde(default = "default_base_cooldown_secs")]
     pub base_cooldown_secs: u64,
-    #[serde(default = "default_cooldown_exponent")]
-    pub cooldown_exponent: f64,
 }
 
 impl Default for ReputationConfig {
@@ -185,19 +183,19 @@ impl Default for ReputationConfig {
             negative_self_cost_multiplier: default_self_cost_multiplier(),
             allow_negative_self_balance: true,
             base_cooldown_secs: default_base_cooldown_secs(),
-            cooldown_exponent: default_cooldown_exponent(),
         }
     }
 }
 
 impl ReputationConfig {
     pub fn cooldown_for_delta(&self, delta: i32) -> i64 {
-        let abs = delta.unsigned_abs().max(1) as f64;
-        let secs = (self.base_cooldown_secs as f64) * abs.powf(self.cooldown_exponent);
-        secs.round().clamp(1.0, 86_400.0) as i64
+        self.base_cooldown_secs.clamp(1, 86_400) as i64 * i64::from(delta.unsigned_abs().max(1))
     }
 
     pub fn self_cost_for_delta(&self, delta: i32) -> i32 {
+        if delta.unsigned_abs() > 1 {
+            return delta.saturating_abs();
+        }
         if delta >= 0 {
             return 0;
         }
@@ -348,11 +346,6 @@ impl AppConfig {
             "reputation.negative_self_cost_multiplier must be finite and >= 0"
         );
         anyhow::ensure!(
-            self.reputation.cooldown_exponent.is_finite()
-                && self.reputation.cooldown_exponent >= 0.0,
-            "reputation.cooldown_exponent must be finite and >= 0"
-        );
-        anyhow::ensure!(
             self.quotes.max_messages > 0 && self.quotes.max_messages <= 20,
             "quotes.max_messages must be in 1..=20"
         );
@@ -416,9 +409,6 @@ fn default_true() -> bool {
 }
 fn default_base_cooldown_secs() -> u64 {
     120
-}
-fn default_cooldown_exponent() -> f64 {
-    1.6
 }
 fn default_backfire_bps() -> u16 {
     1500

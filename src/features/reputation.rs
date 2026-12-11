@@ -25,12 +25,18 @@ fn match_rep_trigger_with(
         return None;
     }
 
-    // 1. Explicit integer delta in [-max_delta ..= +max_delta] excluding 0 (e.g. "+5", "-3", "2")
-    if let Ok(val) = trimmed.parse::<i32>()
-        && val != 0
-        && val.unsigned_abs() <= max_delta.unsigned_abs()
+    let explicit = if let Some(points) = trimmed.strip_suffix("/10") {
+        points
+            .parse::<i32>()
+            .ok()
+            .filter(|n| (2..=10).contains(&n.unsigned_abs()))
+    } else {
+        trimmed.parse::<i32>().ok()
+    };
+    if let Some(value) =
+        explicit.filter(|n| *n != 0 && n.unsigned_abs() <= max_delta.unsigned_abs())
     {
-        return Some((val, trimmed.to_owned()));
+        return Some((value, trimmed.to_owned()));
     }
 
     let norm = normalize_trigger_word(trimmed);
@@ -47,6 +53,30 @@ fn match_rep_trigger_with(
         }
         (Some(pos), None) => Some((1, pos.to_owned())),
         (None, Some(neg)) => Some((-1, neg.to_owned())),
+        (None, None) => None,
+    }
+}
+
+/// Match a native Telegram reaction against this chat’s configured emoji only.
+pub fn match_rep_emoji<'a>(emoji: &str, triggers: &'a ChatRepTriggers) -> Option<(i32, &'a str)> {
+    let find = |items: &'a [String]| {
+        items
+            .iter()
+            .find(|item| {
+                item.chars()
+                    .filter(|&ch| ch != '\u{FE0F}')
+                    .eq(emoji.chars().filter(|&ch| ch != '\u{FE0F}'))
+            })
+            .map(String::as_str)
+    };
+    match (find(&triggers.pos_emojis), find(&triggers.neg_emojis)) {
+        (Some(pos), Some(neg)) => Some(if rand::rng().random_range(0..2) == 0 {
+            (1, pos)
+        } else {
+            (-1, neg)
+        }),
+        (Some(pos), None) => Some((1, pos)),
+        (None, Some(neg)) => Some((-1, neg)),
         (None, None) => None,
     }
 }
@@ -223,6 +253,7 @@ pub fn format_rep_outcome(
     outcome: &RepChangeOutcome,
 ) -> Option<String> {
     match outcome {
+        RepChangeOutcome::Ignored => None,
         RepChangeOutcome::Applied {
             giver_balance,
             target_balance,
@@ -230,75 +261,45 @@ pub fn format_rep_outcome(
             self_cost,
             ..
         } => {
-            let abs = delta.unsigned_abs() as i64;
-            let pts = plural_ru(abs, "очко", "очка", "очков");
+            let giver = escape_html(giver_label);
+            let target = escape_html(target_label);
             if *delta == 1 {
-                Some(format!(
-                    "{} ({}) повысил репутацию {} ({})",
-                    escape_html(giver_label),
-                    giver_balance,
-                    escape_html(target_label),
-                    target_balance,
-                ))
-            } else if *delta > 1 {
-                Some(format!(
-                    "{} ({}) увеличил репутацию {} ({}) на {} {}.",
-                    escape_html(giver_label),
-                    giver_balance,
-                    escape_html(target_label),
-                    target_balance,
-                    abs,
-                    pts,
-                ))
-            } else if *delta == -1 && *self_cost > 0 {
-                Some(format!(
-                    "{} ({}) снял с {} ({}) очко репутации, заплатив за это своей репутацией.",
-                    escape_html(giver_label),
-                    giver_balance,
-                    escape_html(target_label),
-                    target_balance,
-                ))
-            } else if *delta == -1 {
-                Some(format!(
-                    "{} ({}) снял с {} ({}) очко репутации.",
-                    escape_html(giver_label),
-                    giver_balance,
-                    escape_html(target_label),
-                    target_balance,
-                ))
-            } else if *self_cost > 0 {
-                Some(format!(
-                    "{} ({}) снизил репутацию {} ({}) на {} {}, заплатив за это своей репутацией.",
-                    escape_html(giver_label),
-                    giver_balance,
-                    escape_html(target_label),
-                    target_balance,
-                    abs,
-                    pts,
-                ))
-            } else {
-                Some(format!(
-                    "{} ({}) снизил репутацию {} ({}) на {} {}.",
-                    escape_html(giver_label),
-                    giver_balance,
-                    escape_html(target_label),
-                    target_balance,
-                    abs,
-                    pts,
-                ))
+                return Some(format!(
+                    "{giver} ({giver_balance}) повысил репутацию {target} ({target_balance})"
+                ));
             }
+            let points = i64::from(delta.unsigned_abs());
+            let unit = plural_ru(points, "очко", "очка", "очков");
+            let mut reply = if *delta > 0 {
+                format!(
+                    "{giver} ({giver_balance}) повысил репутацию «{target}» ({target_balance}) на {points} {unit}."
+                )
+            } else {
+                format!(
+                    "{giver} ({giver_balance}) снял {points} {unit} у «{target}» ({target_balance})."
+                )
+            };
+            if *self_cost > 0 {
+                let unit = plural_ru(i64::from(*self_cost), "очко", "очка", "очков");
+                reply.push_str(&format!(
+                    " С баланса отправителя списал {self_cost} {unit}."
+                ));
+            }
+            Some(reply)
         }
         RepChangeOutcome::Cooldown { remaining_secs } => Some(format!(
-            "Подождите еще {} перед следующим изменением репутации. ⏳",
+            "Следующая оценка через {}.",
             format_ru_duration_accusative(*remaining_secs)
         )),
         RepChangeOutcome::InsufficientSelfBalance {
             giver_balance,
             required,
-        } => Some(format!(
-            "Недостаточно репутации для списания (у вас {}, требуется {}).",
-            giver_balance, required
-        )),
+        } => {
+            let unit = plural_ru(i64::from(*required), "очко", "очка", "очков");
+            Some(format!(
+                "На эту оценку нужно {required} {unit}. У вас {giver_balance}."
+            ))
+        }
     }
 }
 

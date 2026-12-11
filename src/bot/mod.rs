@@ -1,6 +1,7 @@
 pub mod commands;
 pub mod handlers;
 pub mod quote_handler;
+pub mod releases;
 pub mod telegram;
 
 use std::sync::Arc;

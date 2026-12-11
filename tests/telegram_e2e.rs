@@ -17,7 +17,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
 use slovobot_pro::bot::handlers::{
-    handle_callback_query, handle_edited_message, handle_message, handle_my_chat_member,
+    handle_callback_query, handle_edited_message, handle_message, handle_message_reaction,
+    handle_my_chat_member,
 };
 use slovobot_pro::bot::{AppBot, AppState};
 use slovobot_pro::config::AppConfig;
@@ -163,6 +164,7 @@ async fn clean_rows(pool: &PgPool, chats: &[i64], users: &[i64]) {
         "DELETE FROM rep_cooldowns WHERE chat_id = ANY($1)",
         "DELETE FROM rep_triggers WHERE chat_id = ANY($1)",
         "DELETE FROM rep_ledger WHERE chat_id = ANY($1)",
+        "DELETE FROM rep_reaction_votes WHERE chat_id = ANY($1)",
         "DELETE FROM toxic_state WHERE chat_id = ANY($1)",
         "DELETE FROM toxic_user_stats WHERE chat_id = ANY($1)",
         "DELETE FROM toxic_events WHERE chat_id = ANY($1)",
@@ -885,6 +887,370 @@ fn album_photo(chat_id: i64, id: i32, from: i64, album: &str) -> Value {
 }
 
 #[tokio::test]
+async fn multi_point_reputation_charges_the_giver_and_replaces_notices_in_its_topic() {
+    const GROUP: i64 = -1008880147;
+    const TARGET: i64 = 880050;
+    const VOTER: i64 = 880051;
+    let Some(ctx) = TestContext::new(&[GROUP], &[TARGET, VOTER]).await else {
+        return;
+    };
+    let in_topic = |mut message: Value, thread: i32| {
+        message["chat"]["is_forum"] = json!(true);
+        message["message_thread_id"] = json!(thread);
+        message["is_topic_message"] = json!(true);
+        message
+    };
+    for (id, thread) in [(1, 21), (2, 22)] {
+        ctx.send(in_topic(
+            message(GROUP, id, TARGET, "Сообщение для оценки"),
+            thread,
+        ))
+        .await;
+    }
+    sqlx::query("INSERT INTO rep_balances (chat_id, user_id, balance) VALUES ($1, $2, 20)")
+        .bind(GROUP)
+        .bind(VOTER)
+        .execute(ctx.pool())
+        .await
+        .unwrap();
+    let read_balance = |user| {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT balance FROM rep_balances WHERE chat_id = $1 AND user_id = $2",
+        )
+        .bind(GROUP)
+        .bind(user)
+        .fetch_one(ctx.pool())
+    };
+    for (offset, (input, thread, points, giver, target)) in [
+        ("3/10", 21, 3, 17, 3),
+        ("-2/10", 22, 2, 15, 1),
+        ("-10/10", 21, 10, 5, -9),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let notice_id = 900 + offset as i32;
+        ctx.mock.set_response(
+            "sendMessage",
+            in_topic(message(GROUP, notice_id, BOT_ID, "Notice"), thread),
+        );
+        ctx.mock.set_response("deleteMessage", json!(true));
+        if offset == 2 {
+            ctx.mock
+                .enqueue_error("deleteMessage", 500, "Internal Server Error: try again");
+        }
+        let target_id = if thread == 21 { 1 } else { 2 };
+        ctx.send(reply(
+            in_topic(message(GROUP, 10 + offset as i32, VOTER, input), thread),
+            in_topic(
+                message(GROUP, target_id, TARGET, "Сообщение для оценки"),
+                thread,
+            ),
+        ))
+        .await;
+        let post = only_request(&ctx.mock, "sendMessage");
+        assert!(
+            post.fields["text"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("С баланса отправителя списал {points}"))
+        );
+        if offset == 2 {
+            let deletion = only_request(&ctx.mock, "deleteMessage");
+            assert_eq!(deletion.fields["chat_id"], GROUP);
+            assert_eq!(deletion.fields["message_id"], 900);
+            let pending = sqlx::query("UPDATE bot_event_notice_deletions SET next_attempt_at = NOW() WHERE chat_id = $1 AND message_id = 900")
+                .bind(GROUP).execute(ctx.pool()).await.unwrap();
+            assert_eq!(pending.rows_affected(), 1);
+            ctx.mock.take_requests();
+            slovobot_pro::bot::telegram::delete_event_notices(
+                &ctx.bot,
+                &ctx.state.metrics,
+                ctx.pool(),
+                Some(ChatId(GROUP)),
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                only_request(&ctx.mock, "deleteMessage").fields["message_id"],
+                900
+            );
+        } else {
+            assert!(ctx.mock.requests("deleteMessage").is_empty());
+        }
+        assert_eq!(read_balance(VOTER).await.unwrap(), giver);
+        assert_eq!(read_balance(TARGET).await.unwrap(), target);
+        let cooldown: i64 = sqlx::query_scalar("SELECT EXTRACT(EPOCH FROM (cooldown_until - updated_at))::BIGINT FROM rep_cooldowns WHERE chat_id = $1 AND giver_id = $2")
+            .bind(GROUP).bind(VOTER).fetch_one(ctx.pool()).await.unwrap();
+        assert_eq!(
+            cooldown,
+            points * i64::try_from(ctx.state.cfg.reputation.base_cooldown_secs).unwrap()
+        );
+        sqlx::query("UPDATE rep_cooldowns SET cooldown_until = NOW() - INTERVAL '1 second' WHERE chat_id = $1")
+            .bind(GROUP).execute(ctx.pool()).await.unwrap();
+        ctx.mock.take_requests();
+    }
+}
+
+#[tokio::test]
+async fn native_reactions_apply_configured_reputation_only_once() {
+    const GROUP: i64 = -1008880146;
+    const AUTHOR: i64 = 880048;
+    const VOTER: i64 = 880049;
+    let Some(ctx) = TestContext::new(&[GROUP], &[AUTHOR, VOTER]).await else {
+        return;
+    };
+    let source = message(GROUP, 1, AUTHOR, "Сообщение для реакции");
+    ctx.send(source.clone()).await;
+    ctx.mock
+        .set_response("getChatMember", member(AUTHOR, "administrator"));
+    ctx.send(message(GROUP, 2, AUTHOR, "/rating_commands emoji + add ❤️"))
+        .await;
+    ctx.mock.take_requests();
+    let make_reaction = |voter, old: &[&str], new: &[&str]| {
+        let emoji = |values: &[&str]| {
+            values
+                .iter()
+                .map(|value| json!({"type": "emoji", "emoji": value}))
+                .collect::<Vec<_>>()
+        };
+        let payload = json!({
+            "chat": source["chat"], "message_id": 1, "user": user(voter), "date": 1_767_100_000,
+            "old_reaction": emoji(old), "new_reaction": emoji(new)
+        });
+        let update: Update = serde_json::from_str(&format!(
+            r#"{{"update_id":1,"message_reaction":{payload}}}"#
+        ))
+        .unwrap();
+        let teloxide::types::UpdateKind::MessageReaction(reaction) = update.kind else {
+            panic!(
+                "expected a reaction: {:?}",
+                serde_json::from_value::<teloxide::types::MessageReactionUpdated>(payload)
+            );
+        };
+        reaction
+    };
+    for (voter, old, new) in [
+        (AUTHOR, Vec::new(), vec!["❤"]),
+        (VOTER, Vec::new(), vec!["🔥"]),
+    ] {
+        handle_message_reaction(
+            ctx.bot.clone(),
+            make_reaction(voter, &old, &new),
+            ctx.state.clone(),
+        )
+        .await
+        .unwrap();
+    }
+    assert!(ctx.mock.take_requests().is_empty());
+
+    let valid = make_reaction(VOTER, &[], &["❤"]);
+    handle_message_reaction(ctx.bot.clone(), valid.clone(), ctx.state.clone())
+        .await
+        .unwrap();
+    let reply = only_request(&ctx.mock, "sendMessage");
+    assert!(
+        reply.fields["text"]
+            .as_str()
+            .unwrap()
+            .contains("повысил репутацию")
+    );
+    ctx.mock.take_requests();
+    sqlx::query(
+        "UPDATE rep_cooldowns SET cooldown_until = NOW() - INTERVAL '1 second' WHERE chat_id = $1",
+    )
+    .bind(GROUP)
+    .execute(ctx.pool())
+    .await
+    .unwrap();
+    for reaction in [make_reaction(VOTER, &["❤"], &[]), valid.clone(), valid] {
+        handle_message_reaction(ctx.bot.clone(), reaction, ctx.state.clone())
+            .await
+            .unwrap();
+    }
+    assert!(ctx.mock.take_requests().is_empty());
+    let balance: i64 =
+        sqlx::query_scalar("SELECT balance FROM rep_balances WHERE chat_id = $1 AND user_id = $2")
+            .bind(GROUP)
+            .bind(AUTHOR)
+            .fetch_one(ctx.pool())
+            .await
+            .unwrap();
+    assert_eq!(balance, 1);
+}
+
+#[tokio::test]
+async fn changelog_returns_two_releases_without_appearing_in_help() {
+    const GROUP: i64 = -1008880143;
+    const USER: i64 = 880045;
+    let Some(ctx) = TestContext::new(&[GROUP], &[USER]).await else {
+        return;
+    };
+    ctx.send(message(GROUP, 1, USER, "/changelog")).await;
+    let reply = only_request(&ctx.mock, "sendMessage");
+    let text = reply.fields["text"].as_str().unwrap();
+    assert_eq!(text.matches("<b>v").count(), 2);
+    assert!(text.contains("https://github.com/websanya/slovobot-pro/blob/main/CHANGELOG.md"));
+    ctx.mock.take_requests();
+    ctx.send(message(GROUP, 2, USER, "/commands")).await;
+    let commands = only_request(&ctx.mock, "sendMessage");
+    let normal = commands.fields["text"].as_str().unwrap();
+    assert!(normal.contains("/service"));
+    ctx.mock.take_requests();
+    ctx.send(message(GROUP, 3, USER, "/service")).await;
+    let service = only_request(&ctx.mock, "sendMessage");
+    let service = service.fields["text"].as_str().unwrap();
+    for cmd in [
+        "changelog",
+        "changelog_post",
+        "rating_commands",
+        "qsettings",
+        "gif_off",
+        "qpack",
+    ] {
+        let cmd = format!("/{cmd} ");
+        assert!(!normal.contains(&cmd), "{cmd}");
+        assert!(service.contains(&cmd), "{cmd}");
+    }
+}
+
+#[tokio::test]
+async fn release_announcements_respect_opt_in_and_concurrent_startup() {
+    use slovobot_pro::bot::releases::announce_releases;
+
+    const GROUP: i64 = -1008880144;
+    const OTHER_GROUP: i64 = -1008880145;
+    const ADMIN: i64 = 880046;
+    const USER: i64 = 880047;
+    let Some(ctx) = TestContext::new(&[GROUP, OTHER_GROUP], &[ADMIN, USER]).await else {
+        return;
+    };
+    ctx.mock
+        .set_response("getChatMember", member(USER, "member"));
+    ctx.send(message(OTHER_GROUP, 1, USER, "/changelog_post"))
+        .await;
+    let response = only_request(&ctx.mock, "sendMessage");
+    assert!(
+        response.fields["text"]
+            .as_str()
+            .unwrap()
+            .contains("Только администраторы")
+    );
+
+    ctx.mock
+        .set_response("getChatMember", member(ADMIN, "administrator"));
+    ctx.send(message(GROUP, 1, ADMIN, "/changelog_post")).await;
+    ctx.mock.take_requests();
+    announce_releases(&ctx.bot, &ctx.state).await.unwrap();
+    assert!(
+        ctx.mock.take_requests().is_empty(),
+        "opt-in starts at the installed release"
+    );
+
+    // Simulate the checkpoint retained from the previous deployment.
+    let previous: Vec<i32> = include_str!("../CHANGELOG.md")
+        .split("\n## [")
+        .skip(1)
+        .filter_map(|section| section.split_once(']').map(|(version, _)| version))
+        .filter(|version| version.starts_with(|c: char| c.is_ascii_digit()))
+        .nth(1)
+        .unwrap()
+        .split('.')
+        .map(|part| part.parse().unwrap())
+        .collect();
+    sqlx::query("UPDATE chats SET release_notification_version = $1, bot_status = 'administrator' WHERE chat_id = $2")
+        .bind(&previous).bind(GROUP).execute(ctx.pool()).await.unwrap();
+    sqlx::query("UPDATE chats SET release_notification_version = $1 WHERE chat_id = $2")
+        .bind(&previous)
+        .bind(OTHER_GROUP)
+        .execute(ctx.pool())
+        .await
+        .unwrap();
+
+    let (a, b) = tokio::join!(
+        announce_releases(&ctx.bot, &ctx.state),
+        announce_releases(&ctx.bot, &ctx.state)
+    );
+    a.unwrap();
+    b.unwrap();
+    let post = only_request(&ctx.mock, "sendMessage");
+    assert_eq!(post.fields["chat_id"].as_i64(), Some(GROUP));
+    assert!(post.fields["text"].as_str().unwrap().contains(concat!(
+        "<b>v",
+        env!("CARGO_PKG_VERSION"),
+        "</b>"
+    )));
+    ctx.mock.take_requests();
+
+    ctx.send(message(GROUP, 2, ADMIN, "/changelog_post off"))
+        .await;
+    let response = only_request(&ctx.mock, "sendMessage");
+    assert!(
+        response.fields["text"]
+            .as_str()
+            .unwrap()
+            .contains("выключены")
+    );
+    ctx.mock.take_requests();
+    announce_releases(&ctx.bot, &ctx.state).await.unwrap();
+    assert!(ctx.mock.take_requests().is_empty());
+    let enabled: bool =
+        sqlx::query_scalar("SELECT release_notifications FROM chats WHERE chat_id = $1")
+            .bind(GROUP)
+            .fetch_one(ctx.pool())
+            .await
+            .unwrap();
+    assert!(!enabled);
+}
+
+#[tokio::test]
+async fn quoting_documents_renders_a_card_without_fetching_the_file() {
+    const GROUP: i64 = -1008880141;
+    const USER: i64 = 880041;
+    let Some(ctx) = TestContext::new(&[GROUP, USER], &[USER]).await else {
+        return;
+    };
+    let mut document = message(GROUP, 1, USER, "");
+    document.as_object_mut().unwrap().remove("text");
+    document["document"] = json!({
+        "file_id": "quote_document",
+        "file_unique_id": "unique_quote_document",
+        "file_name": "example.pdf",
+        "mime_type": "application/pdf",
+        "file_size": 1024
+    });
+    ctx.send(document.clone()).await;
+    sqlx::query("UPDATE messages SET special_payload = NULL WHERE chat_id = $1 AND message_id = 1")
+        .bind(GROUP)
+        .execute(ctx.pool())
+        .await
+        .unwrap();
+    ctx.mock.take_requests();
+    ctx.send(reply(message(GROUP, 2, USER, "/q"), document.clone()))
+        .await;
+    ctx.drain().await;
+    let original_card = sent_quote_sticker(&ctx.mock, GROUP);
+    assert!(
+        !ctx.mock
+            .requests("getFile")
+            .iter()
+            .any(|request| { request.fields.get("file_id") == Some(&json!("quote_document")) })
+    );
+    ctx.mock.take_requests();
+    document["document"]["file_name"] = json!("renamed.pdf");
+    ctx.send(reply(message(GROUP, 3, USER, "/q"), document))
+        .await;
+    ctx.drain().await;
+    assert_ne!(original_card, sent_quote_sticker(&ctx.mock, GROUP));
+    assert!(
+        !ctx.mock
+            .requests("getFile")
+            .iter()
+            .any(|request| { request.fields.get("file_id") == Some(&json!("quote_document")) })
+    );
+}
+
+#[tokio::test]
 async fn quote_rendering_and_forward_batch() {
     const GROUP: i64 = -1008880131;
     const USER: i64 = 880031;
@@ -1203,6 +1569,41 @@ async fn reputation_balance(pool: &PgPool, chat_id: i64, user_id: i64) -> i64 {
         .fetch_one(pool)
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn passive_toxic_roll_requires_an_applied_reputation_decrease() {
+    const CHAT: i64 = -1008880142;
+    const ALICE: i64 = 880042;
+    const BOB: i64 = 880043;
+    const CAROL: i64 = 880044;
+    let Some(mut ctx) = TestContext::new(&[CHAT], &[ALICE, BOB, CAROL]).await else {
+        return;
+    };
+    let cfg = Arc::make_mut(&mut ctx.state.cfg);
+    cfg.toxic.backfire_bps = 0;
+    cfg.toxic.contagion_bps = 10_000;
+    cfg.toxic.knockoff_bps = 0;
+    let original = message(CHAT, 1, ALICE, "Привет");
+    ctx.send(original.clone()).await;
+    ctx.send(reply(message(CHAT, 2, BOB, "Токсик"), original.clone()))
+        .await;
+    for (id, actor, text, holder) in [
+        (3, BOB, "обычный ответ", ALICE),
+        (4, BOB, "+", ALICE),
+        (5, BOB, "-", ALICE),
+        (6, CAROL, "-", CAROL),
+    ] {
+        ctx.send(reply(message(CHAT, id, actor, text), original.clone()))
+            .await;
+        let actual: Option<i64> =
+            sqlx::query_scalar("SELECT current_user_id FROM toxic_state WHERE chat_id = $1")
+                .bind(CHAT)
+                .fetch_one(ctx.pool())
+                .await
+                .unwrap();
+        assert_eq!(actual, Some(holder), "reply {text:?} from {actor}");
+    }
 }
 
 #[tokio::test]

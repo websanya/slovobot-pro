@@ -9,15 +9,18 @@ use teloxide::prelude::*;
 use teloxide::types::{ChatAction, InputFile, ReplyParameters};
 use tracing::{Instrument, debug, field, info_span, warn};
 
-use crate::bot::commands::{BotCommand, dm_commands_text, group_commands_text, parse_batch_count};
+use crate::bot::commands::{
+    BotCommand, dm_commands_text, group_commands_text, parse_batch_count, service_commands_text,
+};
 use crate::bot::quote_handler::{
     handle_qsettings_command, handle_quote_command, handle_quote_delete, handle_quote_pack_command,
     handle_quote_position, handle_quote_save, handle_sticker_top_command,
 };
 use crate::bot::telegram::{
-    is_group_chat, is_message_from_chat_admin, is_thread_not_found, send_chat_action, send_html,
+    EventNotice, is_group_chat, is_message_from_chat_admin, is_thread_not_found, send_chat_action,
+    send_event_notice, send_html,
 };
-use crate::bot::{AppBot, AppState};
+use crate::bot::{AppBot, AppState, releases};
 use crate::db::archive;
 use crate::db::media_pool;
 use crate::db::nofuck::{self, ChallengeStartOutcome};
@@ -127,6 +130,64 @@ async fn run_command(
                 dm_commands_text()
             };
             send_html(bot, &state.metrics, chat_id, thread_id, Some(msg.id), &text).await?;
+        }
+        BotCommand::Service => {
+            send_html(
+                bot,
+                &state.metrics,
+                chat_id,
+                thread_id,
+                Some(msg.id),
+                service_commands_text(is_group),
+            )
+            .await?;
+        }
+        BotCommand::ChangelogPost => {
+            let text = if !is_group {
+                "Уведомления о релизах можно настроить в группе."
+            } else if !is_message_from_chat_admin(bot, &state.metrics, msg).await {
+                "Только администраторы группы могут настроить уведомления о релизах."
+            } else {
+                let pool = state.db.pool();
+                match args {
+                    "" | "on" => {
+                        releases::set_subscription(pool, chat_id, true).await?;
+                        "Буду сообщать о новых релизах в этой группе."
+                    }
+                    "off" => {
+                        releases::set_subscription(pool, chat_id, false).await?;
+                        "Уведомления о релизах выключены."
+                    }
+                    "status" => {
+                        if sqlx::query_scalar::<_, bool>(
+                            "SELECT release_notifications FROM chats WHERE chat_id = $1",
+                        )
+                        .bind(chat_id.0)
+                        .fetch_one(pool)
+                        .await?
+                        {
+                            "Уведомления о релизах включены."
+                        } else {
+                            "Уведомления о релизах выключены."
+                        }
+                    }
+                    _ => {
+                        "Используйте <code>/changelog_post</code> для включения, <code>/changelog_post off</code> для выключения или <code>/changelog_post status</code> для проверки."
+                    }
+                }
+            };
+            send_html(bot, &state.metrics, chat_id, thread_id, Some(msg.id), text).await?;
+        }
+        BotCommand::Changelog => {
+            send_html(
+                bot,
+                &state.metrics,
+                chat_id,
+                thread_id,
+                Some(msg.id),
+                &releases::changelog_reply(),
+            )
+            .await?;
         }
         BotCommand::Stat => {
             if !is_group {
@@ -1003,14 +1064,12 @@ pub(super) async fn handle_toxic_nomination(
         prev_mention.as_deref(),
         &outcome,
     );
-    send_html(
-        bot,
-        &state.metrics,
-        msg.chat.id,
-        msg.thread_id,
-        Some(msg.id),
-        &reply,
-    )
-    .await?;
+    let kind = match outcome {
+        toxic::ToxicNominationOutcome::ActorIsAlreadyToxic
+        | toxic::ToxicNominationOutcome::TargetIsAlreadyToxic { .. }
+        | toxic::ToxicNominationOutcome::Cooldown { .. } => EventNotice::ToxicRejected,
+        _ => EventNotice::Toxic,
+    };
+    send_event_notice(bot, state, msg.chat.id, msg.thread_id, msg.id, kind, &reply).await?;
     Ok(())
 }

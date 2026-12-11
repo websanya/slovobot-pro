@@ -52,6 +52,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
        cargo auditable build --release --locked --target "${TARGET_TRIPLE}" \
     && rm -rf src
 
+COPY CHANGELOG.md ./
 COPY migrations ./migrations
 COPY src ./src
 

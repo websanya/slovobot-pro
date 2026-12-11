@@ -47,6 +47,7 @@ impl RatingEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RepChangeOutcome {
+    Ignored,
     Applied {
         giver_balance: i64,
         target_balance: i64,
@@ -312,9 +313,103 @@ pub async fn apply_reputation_change(
     cfg: &ReputationConfig,
     now: DateTime<Utc>,
 ) -> AppResult<RepChangeOutcome> {
-    let mut tx = pool.begin().await?;
+    Ok(apply_reputation_change_inner(
+        pool,
+        chat_id,
+        giver_id,
+        target_id,
+        message_id,
+        delta,
+        trigger_text,
+        cfg,
+        now,
+        false,
+    )
+    .await?
+    .unwrap_or(RepChangeOutcome::Ignored))
+}
 
-    // Check progressive cooldown for giver in this chat
+#[allow(clippy::too_many_arguments)]
+pub async fn apply_reaction_reputation_change(
+    pool: &PgPool,
+    chat_id: i64,
+    giver_id: i64,
+    target_id: i64,
+    message_id: i32,
+    delta: i32,
+    trigger_text: &str,
+    cfg: &ReputationConfig,
+    now: DateTime<Utc>,
+) -> AppResult<Option<RepChangeOutcome>> {
+    apply_reputation_change_inner(
+        pool,
+        chat_id,
+        giver_id,
+        target_id,
+        message_id,
+        delta,
+        trigger_text,
+        cfg,
+        now,
+        true,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn apply_reputation_change_inner(
+    pool: &PgPool,
+    chat_id: i64,
+    giver_id: i64,
+    target_id: i64,
+    message_id: i32,
+    delta: i32,
+    trigger_text: &str,
+    cfg: &ReputationConfig,
+    now: DateTime<Utc>,
+    is_reaction: bool,
+) -> AppResult<Option<RepChangeOutcome>> {
+    let mut tx = pool.begin().await?;
+    // Chat migration uses the same lock before moving balances and cooldowns.
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(chat_id)
+        .execute(&mut *tx)
+        .await?;
+    let retired: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM chat_migrations WHERE old_chat_id = $1)")
+            .bind(chat_id)
+            .fetch_one(&mut *tx)
+            .await?;
+    if retired {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+    if is_reaction {
+        let inserted = sqlx::query(
+            "INSERT INTO rep_reaction_votes (chat_id, message_id, giver_id)
+             VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+        )
+        .bind(chat_id)
+        .bind(message_id)
+        .bind(giver_id)
+        .execute(&mut *tx)
+        .await?;
+        if inserted.rows_affected() == 0 {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+    }
+
+    // A row must exist before locking so simultaneous first votes cannot bypass cooldown.
+    sqlx::query(
+        "INSERT INTO rep_cooldowns (chat_id, giver_id, cooldown_until, last_delta)
+         VALUES ($1, $2, $3, 0) ON CONFLICT (chat_id, giver_id) DO NOTHING",
+    )
+    .bind(chat_id)
+    .bind(giver_id)
+    .bind(now)
+    .execute(&mut *tx)
+    .await?;
     let cd = sqlx::query_scalar::<_, DateTime<Utc>>(
         "SELECT cooldown_until FROM rep_cooldowns WHERE chat_id = $1 AND giver_id = $2 FOR UPDATE",
     )
@@ -328,7 +423,7 @@ pub async fn apply_reputation_change(
     {
         let remaining_secs = (until - now).num_seconds().max(1);
         tx.rollback().await?;
-        return Ok(RepChangeOutcome::Cooldown { remaining_secs });
+        return Ok(Some(RepChangeOutcome::Cooldown { remaining_secs }));
     }
 
     // Ensure both balance rows exist in deterministic user_id order to avoid deadlocks
@@ -377,10 +472,10 @@ pub async fn apply_reputation_change(
     let self_cost = cfg.self_cost_for_delta(delta);
     if self_cost > 0 && !cfg.allow_negative_self_balance && giver_curr < i64::from(self_cost) {
         tx.rollback().await?;
-        return Ok(RepChangeOutcome::InsufficientSelfBalance {
+        return Ok(Some(RepChangeOutcome::InsufficientSelfBalance {
             giver_balance: giver_curr,
             required: self_cost,
-        });
+        }));
     }
 
     let new_giver_balance = giver_curr - i64::from(self_cost);
@@ -391,12 +486,13 @@ pub async fn apply_reputation_change(
         sqlx::query(
             r#"
             UPDATE rep_balances
-            SET given_pos = given_pos + $3, last_given_at = $4
+            SET balance = $3, given_pos = given_pos + $4, last_given_at = $5
             WHERE chat_id = $1 AND user_id = $2
             "#,
         )
         .bind(chat_id)
         .bind(giver_id)
+        .bind(new_giver_balance)
         .bind(abs_delta)
         .bind(now)
         .execute(&mut *tx)
@@ -450,12 +546,8 @@ pub async fn apply_reputation_change(
     let cooldown_until = now + Duration::seconds(cooldown_secs);
     sqlx::query(
         r#"
-        INSERT INTO rep_cooldowns (chat_id, giver_id, cooldown_until, last_delta, updated_at)
-        VALUES ($1, $2, $3, $4, $5)
-        ON CONFLICT (chat_id, giver_id) DO UPDATE SET
-            cooldown_until = EXCLUDED.cooldown_until,
-            last_delta = EXCLUDED.last_delta,
-            updated_at = EXCLUDED.updated_at
+        UPDATE rep_cooldowns SET cooldown_until = $3, last_delta = $4, updated_at = $5
+        WHERE chat_id = $1 AND giver_id = $2
         "#,
     )
     .bind(chat_id)
@@ -484,13 +576,13 @@ pub async fn apply_reputation_change(
     .await?;
 
     tx.commit().await?;
-    Ok(RepChangeOutcome::Applied {
+    Ok(Some(RepChangeOutcome::Applied {
         giver_balance: new_giver_balance,
         target_balance: new_target_balance,
         delta,
         self_cost,
         cooldown_secs,
-    })
+    }))
 }
 
 pub async fn get_rating_leaderboard(
