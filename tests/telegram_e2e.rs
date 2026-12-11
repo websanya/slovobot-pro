@@ -1210,12 +1210,7 @@ async fn release_announcements_respect_opt_in_and_concurrent_startup() {
             .unwrap()
             .contains("/releases/tag/v")
     );
-    assert!(
-        post.fields["text"]
-            .as_str()
-            .unwrap()
-            .contains("<code>/changelog_post</code>")
-    );
+
     ctx.mock.take_requests();
 
     ctx.send(message(GROUP, 4, ADMIN, "/changelog_post")).await;

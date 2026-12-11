@@ -22,11 +22,7 @@ fn default_pack_title_never_exceeds_64_chars() {
         "super_long_slovobot_pro_bot",
     );
     assert!(!title.is_empty());
-    assert!(
-        title.chars().count() <= 64,
-        "pack title length {} exceeded 64: {title}",
-        title.chars().count()
-    );
+    assert!(title.chars().count() <= 64);
 }
 
 #[test]

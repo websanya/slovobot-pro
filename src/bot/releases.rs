@@ -218,3 +218,18 @@ pub async fn announce_releases(bot: &AppBot, state: &AppState) -> AppResult<bool
     }
     Ok(needs_retry)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::append_notes;
+
+    #[test]
+    fn release_notes_preserve_inline_code_and_escape_html() {
+        let mut reply = String::new();
+        append_notes(&mut reply, "- `/changelog_post` & <release>");
+        assert_eq!(
+            reply,
+            "• <code>/changelog_post</code> &amp; &lt;release&gt;\n\n"
+        );
+    }
+}
