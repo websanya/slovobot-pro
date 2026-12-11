@@ -33,10 +33,11 @@ jobs:
         with:
           shellcheck: true
 
-      - name: Lint backup script (bash -n + shellcheck)
+      - name: Lint backup and restore test scripts
         run: |
           bash -n deploy/backup-postgres.sh
-          shellcheck -S warning deploy/backup-postgres.sh
+          bash -n tests/backup_restore.sh
+          shellcheck -S warning deploy/backup-postgres.sh tests/backup_restore.sh
 
       - name: Lint Dockerfile (Hadolint)
         uses: hadolint/hadolint-action@06be81baf89a55ffd0e24b8f04a4185738dd3387 # v3.5.0
@@ -107,6 +108,9 @@ jobs:
           DATABASE_URL: postgres://slovobot@127.0.0.1:5432/slovobot_test
           TWEMOJI_OFFLINE: "1"
         run: cargo test --all-targets --locked -- --nocapture
+
+      - name: Restore a PostgreSQL backup and verify data
+        run: bash tests/backup_restore.sh
 
   docker:
     name: Docker Build & Trivy Gate (${{ matrix.arch }})

@@ -28,9 +28,9 @@ compose-check: ## Validate docker-compose.yml and compose.prod.yml syntax with d
 	POSTGRES_PASSWORD=dummy TELOXIDE_TOKEN=dummy docker compose -f docker-compose.yml config --quiet
 	POSTGRES_PASSWORD=dummy TELOXIDE_TOKEN=dummy SLOVOBOT_IMAGE=ghcr.io/example/slovobot-pro:v0.1.0 docker compose -f compose.prod.yml config --quiet
 
-secrets: ## Run secret pattern hygiene check on tracked files
-	@! grep -rnE '(gh[pousr]_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}|[0-9]{8,10}:AA[A-Za-z0-9_-]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)' \
-		--exclude-dir=.git --exclude-dir=target --exclude-dir=data .
+secrets: ## Scan tracked and unignored files, report filenames only
+	@status=0; git grep --untracked -lE '(gh[pousr]_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}|[0-9]{8,10}:AA[A-Za-z0-9_-]{30,}|-----BEGIN [A-Z ]*PRIVATE KEY-----)' \
+		|| status=$$?; test "$$status" -eq 1
 
 clean-test: ## Clean up temporary test Postgres container and network
 	-docker rm -f $(PG_TEST_CONTAINER) >/dev/null 2>&1 || true

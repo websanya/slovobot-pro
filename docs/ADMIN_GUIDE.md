@@ -161,6 +161,8 @@
 
 Скрипт [deploy/backup-postgres.sh](../deploy/backup-postgres.sh) берет `POSTGRES_USER` и `POSTGRES_DB` прямо из запущенного контейнера `postgres`, делает `pg_dump --format=plain --no-owner --no-privileges | gzip -9`, проверяет целостность архива через `gzip -t`, выставляет права `chmod 600` и удаляет дампы старше `RETENTION_DAYS` (по умолчанию 7 дней).
 
+CI запускает [тест восстановления](../tests/backup_restore.sh) на временном экземпляре PostgreSQL 19. Тест применяет миграции, создает дамп штатным скриптом, восстанавливает данные в отдельную базу и сверяет запись чата, сообщение и запись кеша `/anek`. Для локального запуска с Docker Compose используйте `bash tests/backup_restore.sh`.
+
 Пример запуска по cron раз в сутки:
 
 ```bash
