@@ -846,7 +846,8 @@ pub(super) async fn hydrate_bubbles(
         // An image file is already rendered as embedded media; its document card
         // (name + extension badge) would only duplicate the picture. The card stays
         // when no media was rendered (media off, decode failure, or a non-image
-        // file), so the file keeps its representation in the quote.
+        // file) and when the card carries its own thumbnail: that thumbnail is the
+        // rendered preview, so the card still adds the filename beside it.
         if document_card_duplicates_media(media_rgba.is_some(), special.as_ref()) {
             special = None;
         }
@@ -921,14 +922,25 @@ pub(super) async fn hydrate_bubbles(
 
 /// A document card next to successfully rendered image media is pure duplication:
 /// the picture already shows the file content, while the card would repeat the
-/// filename and extension badge right beside it. Returns true when the card should
-/// be dropped; it must stay whenever no media was rendered, because then the card
-/// is the file's only representation in the quote.
+/// filename and extension badge right beside it. That holds only when the rendered
+/// media IS the document itself — an image document without a Telegram thumbnail.
+/// A card carrying `thumbnail_file_id` gets that thumbnail rendered as a small
+/// preview beside it, so the card still contributes the filename and metadata and
+/// must stay. Returns true when the card should be dropped; it must stay whenever
+/// no media was rendered, because then the card is the file's only representation
+/// in the quote.
 pub(super) fn document_card_duplicates_media(
     media_rendered: bool,
     special: Option<&QuoteSpecialCard>,
 ) -> bool {
-    media_rendered && matches!(special, Some(QuoteSpecialCard::Document { .. }))
+    media_rendered
+        && matches!(
+            special,
+            Some(QuoteSpecialCard::Document {
+                thumbnail_file_id: None,
+                ..
+            })
+        )
 }
 
 fn resolve_sender_identity_cached(
