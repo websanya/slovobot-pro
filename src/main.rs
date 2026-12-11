@@ -54,11 +54,15 @@ fn main() -> Result<()> {
         });
         let _ = writeln!(std::io::stderr().lock(), "{record}");
     }));
-    // nosemgrep: rust.lang.security.args.args -- argv[0] is skipped; only CLI flags --version/--healthcheck are inspected
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
-        return Ok(());
+    let mut healthcheck = false;
+    // Skip argv[0]. The remaining arguments are compared only with these fixed switches.
+    // nosemgrep: rust.lang.security.args-os.args-os
+    for arg in std::env::args_os().skip(1) {
+        if arg == "--version" || arg == "-V" {
+            println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        healthcheck |= arg == "--healthcheck";
     }
 
     let workers = std::thread::available_parallelism()
@@ -73,11 +77,11 @@ fn main() -> Result<()> {
         .build()
         .context("failed to build Tokio runtime")?;
 
-    rt.block_on(async_main(args))
+    rt.block_on(async_main(healthcheck))
 }
 
-async fn async_main(args: Vec<String>) -> Result<()> {
-    if args.iter().any(|a| a == "--healthcheck") {
+async fn async_main(healthcheck: bool) -> Result<()> {
+    if healthcheck {
         let bind = std::env::var("METRICS_BIND").unwrap_or_else(|_| "127.0.0.1:9095".to_owned());
         return run_healthcheck_probe(&bind).await;
     }
