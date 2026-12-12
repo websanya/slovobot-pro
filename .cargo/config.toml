@@ -1,0 +1,7 @@
+# Test threads only. Unoptimized builds give long async e2e tests poll frames of
+# several hundred KiB (one test body takes ~640 KiB on arm64), and recursive
+# teloxide `Message` deserialization adds more, which overflows libtest's
+# default 2 MiB thread stack on x86_64. Cargo passes this to `cargo test` and
+# `cargo run`; release images (the Dockerfile does not copy .cargo/) are unaffected.
+[env]
+RUST_MIN_STACK = "8388608"
