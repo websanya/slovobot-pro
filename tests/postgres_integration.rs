@@ -583,8 +583,8 @@ async fn full_postgres_integration_suite() {
     for (input, delta) in [
         ("+", 1),
         ("-", -1),
-        ("+10", 10),
-        ("-10", -10),
+        ("1/10", 1),
+        ("-1/10", -1),
         ("2/10", 2),
         ("-2/10", -2),
         ("10/10", 10),
@@ -595,7 +595,17 @@ async fn full_postgres_integration_suite() {
             Some(delta)
         );
     }
-    for input in ["молодец", "👍", "кринж", "1/10", "11/10", "3/5"] {
+    for input in [
+        "молодец",
+        "👍",
+        "кринж",
+        "+10",
+        "-10",
+        "5",
+        "0/10",
+        "11/10",
+        "3/5",
+    ] {
         assert!(match_rep_trigger(input, &defaults, 10).is_none());
     }
     let rep_cfg = ReputationConfig::default();
@@ -630,21 +640,88 @@ async fn full_postgres_integration_suite() {
     .unwrap();
     assert!(matches!(res_cd, RepChangeOutcome::Cooldown { .. }));
 
-    // Bob gives -3 to Carol -> Bob pays -3 from his own balance (5 -> 2), Carol becomes -3
-    let res_neg =
+    // Ratings never take the recipient below zero. Bob's -3 on Carol (0) is rejected as a
+    // whole: Bob is not charged, gets no cooldown and nothing reaches the ledger.
+    let balance = |user: i64| {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT balance FROM rep_balances WHERE chat_id = $1 AND user_id = $2",
+        )
+        .bind(chat_id)
+        .bind(user)
+        .fetch_optional(pool)
+    };
+    let set_balance = |user: i64, value: i64| {
+        sqlx::query(
+            "INSERT INTO rep_balances (chat_id, user_id, balance) VALUES ($1, $2, $3)
+             ON CONFLICT (chat_id, user_id) DO UPDATE SET balance = EXCLUDED.balance",
+        )
+        .bind(chat_id)
+        .bind(user)
+        .bind(value)
+        .execute(pool)
+    };
+    let ledger_rows = |message_id: i32| {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM rep_ledger WHERE chat_id = $1 AND message_id = $2",
+        )
+        .bind(chat_id)
+        .bind(message_id)
+        .fetch_one(pool)
+    };
+    let res_floor =
         rep::apply_reputation_change(pool, chat_id, bob, carol, 202, -3, "-3/10", &rep_cfg, now)
             .await
             .unwrap();
+    assert_eq!(res_floor, RepChangeOutcome::TargetBelowZero);
+    assert_eq!(balance(bob).await.unwrap(), Some(5));
+    assert_eq!(balance(carol).await.unwrap().unwrap_or(0), 0);
+    assert_eq!(ledger_rows(202).await.unwrap(), 0);
+
+    // At 2 points, -2/10 brings Carol exactly to zero. Bob pays 2 (5 -> 3).
+    set_balance(carol, 2).await.unwrap();
+    let res_zero =
+        rep::apply_reputation_change(pool, chat_id, bob, carol, 203, -2, "-2/10", &rep_cfg, now)
+            .await
+            .unwrap();
     assert!(matches!(
-        res_neg,
+        res_zero,
         RepChangeOutcome::Applied {
-            giver_balance: 2,
-            target_balance: -3,
-            delta: -3,
-            self_cost: 3,
-            cooldown_secs: 360,
+            giver_balance: 3,
+            target_balance: 0,
+            delta: -2,
+            self_cost: 2,
+            cooldown_secs: 240,
         }
     ));
+
+    // At 1 point, -2/10 would end at -1: rejected, Carol keeps 1 and no notice is due.
+    set_balance(carol, 1).await.unwrap();
+    let later = now + Duration::seconds(3600);
+    let res_keep = rep::apply_reputation_change(
+        pool, chat_id, alice, carol, 204, -2, "-2/10", &rep_cfg, later,
+    )
+    .await
+    .unwrap();
+    assert_eq!(res_keep, RepChangeOutcome::TargetBelowZero);
+    assert_eq!(balance(carol).await.unwrap(), Some(1));
+    assert_eq!(ledger_rows(204).await.unwrap(), 0);
+
+    // Two simultaneous -1 votes on 1 point: exactly one applies and Carol stops at zero.
+    let (first, second) = tokio::join!(
+        rep::apply_reputation_change(pool, chat_id, alice, carol, 205, -1, "-", &rep_cfg, later),
+        rep::apply_reputation_change(pool, chat_id, bob, carol, 206, -1, "-", &rep_cfg, later),
+    );
+    let outcomes = [first.unwrap(), second.unwrap()];
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|o| matches!(o, RepChangeOutcome::Applied { .. }))
+            .count(),
+        1,
+        "{outcomes:?}"
+    );
+    assert!(outcomes.contains(&RepChangeOutcome::TargetBelowZero));
+    assert_eq!(balance(carol).await.unwrap(), Some(0));
 
     let triggers = rep::edit_chat_triggers(
         pool,
@@ -762,14 +839,56 @@ async fn full_postgres_integration_suite() {
     assert!(matches!(nf_start, ChallengeStartOutcome::Started { .. }));
     let active_pairs = nofuck::load_active_participants(pool).await.unwrap();
     assert!(active_pairs.contains(&(chat_id, alice)));
-    let nf_viol = nofuck::record_violation(pool, chat_id, alice, now + Duration::seconds(3600))
-        .await
-        .unwrap()
-        .expect("active challenge must record violation");
+    let stale =
+        nofuck::record_violation(pool, chat_id, alice, now - Duration::seconds(1), None, now)
+            .await
+            .unwrap();
+    assert!(stale.is_none());
+    let same_second = DateTime::from_timestamp(now.timestamp(), 0).unwrap();
+    let nf_viol = nofuck::record_violation(
+        pool,
+        chat_id,
+        alice,
+        same_second,
+        None,
+        now + Duration::seconds(3600),
+    )
+    .await
+    .unwrap()
+    .expect("active challenge must record violation");
     assert_eq!(nf_viol.streak_secs, 3600);
     assert!(nf_viol.is_new_record);
     let active_after = nofuck::load_active_participants(pool).await.unwrap();
     assert!(!active_after.contains(&(chat_id, alice)));
+
+    // Hardcore mode: an edit made during the streak counts even for a message sent before it.
+    let restart = now + Duration::seconds(7200);
+    let older = restart - Duration::seconds(60);
+    let edit = restart + Duration::seconds(5);
+    nofuck::start_or_status(pool, chat_id, alice, restart)
+        .await
+        .unwrap();
+    let ignored = nofuck::record_violation(pool, chat_id, alice, older, Some(edit), edit)
+        .await
+        .unwrap();
+    assert!(
+        ignored.is_none(),
+        "an old message edit is ignored by default"
+    );
+    assert!(nofuck::toggle_hardcore(pool, chat_id).await.unwrap());
+    let early_edit = nofuck::record_violation(pool, chat_id, alice, older, Some(older), edit)
+        .await
+        .unwrap();
+    assert!(
+        early_edit.is_none(),
+        "an edit before the start never counts"
+    );
+    let hardcore = nofuck::record_violation(pool, chat_id, alice, older, Some(edit), edit)
+        .await
+        .unwrap()
+        .expect("hardcore mode counts an edit made during the streak");
+    assert_eq!(hardcore.streak_secs, 5);
+    assert!(!nofuck::toggle_hardcore(pool, chat_id).await.unwrap());
 
     // 7. GIF & Sticker pool + per-chat isolation on identical file_unique_id + voting
     media_pool::index_media(

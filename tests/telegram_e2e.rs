@@ -517,6 +517,10 @@ async fn admin_commands_fail_closed_and_callbacks_are_chat_bound() {
             "/qd",
             "Удалять стикеры из пака чата могут только администраторы.",
         ),
+        (
+            "/nofuck_hardcore",
+            "Переключать хардкор-режим «Без мата» могут только администраторы чата.",
+        ),
     ]
     .into_iter()
     .enumerate()
@@ -908,12 +912,15 @@ async fn multi_point_reputation_charges_the_giver_and_replaces_notices_in_its_to
         ))
         .await;
     }
-    sqlx::query("INSERT INTO rep_balances (chat_id, user_id, balance) VALUES ($1, $2, 20)")
-        .bind(GROUP)
-        .bind(VOTER)
-        .execute(ctx.pool())
-        .await
-        .unwrap();
+    sqlx::query(
+        "INSERT INTO rep_balances (chat_id, user_id, balance) VALUES ($1, $2, 20), ($1, $3, 10)",
+    )
+    .bind(GROUP)
+    .bind(VOTER)
+    .bind(TARGET)
+    .execute(ctx.pool())
+    .await
+    .unwrap();
     let read_balance = |user| {
         sqlx::query_scalar::<_, i64>(
             "SELECT balance FROM rep_balances WHERE chat_id = $1 AND user_id = $2",
@@ -923,9 +930,9 @@ async fn multi_point_reputation_charges_the_giver_and_replaces_notices_in_its_to
         .fetch_one(ctx.pool())
     };
     for (offset, (input, thread, points, giver, target)) in [
-        ("3/10", 21, 3, 17, 3),
-        ("-2/10", 22, 2, 15, 1),
-        ("-10/10", 21, 10, 5, -9),
+        ("3/10", 21, 3, 17, 13),
+        ("-2/10", 22, 2, 15, 11),
+        ("-10/10", 21, 10, 5, 1),
     ]
     .into_iter()
     .enumerate()
@@ -991,6 +998,108 @@ async fn multi_point_reputation_charges_the_giver_and_replaces_notices_in_its_to
             .bind(GROUP).execute(ctx.pool()).await.unwrap();
         ctx.mock.take_requests();
     }
+
+    // A bare number is ordinary chat text, and a vote that would take the target below zero
+    // is dropped without a notice, a charge or a cooldown.
+    for (offset, input) in ["5", "-2/10"].into_iter().enumerate() {
+        ctx.send(reply(
+            in_topic(message(GROUP, 30 + offset as i32, VOTER, input), 21),
+            in_topic(message(GROUP, 1, TARGET, "Сообщение для оценки"), 21),
+        ))
+        .await;
+        assert!(ctx.mock.requests("sendMessage").is_empty(), "{input}");
+        assert_eq!(read_balance(TARGET).await.unwrap(), 1, "{input}");
+        assert_eq!(read_balance(VOTER).await.unwrap(), 5, "{input}");
+    }
+}
+
+#[tokio::test]
+async fn successful_votes_quote_or_link_the_rated_post_without_pinging_the_voter() {
+    const GROUP: i64 = -1001234567183;
+    const TARGET: i64 = 880083;
+    const VOTER: i64 = 880084;
+    let Some(ctx) = TestContext::new(&[GROUP], &[TARGET, VOTER]).await else {
+        return;
+    };
+    let text = message(
+        GROUP,
+        101,
+        TARGET,
+        "Привет, @voter_name!\n<b>Тест</b> & текст",
+    );
+    let photo = |id| {
+        let mut msg = message(GROUP, id, TARGET, "");
+        msg.as_object_mut().unwrap().remove("text");
+        msg["photo"] =
+            json!([{"file_id": "file", "file_unique_id": "unique", "width": 100, "height": 100}]);
+        msg
+    };
+    let mut captioned = photo(102);
+    captioned["caption"] = json!("Подпись <фото>");
+    let mut sticker_post = message(GROUP, 104, TARGET, "");
+    sticker_post.as_object_mut().unwrap().remove("text");
+    sticker_post["sticker"] = sticker("rated-sticker", None);
+    for (id, mut target, input, expected) in [
+        (
+            201,
+            text,
+            "+",
+            "<blockquote>Привет, ＠voter_name!\n&lt;b&gt;Тест&lt;/b&gt; &amp; текст</blockquote>\n<a href=\"https://t.me/c/1234567183/101\">к сообщению</a>",
+        ),
+        (
+            202,
+            captioned,
+            "-",
+            "<blockquote>Подпись &lt;фото&gt;</blockquote>\n<a href=\"https://t.me/c/1234567183/102\">к сообщению</a>",
+        ),
+        (
+            203,
+            photo(103),
+            "+",
+            "<a href=\"https://t.me/c/1234567183/103\">к сообщению</a>",
+        ),
+        (
+            204,
+            sticker_post,
+            "-",
+            "<a href=\"https://t.me/c/1234567183/104\">к сообщению</a>",
+        ),
+    ] {
+        target["from"]["username"] = json!("recipient_name");
+        target["chat"]["is_forum"] = json!(true);
+        target["message_thread_id"] = json!(21);
+        target["is_topic_message"] = json!(true);
+        ctx.send(target.clone()).await;
+        if id == 202 {
+            slovobot_pro::db::rep::toggle_rating_mute(ctx.pool(), GROUP, TARGET)
+                .await
+                .unwrap();
+        }
+        sqlx::query("DELETE FROM rep_cooldowns WHERE chat_id = $1")
+            .bind(GROUP)
+            .execute(ctx.pool())
+            .await
+            .unwrap();
+        let mut vote = message(GROUP, id, VOTER, input);
+        vote["from"]["username"] = json!("voter_name");
+        vote["from"]["first_name"] = json!("Иван <А> @voter_name");
+        vote["chat"]["is_forum"] = json!(true);
+        vote["message_thread_id"] = json!(21);
+        vote["is_topic_message"] = json!(true);
+        ctx.mock.take_requests();
+        ctx.send(reply(vote, target.clone())).await;
+        let post = only_request(&ctx.mock, "sendMessage");
+        let text = post.fields["text"].as_str().unwrap();
+        assert!(text.contains("Иван &lt;А&gt;"));
+        assert!(!text.contains("@voter_name") && !text.contains("tg://user"));
+        assert_eq!(text.contains("@recipient_name"), id == 201);
+        assert_eq!(text.split_once('\n').unwrap().1, expected);
+        assert_eq!(post.fields["chat_id"], GROUP);
+        assert_eq!(post.fields["parse_mode"], "HTML");
+        assert_eq!(post.fields["link_preview_options"]["is_disabled"], true);
+        assert!(post.fields.get("reply_parameters").is_none());
+        assert_eq!(post.fields["message_thread_id"], 21);
+    }
 }
 
 #[tokio::test]
@@ -1001,7 +1110,10 @@ async fn native_reactions_apply_configured_reputation_only_once() {
     let Some(ctx) = TestContext::new(&[GROUP], &[AUTHOR, VOTER]).await else {
         return;
     };
-    let source = message(GROUP, 1, AUTHOR, "Сообщение для реакции");
+    let mut source = message(GROUP, 1, AUTHOR, "Сообщение для реакции");
+    source["chat"]["is_forum"] = json!(true);
+    source["message_thread_id"] = json!(77);
+    source["is_topic_message"] = json!(true);
     ctx.send(source.clone()).await;
     ctx.mock
         .set_response("getChatMember", member(AUTHOR, "administrator"));
@@ -1050,6 +1162,14 @@ async fn native_reactions_apply_configured_reputation_only_once() {
         .await
         .unwrap();
     let reply = only_request(&ctx.mock, "sendMessage");
+    assert!(reply.fields.get("reply_parameters").is_none());
+    assert_eq!(reply.fields["message_thread_id"], 77);
+    assert!(
+        reply.fields["text"]
+            .as_str()
+            .unwrap()
+            .ends_with("<blockquote>Сообщение для реакции</blockquote>")
+    );
     assert!(
         reply.fields["text"]
             .as_str()
@@ -1992,7 +2112,24 @@ async fn reputation_media_toxic_and_edited_nofuck() {
 
     ctx.send(alice_message(50, "/nofuck_challenge")).await;
     assert!(ctx.state.active_nofuck.contains(&(CHAT, ALICE)));
-    let clean = alice_message(51, "Добрый день");
+    ctx.mock.take_requests();
+    let now = chrono::Utc::now().timestamp();
+    let mut forwarded = alice_message(51, "блять");
+    forwarded["date"] = json!(now);
+    forwarded["forward_origin"] = json!({
+        "type": "hidden_user", "sender_user_name": "Someone", "date": now - 60
+    });
+    ctx.send(forwarded).await;
+    let mut delayed = alice_message(49, "блять");
+    delayed["date"] = json!(now - 60);
+    ctx.send(delayed.clone()).await;
+    delayed["edit_date"] = json!(now);
+    ctx.edit(delayed).await;
+    assert!(ctx.state.active_nofuck.contains(&(CHAT, ALICE)));
+    assert!(ctx.mock.requests("sendMessage").is_empty());
+
+    let mut clean = alice_message(52, "Добрый день");
+    clean["date"] = json!(now);
     ctx.send(clean.clone()).await;
     let before = ctx
         .state
@@ -2034,6 +2171,51 @@ async fn reputation_media_toxic_and_edited_nofuck() {
     .await
     .unwrap();
     assert_eq!(challenge, (false, 1));
+}
+
+#[tokio::test]
+async fn nofuck_hardcore_counts_edits_of_older_messages() {
+    const CHAT: i64 = -1008880181;
+    const ALICE: i64 = 880081;
+    const ADMIN: i64 = 880082;
+    let Some(ctx) = TestContext::new(&[CHAT], &[ALICE, ADMIN]).await else {
+        return;
+    };
+    ctx.send(message(CHAT, 1, ALICE, "Привет")).await;
+    ctx.send(message(CHAT, 2, ALICE, "/nofuck_challenge")).await;
+    assert!(ctx.state.active_nofuck.contains(&(CHAT, ALICE)));
+    let now = chrono::Utc::now().timestamp();
+    let mut older = message(CHAT, 3, ALICE, "Добрый вечер");
+    older["date"] = json!(now - 60);
+    ctx.send(older.clone()).await;
+    older["text"] = json!("блять");
+    older["edit_date"] = json!(now);
+    ctx.mock.take_requests();
+    ctx.edit(older.clone()).await;
+    assert!(
+        ctx.state.active_nofuck.contains(&(CHAT, ALICE)),
+        "an edit of an older message is ignored by default"
+    );
+    assert!(ctx.mock.requests("sendMessage").is_empty());
+
+    ctx.mock
+        .set_response("getChatMember", member(ADMIN, "administrator"));
+    ctx.send(message(CHAT, 4, ADMIN, "/nofuck_hardcore")).await;
+    assert!(
+        only_request(&ctx.mock, "sendMessage").fields["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("Хардкор-режим «Без мата» включён")
+    );
+    ctx.mock.take_requests();
+    older["edit_date"] = json!(now + 1);
+    ctx.edit(older).await;
+    assert!(!ctx.state.active_nofuck.contains(&(CHAT, ALICE)));
+    assert!(ctx.mock.requests("sendMessage").iter().any(|r| {
+        r.fields["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("нарушил условия вызова"))
+    }));
 }
 
 #[tokio::test]
