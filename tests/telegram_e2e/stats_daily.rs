@@ -612,9 +612,9 @@ async fn me_achievements_callback_owner_guard_and_summary_notified() {
     };
     use slovobot_pro::features::achievements::CATALOG_VERSION;
 
-    const GROUP: i64 = -100_880_950;
-    const OWNER: i64 = 880_950;
-    const OTHER: i64 = 880_951;
+    const GROUP: i64 = -100_977_950;
+    const OWNER: i64 = 977_950;
+    const OTHER: i64 = 977_951;
     let Some(ctx) = TestContext::new(&[GROUP], &[OWNER, OTHER]).await else {
         return;
     };
@@ -631,7 +631,7 @@ async fn me_achievements_callback_owner_guard_and_summary_notified() {
     .await
     .unwrap();
     sqlx::query(
-        "UPDATE chats SET daily_summary_enabled = TRUE, daily_summary_last_sent_date = NULL, achievement_delivery = 'summary'
+        "UPDATE chats SET daily_summary_enabled = TRUE, daily_summary_last_sent_date = CURRENT_DATE - 1, achievement_delivery = 'summary'
          WHERE chat_id = $1",
     )
     .bind(GROUP)
@@ -798,17 +798,8 @@ async fn me_achievements_callback_owner_guard_and_summary_notified() {
     .await
     .unwrap();
 
-    // HTTP 429 triggers RequestError::RetryAfter (transient -> claim released, notified_at stays NULL).
-    ctx.mock.enqueue(
-        "sendMessage",
-        429,
-        json!({
-            "ok": false,
-            "error_code": 429,
-            "description": "Too Many Requests: retry after 1",
-            "parameters": { "retry_after": 1 }
-        }),
-    );
+    // HTTP 502 non-object JSON triggers RequestError::InvalidJson (transient, not auto-retried by Throttle).
+    ctx.mock.enqueue("sendMessage", 502, json!("bad gateway"));
     let _ = run_daily_summary_tick_for_chat(&ctx.bot, &ctx.state, now, Some(GROUP)).await;
     let notified_after_fail: Option<chrono::DateTime<Utc>> = sqlx::query_scalar(
         "SELECT notified_at FROM chat_achievements
