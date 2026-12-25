@@ -987,6 +987,30 @@ async fn ingest_message(
     .await
 }
 
+/// A reply counts toward `is_reply` only when it targets a real message: inside a forum
+/// topic Telegram points replies at the topic root implicitly, and that pointer is not
+/// a real reply to another message.
+fn is_non_topic_reply(
+    is_topic_message: bool,
+    thread_id: Option<i32>,
+    reply_to_message_id: Option<i32>,
+) -> bool {
+    reply_to_message_id.is_some_and(|rid| !(is_topic_message && thread_id == Some(rid)))
+}
+
+/// Word tokens feed `word_stats` and `chat_word_stats`, so they are kept only while
+/// text archiving is on; the numeric counters in `CounterIncrement` stay intact either way.
+fn select_analytics_tokens(
+    should_archive_text: bool,
+    tokens: std::collections::BTreeMap<String, i64>,
+) -> std::collections::BTreeMap<String, i64> {
+    if should_archive_text {
+        tokens
+    } else {
+        std::collections::BTreeMap::new()
+    }
+}
+
 async fn persist_message(
     msg: &Message,
     text: Option<&str>,
@@ -1185,12 +1209,16 @@ async fn persist_message(
             emoji_count,
             is_command,
             media_type: media_type.to_owned(),
-            is_reply: msg.reply_to_message().is_some(),
+            is_reply: is_non_topic_reply(
+                msg.is_topic_message,
+                msg.thread_id.map(|t| t.0.0),
+                msg.reply_to_message().map(|r| r.id.0),
+            ),
             is_forward: false,
             swear_count,
             swear_tracked_words,
         };
-        (tokens, inc)
+        (select_analytics_tokens(should_archive_text, tokens), inc)
     } else {
         (
             std::collections::BTreeMap::new(),
@@ -1268,11 +1296,14 @@ async fn persist_message(
     Ok(modules)
 }
 
-#[cfg(feature = "fun")]
 #[cfg(test)]
 mod tests {
+    use super::is_non_topic_reply;
+    #[cfg(feature = "fun")]
     use super::media_rating_status;
+    use super::select_analytics_tokens;
 
+    #[cfg(feature = "fun")]
     #[test]
     fn media_rating_uses_the_gender_of_the_media() {
         for (pool_kind, status, expected) in [
@@ -1285,5 +1316,27 @@ mod tests {
         ] {
             assert_eq!(media_rating_status(pool_kind, status), expected);
         }
+    }
+
+    #[test]
+    fn is_non_topic_reply_skips_implicit_topic_root_pointers() {
+        // ordinary reply in a chat without topics
+        assert!(is_non_topic_reply(false, None, Some(42)));
+        // reply inside a topic pointing at another message
+        assert!(is_non_topic_reply(true, Some(10), Some(11)));
+        // reply inside a topic pointing at the topic root (implicit pointer)
+        assert!(!is_non_topic_reply(true, Some(10), Some(10)));
+        // no reply at all
+        assert!(!is_non_topic_reply(false, None, None));
+        // topic flag set but thread unknown still counts a real reply
+        assert!(is_non_topic_reply(true, None, Some(10)));
+    }
+
+    #[test]
+    fn select_analytics_tokens_drops_words_when_texts_are_not_archived() {
+        let tokens: std::collections::BTreeMap<String, i64> =
+            std::collections::BTreeMap::from([("привет".to_owned(), 2i64), ("мир".to_owned(), 1)]);
+        assert_eq!(select_analytics_tokens(true, tokens.clone()), tokens);
+        assert!(select_analytics_tokens(false, tokens).is_empty());
     }
 }

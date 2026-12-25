@@ -66,7 +66,7 @@ pub async fn handle_callback_query(
                 .await;
             } else if !matches!(
                 prefix,
-                "cfg" | "cfg_th" | "del" | "fm" | "h1" | "hrun" | "qpack" | "qset" | "sh"
+                "cfg" | "cfg_th" | "del" | "fm" | "fgm" | "h1" | "hrun" | "qpack" | "qset" | "sh"
             ) && !data.starts_with("dg:badges:")
             {
                 let _ =
@@ -85,6 +85,7 @@ pub async fn handle_callback_query(
                     let _ = dm_settings::handle_dm_forget_me_callback(&bot, &state, &q).await?;
                     Ok(())
                 }
+                "fgm" => commands::handle_group_forget_me_callback(&bot, &state, &q).await,
                 "h1" => modules::handle_help_callback(&bot, &state, &q).await,
                 "hrun" => commands::handle_help_launcher_callback(&bot, &state, &q).await,
                 "sh" => crate::bot::telegram::handle_share_callback(&bot, &state, &q).await,

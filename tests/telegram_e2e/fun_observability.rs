@@ -864,7 +864,10 @@ async fn v1_3_0_pardon_privacy_pii_and_forum_cooldown_e2e() {
         .unwrap()
         .expect("bob stats recorded in stats-only mode");
     assert_eq!(bob_words.user_messages, 1);
-    assert!(bob_words.top_words.iter().any(|w| w.word == "секретное"));
+    assert!(
+        bob_words.top_words.is_empty(),
+        "archive off must not store words in word_stats"
+    );
 
     // 4. Re-enable archive, test /forget_me redacts only caller's texts.
     ctx.send(message(GROUP, 8, ADMIN, "/privacy archive on"))
@@ -873,12 +876,47 @@ async fn v1_3_0_pardon_privacy_pii_and_forum_cooldown_e2e() {
     ctx.send(message(GROUP, 10, BOB, "текст боба")).await;
     ctx.mock.take_requests();
     ctx.send(message(GROUP, 11, ALICE, "/forget_me")).await;
+    let confirm = only_request(&ctx.mock, "sendMessage");
     assert!(
-        only_request(&ctx.mock, "sendMessage").fields["text"]
-            .as_str()
-            .unwrap()
-            .contains("удалены")
+        confirm.fields["reply_markup"]
+            .to_string()
+            .contains(&format!("fgm:do:{ALICE}"))
     );
+    // Another member cannot confirm Alice's deletion.
+    ctx.mock.take_requests();
+    ctx.callback(
+        "fgm_other",
+        BOB,
+        &format!("fgm:do:{ALICE}"),
+        message(GROUP, 12, BOT_ID, "Confirm"),
+    )
+    .await;
+    let alice_before_confirm: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM messages WHERE chat_id = $1 AND user_id = $2 AND text IS NOT NULL",
+    )
+    .bind(GROUP)
+    .bind(ALICE)
+    .fetch_one(ctx.pool())
+    .await
+    .unwrap();
+    assert!(alice_before_confirm > 0);
+
+    ctx.mock.take_requests();
+    ctx.mock
+        .set_response("editMessageText", message(GROUP, 12, BOT_ID, "Done"));
+    ctx.callback(
+        "fgm_alice",
+        ALICE,
+        &format!("fgm:do:{ALICE}"),
+        message(GROUP, 12, BOT_ID, "Confirm"),
+    )
+    .await;
+    let done_text = only_request(&ctx.mock, "editMessageText").fields["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(done_text.contains("удалены"));
+    assert!(!done_text.contains("обработано записей"));
     let alice_remaining: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM messages WHERE chat_id = $1 AND user_id = $2 AND text IS NOT NULL",
     )
@@ -950,6 +988,7 @@ async fn v1_3_0_pardon_privacy_pii_and_forum_cooldown_e2e() {
         texts_after_leave, 0,
         "delete_on_leave must redact all texts"
     );
+    ctx.state.shutdown.cancel();
 }
 
 #[tokio::test]

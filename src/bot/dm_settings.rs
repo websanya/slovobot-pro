@@ -314,6 +314,21 @@ impl PendingAuditState {
     }
 }
 
+/// Разбирает диплинк `?start=cfg_<chat_id>[_<section>]` (chat_id только отрицательный).
+pub fn parse_settings_deep_link(arg: &str) -> Option<(i64, Option<&str>)> {
+    let rest = arg.strip_prefix("cfg_")?;
+    let (raw_id, section) = match rest.split_once('_') {
+        Some((id, section)) => (id, Some(section)),
+        None => (rest, None),
+    };
+    let chat_id = raw_id.parse::<i64>().ok()?;
+    if chat_id >= 0 {
+        return None;
+    }
+    let section = section.filter(|raw| Section::from_raw(raw).is_some());
+    Some((chat_id, section))
+}
+
 /// Открывает панель настроек в личке: конкретный чат (`?start=cfg_<chat_id>`)
 /// или выбор чата, где пользователь администратор (`/settings`).
 pub async fn handle_dm_settings_entry(
@@ -321,6 +336,18 @@ pub async fn handle_dm_settings_entry(
     state: &AppState,
     msg: &Message,
     target_chat_id: Option<i64>,
+) -> AppResult<()> {
+    handle_dm_settings_entry_with_section(bot, state, msg, target_chat_id, None).await
+}
+
+/// Как [`handle_dm_settings_entry`], но при валидной секции сразу открывает ее экран.
+/// Права проверяются до открытия любой секции (fail-closed).
+pub async fn handle_dm_settings_entry_with_section(
+    bot: &AppBot,
+    state: &AppState,
+    msg: &Message,
+    target_chat_id: Option<i64>,
+    section_raw: Option<&str>,
 ) -> AppResult<()> {
     let Some(user) = msg.from.as_ref() else {
         return Ok(());
@@ -350,8 +377,27 @@ pub async fn handle_dm_settings_entry(
         return Ok(());
     }
 
+    let section = section_raw
+        .and_then(Section::from_raw)
+        .unwrap_or(Section::Home);
     let view = load_panel_view(bot, state, chat_id).await?;
-    let (text, markup) = render_home(chat_id, &view);
+    let (text, markup) = match section {
+        Section::Mods => render_mods(chat_id, &view),
+        Section::Priv => render_priv(chat_id, &view),
+        Section::Clean => render_clean(chat_id, &view),
+        Section::Social => render_social(chat_id, &view),
+        #[cfg(feature = "quotes")]
+        Section::Quotes => {
+            let settings = quotes::get_or_default_settings(
+                state.db.pool(),
+                chat_id,
+                state.cfg.quotes.default_scale,
+            )
+            .await?;
+            render_quotes(chat_id, &settings)
+        }
+        Section::Home | Section::Done => render_home(chat_id, &view),
+    };
     bot.send_message(msg.chat.id, text)
         .parse_mode(ParseMode::Html)
         .reply_markup(markup)
@@ -1041,6 +1087,72 @@ async fn handle_quotes_action(
     Ok(true)
 }
 
+/// Экран подтверждения удаления сохраненных текстов (двухшаговый `/forget_me`).
+fn render_forget_me_confirm(target: &str, title: Option<&str>) -> (String, InlineKeyboardMarkup) {
+    let scope = if target == "all" {
+        String::from("во всех общих группах")
+    } else {
+        match title {
+            Some(title) => format!("в чате «{}»", escape_html(title)),
+            None => String::from("в выбранном чате"),
+        }
+    };
+    let text = format!(
+        "🔒 <b>Подтвердите удаление сохраненных текстов</b>\n\n\
+         Стираются прошлые сохраненные тексты сообщений и дневные сводки {scope}.\n\n\
+         Числовые счетчики статистики, счетчики слов и уже созданные стикеры-цитаты остаются. \
+         Новые сообщения продолжат сохраняться, пока в чате включена архивация текстов."
+    );
+    let rows = vec![
+        vec![InlineKeyboardButton::callback(
+            "✅ Подтвердить удаление",
+            format!("{FORGET_ME_PREFIX}do:{target}"),
+        )],
+        vec![
+            InlineKeyboardButton::callback("↩️ Назад", format!("{FORGET_ME_PREFIX}back")),
+            InlineKeyboardButton::callback("❌ Отмена", format!("{FORGET_ME_PREFIX}cancel")),
+        ],
+    ];
+    (text, InlineKeyboardMarkup::new(rows))
+}
+
+/// Собирает экран выбора чатов для `/forget_me` в ЛС; None = нет общих групп.
+async fn build_forget_me_picker(
+    bot: &AppBot,
+    state: &AppState,
+    user_id: i64,
+) -> AppResult<Option<(String, InlineKeyboardMarkup)>> {
+    let chat_ids = sqlx::query_scalar::<_, i64>(SELECT_USER_GROUP_CHATS_SQL)
+        .bind(user_id)
+        .fetch_all(state.db.pool())
+        .await?;
+    if chat_ids.is_empty() {
+        return Ok(None);
+    }
+    let mut rows = Vec::with_capacity(chat_ids.len() + 2);
+    for chat_id in chat_ids {
+        let title = chat_title(bot, state, chat_id).await;
+        rows.push(vec![InlineKeyboardButton::callback(
+            format!("🗑 {title}"),
+            format!("{FORGET_ME_PREFIX}ask:{chat_id}"),
+        )]);
+    }
+    rows.push(vec![InlineKeyboardButton::callback(
+        "🗑 Удалить тексты во всех чатах",
+        format!("{FORGET_ME_PREFIX}ask:all"),
+    )]);
+    rows.push(vec![InlineKeyboardButton::callback(
+        "❌ Отмена",
+        format!("{FORGET_ME_PREFIX}cancel"),
+    )]);
+    let text = String::from(
+        "🔒 <b>Удаление сохраненных текстов</b>\n\n\
+         Выберите чат, в котором нужно удалить ваши сохраненные тексты сообщений.\n\
+         Счетчики статистики и уже созданные стикеры сохранятся.",
+    );
+    Ok(Some((text, InlineKeyboardMarkup::new(rows))))
+}
+
 /// Открывает выбор чатов в ЛС для команды `/forget_me`.
 pub async fn handle_dm_forget_me_entry(
     bot: &AppBot,
@@ -1050,11 +1162,7 @@ pub async fn handle_dm_forget_me_entry(
     let Some(user) = msg.from.as_ref() else {
         return Ok(());
     };
-    let chat_ids = sqlx::query_scalar::<_, i64>(SELECT_USER_GROUP_CHATS_SQL)
-        .bind(user.id.0 as i64)
-        .fetch_all(state.db.pool())
-        .await?;
-    if chat_ids.is_empty() {
+    let Some((text, markup)) = build_forget_me_picker(bot, state, user.id.0 as i64).await? else {
         bot.send_message(
             msg.chat.id,
             "Пока нет общих групп с сохраненной активностью.\n\nВы также можете выполнить /forget_me прямо внутри любой группы.",
@@ -1064,38 +1172,84 @@ pub async fn handle_dm_forget_me_entry(
         .await
         .inspect_err(|err| state.metrics.record_telegram_error(err))?;
         return Ok(());
-    }
-    let mut rows = Vec::with_capacity(chat_ids.len() + 2);
-    for chat_id in chat_ids {
-        let title = chat_title(bot, state, chat_id).await;
-        rows.push(vec![InlineKeyboardButton::callback(
-            format!("🗑 {title}"),
-            format!("{FORGET_ME_PREFIX}{chat_id}"),
-        )]);
-    }
-    rows.push(vec![InlineKeyboardButton::callback(
-        "🗑 Удалить тексты во всех чатах",
-        format!("{FORGET_ME_PREFIX}all"),
-    )]);
-    rows.push(vec![InlineKeyboardButton::callback(
-        "❌ Отмена",
-        format!("{FORGET_ME_PREFIX}cancel"),
-    )]);
-    bot.send_message(
-        msg.chat.id,
-        "🔒 <b>Удаление сохраненных текстов</b>\n\n\
-         Выберите чат, в котором нужно удалить ваши сохраненные тексты сообщений.\n\
-         Счетчики статистики и уже созданные стикеры сохранятся.",
-    )
-    .parse_mode(ParseMode::Html)
-    .reply_markup(InlineKeyboardMarkup::new(rows))
-    .link_preview_options(no_preview())
-    .await
-    .inspect_err(|err| state.metrics.record_telegram_error(err))?;
+    };
+    bot.send_message(msg.chat.id, text)
+        .parse_mode(ParseMode::Html)
+        .reply_markup(markup)
+        .link_preview_options(no_preview())
+        .await
+        .inspect_err(|err| state.metrics.record_telegram_error(err))?;
     Ok(())
 }
 
-/// Обрабатывает callback `fm:<chat_id|all|cancel>` из DM `/forget_me`.
+/// Проверяет, есть ли у пользователя групповая активность в этом чате.
+async fn user_has_group_activity(
+    pool: &sqlx::PgPool,
+    chat_id: i64,
+    user_id: i64,
+) -> AppResult<bool> {
+    let has_activity = sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM user_chat_counters WHERE chat_id = $1 AND user_id = $2) \
+         OR EXISTS(SELECT 1 FROM messages WHERE chat_id = $1 AND user_id = $2)",
+    )
+    .bind(chat_id)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await?;
+    Ok(has_activity)
+}
+
+/// Экран подтверждения для цели `all` или `<chat_id>` (с названием чата).
+async fn render_forget_me_confirm_target(
+    bot: &AppBot,
+    state: &AppState,
+    target: &str,
+) -> AppResult<(String, InlineKeyboardMarkup)> {
+    if target == "all" {
+        return Ok(render_forget_me_confirm("all", None));
+    }
+    let Ok(chat_id) = target.parse::<i64>() else {
+        return Ok(render_forget_me_confirm(target, None));
+    };
+    if chat_id >= 0 {
+        return Ok(render_forget_me_confirm(target, None));
+    }
+    let title = chat_title(bot, state, chat_id).await;
+    Ok(render_forget_me_confirm(target, Some(&title)))
+}
+
+/// Выполняет удаление по цели `do:<target>`; None = невалидная цель.
+async fn run_forget_me_target(
+    bot: &AppBot,
+    state: &AppState,
+    uid: i64,
+    target: &str,
+) -> AppResult<Option<String>> {
+    if target == "all" {
+        let cleared = archive::redact_user_texts_in_all_groups(state.db.pool(), uid).await?;
+        return Ok(Some(format!(
+            "✅ Готово: прошлые сохраненные тексты удалены во всех общих группах (обработано записей: <b>{cleared}</b>).\n\n\
+             Числовые счетчики статистики, счетчики слов и уже созданные стикеры-цитаты сохранены. \
+             Новые сообщения продолжат сохраняться, пока в чате включена архивация текстов."
+        )));
+    }
+    let Ok(chat_id) = target.parse::<i64>() else {
+        return Ok(None);
+    };
+    if chat_id >= 0 {
+        return Ok(None);
+    }
+    let cleared = archive::redact_user_texts_in_chat(state.db.pool(), chat_id, uid).await?;
+    let raw_title = chat_title(bot, state, chat_id).await;
+    let title = escape_html(&raw_title);
+    Ok(Some(format!(
+        "✅ Готово: прошлые сохраненные тексты в чате «{title}» удалены (обработано записей: <b>{cleared}</b>).\n\n\
+         Числовые счетчики статистики, счетчики слов и уже созданные стикеры-цитаты сохранены. \
+         Новые сообщения продолжат сохраняться, пока в чате включена архивация текстов."
+    )))
+}
+
+/// Обрабатывает callback `fm:<ask|do|back|cancel|<legacy target>>` из DM `/forget_me`.
 pub async fn handle_dm_forget_me_callback(
     bot: &AppBot,
     state: &AppState,
@@ -1115,32 +1269,106 @@ pub async fn handle_dm_forget_me_callback(
         return Ok(true);
     }
     let uid = q.from.id.0 as i64;
-    let reply = match target {
-        "cancel" => String::from("Удаление текстов отменено."),
-        "all" => {
-            let cleared = archive::redact_user_texts_in_all_groups(state.db.pool(), uid).await?;
-            format!(
-                "✅ Ваши сохраненные тексты удалены во всех общих группах (обработано записей: <b>{cleared}</b>)."
-            )
-        }
-        raw => match raw.parse::<i64>() {
-            Ok(chat_id) if chat_id < 0 => {
-                let cleared =
-                    archive::redact_user_texts_in_chat(state.db.pool(), chat_id, uid).await?;
-                let raw_title = chat_title(bot, state, chat_id).await;
-                let title = escape_html(&raw_title);
-                format!(
-                    "✅ Ваши сохраненные тексты в чате «{title}» удалены (обработано записей: <b>{cleared}</b>)."
-                )
+    if target == "cancel" {
+        edit_panel(
+            bot,
+            state,
+            msg,
+            String::from("Удаление текстов отменено."),
+            InlineKeyboardMarkup::default(),
+        )
+        .await;
+        toast(bot, state, q, "Готово").await;
+        return Ok(true);
+    }
+    if target == "back" {
+        match build_forget_me_picker(bot, state, uid).await? {
+            Some((text, markup)) => {
+                edit_panel(bot, state, msg, text, markup).await;
             }
-            _ => {
-                stale_panel_alert(bot, state, q).await;
+            None => {
+                edit_panel(
+                    bot,
+                    state,
+                    msg,
+                    String::from(
+                        "Пока нет общих групп с сохраненной активностью.\n\nВы также можете выполнить /forget_me прямо внутри любой группы.",
+                    ),
+                    InlineKeyboardMarkup::default(),
+                )
+                .await;
+            }
+        }
+        let _ = bot.answer_callback_query(q.id.clone()).await;
+        return Ok(true);
+    }
+    if let Some(ask_target) = target.strip_prefix("ask:") {
+        let valid = ask_target == "all" || ask_target.parse::<i64>().is_ok_and(|c| c < 0);
+        if !valid {
+            stale_panel_alert(bot, state, q).await;
+            return Ok(true);
+        }
+        if let Ok(chat_id) = ask_target.parse::<i64>()
+            && !user_has_group_activity(state.db.pool(), chat_id, uid).await?
+        {
+            stale_panel_alert(bot, state, q).await;
+            return Ok(true);
+        }
+        let (text, markup) = render_forget_me_confirm_target(bot, state, ask_target).await?;
+        edit_panel(bot, state, msg, text, markup).await;
+        let _ = bot.answer_callback_query(q.id.clone()).await;
+        return Ok(true);
+    }
+    if let Some(do_target) = target.strip_prefix("do:") {
+        if let Ok(chat_id) = do_target.parse::<i64>()
+            && !user_has_group_activity(state.db.pool(), chat_id, uid).await?
+        {
+            stale_panel_alert(bot, state, q).await;
+            return Ok(true);
+        }
+        let reply = match run_forget_me_target(bot, state, uid, do_target).await {
+            Ok(reply) => reply,
+            Err(err) => {
+                tracing::warn!(
+                    user_id = uid,
+                    target = do_target,
+                    error = %err,
+                    "dm forget_me redaction failed"
+                );
+                alert(
+                    bot,
+                    state,
+                    q,
+                    "Не удалось удалить тексты, попробуйте еще раз.",
+                )
+                .await;
                 return Ok(true);
             }
-        },
-    };
-    edit_panel(bot, state, msg, reply, InlineKeyboardMarkup::default()).await;
-    toast(bot, state, q, "Готово").await;
+        };
+        let Some(reply) = reply else {
+            stale_panel_alert(bot, state, q).await;
+            return Ok(true);
+        };
+        edit_panel(bot, state, msg, reply, InlineKeyboardMarkup::default()).await;
+        toast(bot, state, q, "Готово").await;
+        return Ok(true);
+    }
+    // Старые кнопки панелей в ЛС: только экран подтверждения, удаление в 1 клик запрещено.
+    let is_legacy_all = target == "all";
+    let is_legacy_chat = target.parse::<i64>().is_ok_and(|chat_id| chat_id < 0);
+    if is_legacy_all || is_legacy_chat {
+        if let Ok(chat_id) = target.parse::<i64>()
+            && !user_has_group_activity(state.db.pool(), chat_id, uid).await?
+        {
+            stale_panel_alert(bot, state, q).await;
+            return Ok(true);
+        }
+        let (text, markup) = render_forget_me_confirm_target(bot, state, target).await?;
+        edit_panel(bot, state, msg, text, markup).await;
+        let _ = bot.answer_callback_query(q.id.clone()).await;
+        return Ok(true);
+    }
+    stale_panel_alert(bot, state, q).await;
     Ok(true)
 }
 
@@ -2175,5 +2403,34 @@ mod tests {
             assert_eq!(next_step(AUTODRAW_HOURS, 10), 9);
             assert_eq!(next_step(TIMEZONES, "Asia/Almaty"), "Europe/Moscow");
         }
+    }
+
+    #[test]
+    fn parse_settings_deep_link_extracts_negative_chat_and_section() {
+        assert_eq!(
+            parse_settings_deep_link("cfg_-1001234567890"),
+            Some((-1001234567890, None))
+        );
+        assert_eq!(
+            parse_settings_deep_link("cfg_-1001234567890_mods"),
+            Some((-1001234567890, Some("mods")))
+        );
+        assert_eq!(
+            parse_settings_deep_link("cfg_-1001234567890_priv"),
+            Some((-1001234567890, Some("priv")))
+        );
+        assert_eq!(parse_settings_deep_link("cfg_123"), None);
+        assert_eq!(parse_settings_deep_link("cfg_abc"), None);
+        assert_eq!(parse_settings_deep_link("foo"), None);
+        assert_eq!(parse_settings_deep_link("cfg_-0"), None);
+        assert_eq!(parse_settings_deep_link("cfg_--5"), None);
+        assert_eq!(
+            parse_settings_deep_link("cfg_-1001234567890_unknown"),
+            Some((-1001234567890, None))
+        );
+        assert_eq!(
+            parse_settings_deep_link("cfg_-1001234567890_"),
+            Some((-1001234567890, None))
+        );
     }
 }

@@ -422,19 +422,26 @@ pub async fn run_daily_autodraw_tick(
             if !due {
                 continue;
             }
-            match crate::bot::handlers::daily_games::run_scheduled_daily_roll(
+            match crate::bot::handlers::daily_games::run_scheduled_daily_roll_outcome(
                 bot, state, cid, tid, kind, now,
             )
             .await
             {
-                Ok(true) => {
+                Ok(crate::bot::handlers::daily_games::ScheduledRollOutcome::Published) => {
                     sent += 1;
                     state
                         .metrics
                         .bot_autodraw_sent_total
                         .fetch_add(1, Ordering::Relaxed);
                 }
-                Ok(false) => {}
+                Ok(crate::bot::handlers::daily_games::ScheduledRollOutcome::TransientError) => {
+                    warn!(
+                        chat_id = chat.chat_id,
+                        game_kind = kind.as_db(),
+                        "scheduled daily autodraw deferred due to transient error"
+                    );
+                }
+                Ok(_) => {}
                 Err(err) => {
                     warn!(
                         chat_id = chat.chat_id,
