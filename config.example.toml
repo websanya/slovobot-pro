@@ -145,6 +145,18 @@ dm_forward_debounce_ms = 650
 default_scale = 2.0
 # Render concurrency limit
 max_render_workers = 2
+# Role/tag badge colors in quote bubbles (#RRGGBB or #RRGGBBAA).
+# Per-role defaults for owner/admin/member tags, plus an optional custom palette
+# looked up by the raw Telegram tag color key/id (e.g. "red", "3", "green", or a
+# direct #RRGGBB literal). Built-in keys: "0"/red, "1"/orange, "2"/violet/purple,
+# "3"/green, "4"/cyan, "5"/blue, "6"/pink, "gray"/"grey"/"neutral".
+# [quotes.badges]
+# owner = { text = "#D0B6FFF5", bg = "#9B6CFF2C" }
+# admin = { text = "#86EBADF5", bg = "#44C47C2A" }
+# member = { text = "#BEC4D0E8", bg = "#FFFFFF1A" }
+# [quotes.badges.colors]
+# red = { text = "#FF8A80F5", bg = "#FF52522A" }
+# green = { text = "#A5D6A7F5", bg = "#66BB6A2A" }
 
 [analytics]
 # Minimum word length (in Unicode characters) for /top and lexicon counting

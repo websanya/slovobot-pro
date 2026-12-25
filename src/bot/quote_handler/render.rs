@@ -13,7 +13,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use crate::bot::commands::{QuoteFlagOutput, parse_quote_flags};
 use crate::bot::telegram::{
-    convert_message_entities, delete_button_markup, download_file_bytes,
+    ResolvedRoleBadge, convert_message_entities, delete_button_markup, download_file_bytes,
     download_file_bytes_limited, extract_forward_json, extract_media_info, extract_quote_entities,
     extract_special_card, extract_sticker_meta_json, is_forum_chat, is_group_chat,
     lookup_command_owner, record_bot_message_owner, record_bot_message_trigger, resolve_role_badge,
@@ -30,9 +30,9 @@ use crate::render::assets::{
     decode_quote_attachment_with_metrics,
 };
 use crate::render::{
-    PartialQuoteMode, QuoteBubbleInput, QuoteBubbleStyle, QuoteEntity, QuoteEntityKind,
-    QuoteMediaKind, QuoteOutputFormat, QuoteRenderJob, QuoteReplyPreview, QuoteSpecialCard,
-    QuoteStatusEmoji, QuotedFragment,
+    PartialQuoteMode, QuoteBadgeRole, QuoteBubbleInput, QuoteBubbleStyle, QuoteEntity,
+    QuoteEntityKind, QuoteMediaKind, QuoteOutputFormat, QuoteRenderJob, QuoteReplyPreview,
+    QuoteRoleBadge, QuoteSpecialCard, QuoteStatusEmoji, QuotedFragment,
 };
 
 pub(super) const QUOTE_BUSY: &str = "Бот уже готовит цитаты. Попробуйте через несколько секунд.";
@@ -872,7 +872,7 @@ pub(super) async fn hydrate_bubbles_with_avatars(
     };
 
     let roles_fut = async {
-        let fetched: Vec<((i64, i64), Option<String>)> =
+        let fetched: Vec<((i64, i64), Option<ResolvedRoleBadge>)> =
             stream::iter(role_targets)
                 .map(|(cid, uid)| async move {
                     ((cid, uid), resolve_role_badge(bot, pool, cid, uid).await)
@@ -953,6 +953,20 @@ pub(super) async fn hydrate_bubbles_with_avatars(
         {
             msg.user_id
                 .and_then(|uid| roles_map.get(&(msg.chat_id, uid)).cloned())
+                .map(|resolved| {
+                    let (text_rgba, bg_rgba) = state
+                        .cfg
+                        .quotes
+                        .badges
+                        .resolve_colors(resolved.role.as_db(), resolved.color_key.as_deref());
+                    QuoteRoleBadge {
+                        text: resolved.text,
+                        role: QuoteBadgeRole::from_db(resolved.role.as_db())
+                            .unwrap_or(QuoteBadgeRole::Member),
+                        text_rgba,
+                        bg_rgba,
+                    }
+                })
         } else {
             None
         };

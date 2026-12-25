@@ -357,13 +357,96 @@ async fn quote_shows_member_tag_of_regular_user() {
     );
     ctx.drain().await;
     ctx.mock.take_requests();
-    ctx.send(reply(message(GROUP, 6, USER, "/q"), original))
+    ctx.send(reply(message(GROUP, 6, USER, "/q"), original.clone()))
         .await;
     ctx.drain().await;
     assert_eq!(
         sent_quote_sticker(&ctx.mock, GROUP),
         without_tag,
         "removed tag must disappear from the next quote"
+    );
+    ctx.mock.take_requests();
+
+    // Verify raw tag_color from getChatMember is persisted and changes rendered pixels,
+    // and that restricted members with is_member=false have their tag cleared.
+    sqlx::query("UPDATE chat_members SET admin_checked_at = NULL WHERE chat_id = $1")
+        .bind(GROUP)
+        .execute(ctx.pool())
+        .await
+        .unwrap();
+    let mut colored = member(USER, "member");
+    colored["tag"] = json!(tag);
+    colored["tag_color"] = json!("#FF6B6B");
+    ctx.mock.set_response("getChatMember", colored);
+    ctx.send(reply(message(GROUP, 7, USER, "/q"), original.clone()))
+        .await;
+    ctx.drain().await;
+    let colored_sticker = sent_quote_sticker(&ctx.mock, GROUP);
+    assert_ne!(
+        colored_sticker, with_tag,
+        "tag_color must change sticker pixels"
+    );
+    let cached_meta: (bool, Option<String>, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT is_tg_admin, tg_admin_title, tg_member_role, tg_badge_color \
+         FROM chat_members WHERE chat_id = $1 AND user_id = $2",
+    )
+    .bind(GROUP)
+    .bind(USER)
+    .fetch_one(ctx.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        cached_meta,
+        (
+            false,
+            Some(tag.to_owned()),
+            Some("member".to_owned()),
+            Some("#FF6B6B".to_owned())
+        )
+    );
+    ctx.mock.take_requests();
+
+    // Cached color must render identically without calling Telegram again.
+    ctx.send(reply(message(GROUP, 8, USER, "/q"), original.clone()))
+        .await;
+    ctx.drain().await;
+    assert!(ctx.mock.requests("getChatMember").is_empty());
+    assert_eq!(sent_quote_sticker(&ctx.mock, GROUP), colored_sticker);
+    ctx.mock.take_requests();
+
+    // A restricted user who left (is_member=false) must lose the tag in new quotes.
+    sqlx::query("UPDATE chat_members SET admin_checked_at = NULL WHERE chat_id = $1")
+        .bind(GROUP)
+        .execute(ctx.pool())
+        .await
+        .unwrap();
+    let mut left_restricted = member(USER, "restricted");
+    left_restricted["is_member"] = json!(false);
+    left_restricted["tag"] = json!(tag);
+    left_restricted["can_send_messages"] = json!(false);
+    left_restricted["can_send_audios"] = json!(false);
+    left_restricted["can_send_documents"] = json!(false);
+    left_restricted["can_send_photos"] = json!(false);
+    left_restricted["can_send_videos"] = json!(false);
+    left_restricted["can_send_video_notes"] = json!(false);
+    left_restricted["can_send_voice_notes"] = json!(false);
+    left_restricted["can_send_polls"] = json!(false);
+    left_restricted["can_send_other_messages"] = json!(false);
+    left_restricted["can_add_web_page_previews"] = json!(false);
+    left_restricted["can_react_to_messages"] = json!(false);
+    left_restricted["can_change_info"] = json!(false);
+    left_restricted["can_invite_users"] = json!(false);
+    left_restricted["can_pin_messages"] = json!(false);
+    left_restricted["can_manage_topics"] = json!(false);
+    left_restricted["until_date"] = json!(0);
+    ctx.mock.set_response("getChatMember", left_restricted);
+    ctx.send(reply(message(GROUP, 9, USER, "/q"), original))
+        .await;
+    ctx.drain().await;
+    assert_eq!(
+        sent_quote_sticker(&ctx.mock, GROUP),
+        without_tag,
+        "left restricted user must not keep old tag in new quotes"
     );
 }
 

@@ -491,7 +491,7 @@ fn extract_media_info_handles_stickers_and_animations() {
 
 #[test]
 fn role_badge_uses_admin_title_or_member_tag() {
-    let badge = |status: &str, extra: serde_json::Value| {
+    let badge = |status: &str, extra: serde_json::Value, raw_color: Option<&str>| {
         let mut raw = serde_json::json!({
             "status": status,
             "user": {"id": 1, "is_bot": false, "first_name": "Tester"},
@@ -502,21 +502,110 @@ fn role_badge_uses_admin_title_or_member_tag() {
         raw.as_object_mut()
             .unwrap()
             .extend(extra.as_object().unwrap().clone());
-        role_badge(&serde_json::from_value(raw).unwrap())
+        role_badge(
+            &serde_json::from_value(raw).unwrap(),
+            raw_color.map(str::to_owned),
+        )
     };
     let title = serde_json::json!({"custom_title": "главный"});
     let none = serde_json::json!({});
 
-    assert_eq!(badge("creator", title.clone()).as_deref(), Some("главный"));
-    assert_eq!(badge("creator", none.clone()).as_deref(), Some("владелец"));
-    assert_eq!(badge("administrator", title).as_deref(), Some("главный"));
     assert_eq!(
-        badge("administrator", none.clone()).as_deref(),
-        Some("админ")
+        badge("creator", title.clone(), None),
+        Some(ResolvedRoleBadge {
+            text: "главный".to_owned(),
+            role: MemberBadgeRole::Owner,
+            color_key: None,
+        })
     );
     assert_eq!(
-        badge("member", serde_json::json!({"tag": "Хранитель мемов"})).as_deref(),
-        Some("Хранитель мемов")
+        badge("creator", none.clone(), None),
+        Some(ResolvedRoleBadge {
+            text: "владелец".to_owned(),
+            role: MemberBadgeRole::Owner,
+            color_key: None,
+        })
     );
-    assert_eq!(badge("member", none), None);
+    assert_eq!(
+        badge("administrator", title, Some("green")),
+        Some(ResolvedRoleBadge {
+            text: "главный".to_owned(),
+            role: MemberBadgeRole::Admin,
+            color_key: Some("green".to_owned()),
+        })
+    );
+    assert_eq!(
+        badge("administrator", none.clone(), None),
+        Some(ResolvedRoleBadge {
+            text: "админ".to_owned(),
+            role: MemberBadgeRole::Admin,
+            color_key: None,
+        })
+    );
+    assert_eq!(
+        badge(
+            "member",
+            serde_json::json!({"tag": "Хранитель мемов"}),
+            None
+        ),
+        Some(ResolvedRoleBadge {
+            text: "Хранитель мемов".to_owned(),
+            role: MemberBadgeRole::Member,
+            color_key: None,
+        })
+    );
+    assert_eq!(badge("member", none, None), None);
+
+    let restricted = |is_member: bool| {
+        serde_json::json!({
+            "is_member": is_member,
+            "tag": "Ограничен",
+            "can_send_messages": false,
+            "can_send_audios": false,
+            "can_send_documents": false,
+            "can_send_photos": false,
+            "can_send_videos": false,
+            "can_send_video_notes": false,
+            "can_send_voice_notes": false,
+            "can_send_polls": false,
+            "can_send_other_messages": false,
+            "can_add_web_page_previews": false,
+            "can_react_to_messages": false,
+            "can_change_info": false,
+            "can_invite_users": false,
+            "can_pin_messages": false,
+            "can_manage_topics": false,
+            "until_date": 0,
+        })
+    };
+    assert_eq!(
+        badge("restricted", restricted(true), Some("3")),
+        Some(ResolvedRoleBadge {
+            text: "Ограничен".to_owned(),
+            role: MemberBadgeRole::Member,
+            color_key: Some("3".to_owned()),
+        })
+    );
+    assert_eq!(badge("restricted", restricted(false), Some("3")), None);
+}
+
+#[test]
+fn extract_raw_badge_color_reads_supported_keys() {
+    assert_eq!(
+        extract_raw_badge_color(&serde_json::json!({"tag_color": "  violet  "})).as_deref(),
+        Some("violet")
+    );
+    assert_eq!(
+        extract_raw_badge_color(&serde_json::json!({"tag_color_id": 3})).as_deref(),
+        Some("3")
+    );
+    assert_eq!(
+        extract_raw_badge_color(&serde_json::json!({"badge_color": "#FFAA00"})).as_deref(),
+        Some("#FFAA00")
+    );
+    assert_eq!(
+        extract_raw_badge_color(&serde_json::json!({"color": "#112233"})),
+        None
+    );
+    assert_eq!(extract_raw_badge_color(&serde_json::json!({})), None);
 }

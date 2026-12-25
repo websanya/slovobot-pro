@@ -163,6 +163,7 @@ struct PreparedBubble<'a> {
     header_buf: Option<Buffer>,
     badge_buf: Option<Buffer>,
     badge_w: f32,
+    badge_bg_rgba: [u8; 4],
     header_name_w: f32,
     status_sz: f32,
     status_gap: f32,
@@ -280,6 +281,7 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
                 header_buf: None,
                 badge_buf: None,
                 badge_w: 0.0,
+                badge_bg_rgba: [0; 4],
                 header_name_w: 0.0,
                 status_sz: 0.0,
                 status_gap: 0.0,
@@ -352,9 +354,13 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
         // 1. Author header + optional role badge (+ Premium emoji status icon)
         let mut status_sz = 0.0f32;
         let mut status_gap = 0.0f32;
-        let (header_buf, badge_buf, badge_w, header_name_w) = if is_first {
-            let (badge_buf, bw) = if job.show_role_badge {
-                if let Some(badge) = msg.role_badge.as_deref().filter(|b| !b.trim().is_empty()) {
+        let (header_buf, badge_buf, badge_bg_rgba, badge_w, header_name_w) = if is_first {
+            let (badge_buf, badge_bg, bw) = if job.show_role_badge {
+                if let Some(badge) = msg
+                    .role_badge
+                    .as_ref()
+                    .filter(|b| !b.text.trim().is_empty())
+                {
                     let mut b =
                         Buffer::new(font_system, Metrics::new(badge_font_size, badge_line_h));
                     b.set_wrap(Wrap::None);
@@ -362,16 +368,21 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
                     let attrs = Attrs::new()
                         .family(Family::Name("Noto Sans"))
                         .weight(Weight::MEDIUM)
-                        .color(CtColor::rgba(206, 198, 232, 238));
-                    b.set_text(badge.trim(), &attrs, Shaping::Advanced, None);
+                        .color(CtColor::rgba(
+                            badge.text_rgba[0],
+                            badge.text_rgba[1],
+                            badge.text_rgba[2],
+                            badge.text_rgba[3],
+                        ));
+                    b.set_text(badge.text.trim(), &attrs, Shaping::Advanced, None);
                     b.shape_until_scroll(font_system, false);
                     let w = measure_buffer_width(&b) + 12.0 * s;
-                    (Some(b), w)
+                    (Some(b), badge.bg_rgba, w)
                 } else {
-                    (None, 0.0)
+                    (None, [0; 4], 0.0)
                 }
             } else {
-                (None, 0.0)
+                (None, [0; 4], 0.0)
             };
 
             let (ar, ag, ab) = author_color_rgb(msg.sender_id);
@@ -467,9 +478,9 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
             let row_w = nw + status_extra + badge_extra;
             content_w = content_w.max(row_w);
             content_h += header_line_h + 1.5 * s;
-            (Some(hb), badge_buf, bw, nw)
+            (Some(hb), badge_buf, badge_bg, bw, nw)
         } else {
-            (None, None, 0.0, 0.0)
+            (None, None, [0; 4], 0.0, 0.0)
         };
 
         // 2. Reply preview bar (/q r)
@@ -735,6 +746,7 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
             header_buf,
             badge_buf,
             badge_w,
+            badge_bg_rgba,
             header_name_w,
             status_sz,
             status_gap,
@@ -999,7 +1011,12 @@ pub fn paint_quote(job: &QuoteRenderJob) -> AppResult<RgbaImage> {
                     pill_h * 0.5,
                 ) {
                     let mut pp = Paint::default();
-                    pp.set_color_rgba8(255, 255, 255, 28);
+                    pp.set_color_rgba8(
+                        pb.badge_bg_rgba[0],
+                        pb.badge_bg_rgba[1],
+                        pb.badge_bg_rgba[2],
+                        pb.badge_bg_rgba[3],
+                    );
                     pp.anti_alias = true;
                     pixmap.fill_path(
                         &pill_path,

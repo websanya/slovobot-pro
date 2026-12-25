@@ -293,7 +293,7 @@ fn render_qsettings_ui(
     ];
     if is_group {
         rows[2].push(button(
-            format!("🏷 Роль автора: {}", on_off(s.show_role_badge)),
+            format!("🏷 Роль и тег: {}", on_off(s.show_role_badge)),
             "role",
         ));
         if is_forum {

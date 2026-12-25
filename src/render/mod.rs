@@ -234,11 +234,78 @@ pub enum QuoteMediaKind {
 }
 
 #[cfg(feature = "renderer")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuoteBadgeRole {
+    Owner,
+    Admin,
+    Member,
+}
+
+#[cfg(feature = "renderer")]
+impl QuoteBadgeRole {
+    pub fn as_db(&self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Admin => "admin",
+            Self::Member => "member",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Option<Self> {
+        match s {
+            "owner" => Some(Self::Owner),
+            "admin" => Some(Self::Admin),
+            "member" => Some(Self::Member),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(feature = "renderer")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuoteRoleBadge {
+    pub text: String,
+    pub role: QuoteBadgeRole,
+    pub text_rgba: [u8; 4],
+    pub bg_rgba: [u8; 4],
+}
+
+#[cfg(feature = "renderer")]
+impl QuoteRoleBadge {
+    pub fn owner(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            role: QuoteBadgeRole::Owner,
+            text_rgba: [0xD0, 0xB6, 0xFF, 0xF5],
+            bg_rgba: [0x9B, 0x6C, 0xFF, 0x2C],
+        }
+    }
+
+    pub fn admin(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            role: QuoteBadgeRole::Admin,
+            text_rgba: [0x86, 0xEB, 0xAD, 0xF5],
+            bg_rgba: [0x44, 0xC4, 0x7C, 0x2A],
+        }
+    }
+
+    pub fn member(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            role: QuoteBadgeRole::Member,
+            text_rgba: [0xBE, 0xC4, 0xD0, 0xE8],
+            bg_rgba: [0xFF, 0xFF, 0xFF, 0x1A],
+        }
+    }
+}
+
+#[cfg(feature = "renderer")]
 #[derive(Debug, Clone)]
 pub struct QuoteBubbleInput {
     pub sender_id: i64,
     pub sender_name: String,
-    pub role_badge: Option<String>,
+    pub role_badge: Option<QuoteRoleBadge>,
     pub topic_name: Option<String>,
     pub avatar_rgba: Option<Arc<RgbaImage>>,
     pub emoji_status: Option<QuoteStatusEmoji>,

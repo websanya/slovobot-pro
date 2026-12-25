@@ -41,8 +41,8 @@ use crate::features::daily_games::{DailyGameKind, DailyPoolMode};
 use crate::features::text::escape_html;
 #[cfg(feature = "quotes")]
 use crate::render::{
-    QuoteBackdrop, QuoteBubbleInput, QuoteBubbleStyle, QuoteMediaKind, QuoteOutputFormat,
-    QuoteRenderJob,
+    QuoteBackdrop, QuoteBadgeRole, QuoteBubbleInput, QuoteBubbleStyle, QuoteMediaKind,
+    QuoteOutputFormat, QuoteRenderJob, QuoteRoleBadge,
 };
 
 const CALLBACK_PREFIX: &str = "cfg:";
@@ -1024,7 +1024,7 @@ async fn handle_quotes_action(
         }
         "role" => {
             settings.show_role_badge = !settings.show_role_badge;
-            Some(format!("роль автора: {}", on_off(settings.show_role_badge)))
+            Some(format!("роль и тег: {}", on_off(settings.show_role_badge)))
         }
         "emoji" => {
             settings.sticker_emoji = cycle_quote_emoji(&settings.sticker_emoji);
@@ -1618,7 +1618,7 @@ fn render_quotes(chat_id: i64, settings: &quotes::QuoteSettings) -> (String, Inl
                 chat_id,
                 "quotes",
                 "role",
-                &format!("🏷 Роль автора: {}", on_off(settings.show_role_badge)),
+                &format!("🏷 Роль и тег: {}", on_off(settings.show_role_badge)),
             ),
         ],
         vec![button(
@@ -1652,7 +1652,15 @@ async fn send_quote_preview(
             sender_id: 777,
             sender_name: String::from("Словобот"),
             emoji_status: None,
-            role_badge: settings.show_role_badge.then(|| String::from("админ")),
+            role_badge: settings.show_role_badge.then(|| {
+                let (text_rgba, bg_rgba) = state.cfg.quotes.badges.resolve_colors("admin", None);
+                QuoteRoleBadge {
+                    text: String::from("админ"),
+                    role: QuoteBadgeRole::Admin,
+                    text_rgba,
+                    bg_rgba,
+                }
+            }),
             topic_name: None,
             avatar_rgba: None,
             text: String::from("Вот так будут выглядеть цитаты в вашем чате."),

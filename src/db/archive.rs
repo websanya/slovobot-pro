@@ -41,6 +41,8 @@ pub struct ChatMemberRow {
     pub user_id: i64,
     pub is_tg_admin: bool,
     pub tg_admin_title: Option<String>,
+    pub tg_member_role: Option<String>,
+    pub tg_badge_color: Option<String>,
     pub admin_checked_at: Option<DateTime<Utc>>,
 }
 
@@ -251,6 +253,19 @@ pub async fn update_member_admin_info(
     is_admin: bool,
     title: Option<&str>,
 ) -> AppResult<()> {
+    update_member_badge_info(pool, chat_id, user_id, is_admin, title, None, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn update_member_badge_info(
+    pool: &PgPool,
+    chat_id: i64,
+    user_id: i64,
+    is_admin: bool,
+    title: Option<&str>,
+    role: Option<&str>,
+    badge_color: Option<&str>,
+) -> AppResult<()> {
     sqlx::query(
         "INSERT INTO users (user_id, first_name) VALUES ($1, '') ON CONFLICT (user_id) DO NOTHING",
     )
@@ -259,11 +274,16 @@ pub async fn update_member_admin_info(
     .await?;
     sqlx::query(
         r#"
-        INSERT INTO chat_members (chat_id, user_id, is_tg_admin, tg_admin_title, admin_checked_at, last_seen_at)
-        VALUES ($1, $2, $3, $4, NOW(), NOW())
+        INSERT INTO chat_members (
+            chat_id, user_id, is_tg_admin, tg_admin_title, tg_member_role, tg_badge_color,
+            admin_checked_at, last_seen_at
+        )
+        VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW())
         ON CONFLICT (chat_id, user_id) DO UPDATE SET
             is_tg_admin = EXCLUDED.is_tg_admin,
             tg_admin_title = EXCLUDED.tg_admin_title,
+            tg_member_role = EXCLUDED.tg_member_role,
+            tg_badge_color = EXCLUDED.tg_badge_color,
             admin_checked_at = NOW()
         "#,
     )
@@ -271,6 +291,8 @@ pub async fn update_member_admin_info(
     .bind(user_id)
     .bind(is_admin)
     .bind(title)
+    .bind(role)
+    .bind(badge_color)
     .execute(pool)
     .await?;
     Ok(())
@@ -295,7 +317,7 @@ pub async fn get_chat_member(
 ) -> AppResult<Option<ChatMemberRow>> {
     let row = sqlx::query_as::<_, ChatMemberRow>(
         r#"
-        SELECT chat_id, user_id, is_tg_admin, tg_admin_title, admin_checked_at
+        SELECT chat_id, user_id, is_tg_admin, tg_admin_title, tg_member_role, tg_badge_color, admin_checked_at
         FROM chat_members
         WHERE chat_id = $1 AND user_id = $2
         "#,
@@ -862,16 +884,42 @@ pub async fn migrate_chat_id(
     sqlx::query(
         r#"
         INSERT INTO chat_members (
-            chat_id, user_id, is_tg_admin, tg_admin_title,
+            chat_id, user_id, is_tg_admin, tg_admin_title, tg_member_role, tg_badge_color,
             admin_checked_at, last_seen_at
         )
-        SELECT $2, user_id, is_tg_admin, tg_admin_title,
+        SELECT $2, user_id, is_tg_admin, tg_admin_title, tg_member_role, tg_badge_color,
                admin_checked_at, last_seen_at
         FROM chat_members
         WHERE chat_id = $1
         ON CONFLICT (chat_id, user_id) DO UPDATE SET
-            is_tg_admin = chat_members.is_tg_admin OR EXCLUDED.is_tg_admin,
-            tg_admin_title = COALESCE(chat_members.tg_admin_title, EXCLUDED.tg_admin_title),
+            is_tg_admin = CASE
+                WHEN EXCLUDED.admin_checked_at IS NOT NULL
+                     AND (chat_members.admin_checked_at IS NULL
+                          OR EXCLUDED.admin_checked_at >= chat_members.admin_checked_at)
+                THEN EXCLUDED.is_tg_admin
+                ELSE chat_members.is_tg_admin
+            END,
+            tg_admin_title = CASE
+                WHEN EXCLUDED.admin_checked_at IS NOT NULL
+                     AND (chat_members.admin_checked_at IS NULL
+                          OR EXCLUDED.admin_checked_at >= chat_members.admin_checked_at)
+                THEN EXCLUDED.tg_admin_title
+                ELSE chat_members.tg_admin_title
+            END,
+            tg_member_role = CASE
+                WHEN EXCLUDED.admin_checked_at IS NOT NULL
+                     AND (chat_members.admin_checked_at IS NULL
+                          OR EXCLUDED.admin_checked_at >= chat_members.admin_checked_at)
+                THEN EXCLUDED.tg_member_role
+                ELSE chat_members.tg_member_role
+            END,
+            tg_badge_color = CASE
+                WHEN EXCLUDED.admin_checked_at IS NOT NULL
+                     AND (chat_members.admin_checked_at IS NULL
+                          OR EXCLUDED.admin_checked_at >= chat_members.admin_checked_at)
+                THEN EXCLUDED.tg_badge_color
+                ELSE chat_members.tg_badge_color
+            END,
             admin_checked_at = GREATEST(chat_members.admin_checked_at, EXCLUDED.admin_checked_at),
             last_seen_at = GREATEST(chat_members.last_seen_at, EXCLUDED.last_seen_at)
         "#,

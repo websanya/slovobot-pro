@@ -2,6 +2,22 @@
 
 Изменения разложены по версиям. Формат опирается на [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), номера версий следуют [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [1.12.1] - 2026-12-25
+
+### Для пользователей
+
+- В цитатах /q рядом с именем теперь видны теги обычных участников. Плашки окрашены по ролям как в Telegram (владелец сиреневый, админ зеленый, участник серый).
+- После смены тега через /tag, /untag или титул «токсик» цитаты /q сразу подтягивают новый тег. У вышедших из чата участников старый тег не рисуется.
+- Переключатель плашек в /qsettings и /settings переименован в «Роль и тег».
+
+### Технические изменения
+
+- Добавлено чтение поля `tag` для обычных участников через `tg-raw` (`ChatMemberExt`) и сброс 10-минутного кэша `expire_member_badge` в `set_chat_member_tag_raw` после каждого изменения тега ботом ([#63](https://github.com/websanya/slovobot-pro/pull/63), @imorte).
+- Вышедшие участники (`Left`, `Banned`, `Restricted { is_member: false }`) отфильтровываются через `member.is_present()` и не получают старый тег в новых цитатах `/q`.
+- Добавлена expand-миграция `0033_quote_badge_roles.sql` (`tg_member_role` и `tg_badge_color` в `chat_members`, старые колонки `is_tg_admin` и `tg_admin_title` сохранены; в `v1.12.0` включен `set_ignore_missing(true)`). В `migrate_chat_id` при конфликте поля `(is_tg_admin, tg_admin_title, tg_member_role, tg_badge_color)` переносятся от строки с более свежим `admin_checked_at`.
+- Палитра плашек вынесена в `[quotes.badges]` (`src/config.rs`, `config.example.toml`) с дефолтами для `owner`, `admin`, `member`, валидацией `#RRGGBB`/`#RRGGBBAA` и картой `colors` (при откате на `v1.12.0` уберите секцию `[quotes.badges]` из `config.toml`, так как в старой версии стоит `deny_unknown_fields`). `resolve_role_badge` читает сырой JSON `getChatMember` и сохраняет опциональные ключи цвета (`tag_color`, `tag_color_id`, `badge_color`) для будущих версий Telegram Bot API.
+- В `QuoteBubbleInput` (`src/render/mod.rs`) строковый `role_badge` заменен на `QuoteRoleBadge` с цветами текста и фона; `src/render/painter/mod.rs` рисует отдельные цвета для `Owner`, `Admin` и `Member`. Переключатель «Роль автора» переименован в «Роль и тег» в `settings.rs`, `dm_settings.rs`, `docs/USER_GUIDE.md` и `docs/ADMIN_GUIDE.md`.
+
 ## [1.12.0] - 2026-12-24
 
 ### Для пользователей

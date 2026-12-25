@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
@@ -672,6 +672,8 @@ pub struct QuotesConfig {
     pub default_scale: f32,
     #[serde(default = "default_render_workers")]
     pub max_render_workers: usize,
+    #[serde(default)]
+    pub badges: QuoteBadgesConfig,
 }
 
 impl Default for QuotesConfig {
@@ -681,7 +683,170 @@ impl Default for QuotesConfig {
             dm_forward_debounce_ms: default_dm_forward_debounce_ms(),
             default_scale: default_scale(),
             max_render_workers: default_render_workers(),
+            badges: QuoteBadgesConfig::default(),
         }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BadgeColorConfig {
+    pub text: String,
+    pub bg: String,
+}
+
+fn default_badge_owner() -> BadgeColorConfig {
+    BadgeColorConfig {
+        text: String::from("#D0B6FFF5"),
+        bg: String::from("#9B6CFF2C"),
+    }
+}
+
+fn default_badge_admin() -> BadgeColorConfig {
+    BadgeColorConfig {
+        text: String::from("#86EBADF5"),
+        bg: String::from("#44C47C2A"),
+    }
+}
+
+fn default_badge_member() -> BadgeColorConfig {
+    BadgeColorConfig {
+        text: String::from("#BEC4D0E8"),
+        bg: String::from("#FFFFFF1A"),
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QuoteBadgesConfig {
+    #[serde(default = "default_badge_owner")]
+    pub owner: BadgeColorConfig,
+    #[serde(default = "default_badge_admin")]
+    pub admin: BadgeColorConfig,
+    #[serde(default = "default_badge_member")]
+    pub member: BadgeColorConfig,
+    #[serde(default)]
+    pub colors: BTreeMap<String, BadgeColorConfig>,
+}
+
+impl Default for QuoteBadgesConfig {
+    fn default() -> Self {
+        Self {
+            owner: default_badge_owner(),
+            admin: default_badge_admin(),
+            member: default_badge_member(),
+            colors: BTreeMap::new(),
+        }
+    }
+}
+
+/// Parses `#RRGGBB` or `#RRGGBBAA` into straight RGBA bytes (`#RRGGBB` => alpha 255).
+pub fn parse_hex_rgba(raw: &str) -> Result<[u8; 4], String> {
+    let trimmed = raw.trim();
+    let hex = trimmed.strip_prefix('#').unwrap_or(trimmed);
+    let invalid = || format!("invalid hex color {raw:?}: expected #RRGGBB or #RRGGBBAA");
+    if (hex.len() != 6 && hex.len() != 8) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(invalid());
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).map_err(|_| invalid())?;
+    let g = u8::from_str_radix(&hex[2..4], 16).map_err(|_| invalid())?;
+    let b = u8::from_str_radix(&hex[4..6], 16).map_err(|_| invalid())?;
+    let a = if hex.len() == 8 {
+        u8::from_str_radix(&hex[6..8], 16).map_err(|_| invalid())?
+    } else {
+        0xFF
+    };
+    Ok([r, g, b, a])
+}
+
+fn canonical_badge_color_alias(key: &str) -> &str {
+    match key {
+        "0" | "red" => "red",
+        "1" | "orange" => "orange",
+        "2" | "violet" | "purple" => "violet",
+        "3" | "green" => "green",
+        "4" | "cyan" => "cyan",
+        "5" | "blue" => "blue",
+        "6" | "pink" => "pink",
+        "gray" | "grey" | "neutral" => "gray",
+        other => other,
+    }
+}
+
+/// Built-in member-tag colors keyed by a future Telegram tag color name or numeric id.
+fn builtin_badge_colors(key: &str) -> Option<([u8; 4], [u8; 4])> {
+    let (text, bg) = match canonical_badge_color_alias(key) {
+        "red" => ([0xFF, 0x8A, 0x80, 0xF5], [0xFF, 0x52, 0x52, 0x2A]),
+        "orange" => ([0xFF, 0xB7, 0x4D, 0xF5], [0xFF, 0x98, 0x00, 0x2A]),
+        "violet" => ([0xCE, 0x93, 0xF8, 0xF5], [0xAB, 0x47, 0xBC, 0x2A]),
+        "green" => ([0xA5, 0xD6, 0xA7, 0xF5], [0x66, 0xBB, 0x6A, 0x2A]),
+        "cyan" => ([0x80, 0xDE, 0xEA, 0xF5], [0x26, 0xC6, 0xDA, 0x2A]),
+        "blue" => ([0x82, 0xB1, 0xFF, 0xF5], [0x64, 0xB5, 0xF6, 0x2A]),
+        "pink" => ([0xFF, 0x8A, 0xCE, 0xF5], [0xEC, 0x40, 0x7A, 0x2A]),
+        "gray" => ([0xBE, 0xC4, 0xD0, 0xE8], [0xFF, 0xFF, 0xFF, 0x1A]),
+        _ => return None,
+    };
+    Some((text, bg))
+}
+
+impl QuoteBadgesConfig {
+    /// Validates every configured hex color in role defaults and the custom `colors` map.
+    pub fn validate(&self) -> Result<()> {
+        let check = |label: &str, color: &BadgeColorConfig| -> Result<()> {
+            parse_hex_rgba(&color.text)
+                .map_err(|err| anyhow::anyhow!("quotes.badges.{label}.text: {err}"))?;
+            parse_hex_rgba(&color.bg)
+                .map_err(|err| anyhow::anyhow!("quotes.badges.{label}.bg: {err}"))?;
+            Ok(())
+        };
+        check("owner", &self.owner)?;
+        check("admin", &self.admin)?;
+        check("member", &self.member)?;
+        for (key, color) in &self.colors {
+            check(&format!("colors.{key}"), color)?;
+        }
+        Ok(())
+    }
+
+    /// Resolves `(text, bg)` RGBA bytes for a badge. With `color_key` checks custom
+    /// `colors` (case-insensitive), then direct `#RRGGBB`/`#RRGGBBAA` literals (leading `#`
+    /// required so numeric ids are not misread as hex), then built-in Telegram tag colors;
+    /// otherwise returns the per-role default.
+    pub fn resolve_colors(&self, role_key: &str, color_key: Option<&str>) -> ([u8; 4], [u8; 4]) {
+        if let Some(key) = color_key.map(str::trim).filter(|k| !k.is_empty()) {
+            let lower = key.to_lowercase();
+            let canonical = canonical_badge_color_alias(&lower);
+            if let Some((_, color)) = self.colors.iter().find(|(k, _)| {
+                let kl = k.to_lowercase();
+                kl == lower || canonical_badge_color_alias(&kl) == canonical
+            }) && let (Ok(text), Ok(bg)) =
+                (parse_hex_rgba(&color.text), parse_hex_rgba(&color.bg))
+            {
+                return (text, bg);
+            }
+            if key.starts_with('#')
+                && let Ok(text) = parse_hex_rgba(key)
+            {
+                return (text, [text[0], text[1], text[2], 0x2A]);
+            }
+            if let Some(pair) = builtin_badge_colors(&lower) {
+                return pair;
+            }
+        }
+        let role_cfg = match role_key {
+            "owner" => &self.owner,
+            "admin" => &self.admin,
+            _ => &self.member,
+        };
+        let fallback = match role_key {
+            "owner" => ([0xD0, 0xB6, 0xFF, 0xF5], [0x9B, 0x6C, 0xFF, 0x2C]),
+            "admin" => ([0x86, 0xEB, 0xAD, 0xF5], [0x44, 0xC4, 0x7C, 0x2A]),
+            _ => ([0xBE, 0xC4, 0xD0, 0xE8], [0xFF, 0xFF, 0xFF, 0x1A]),
+        };
+        (
+            parse_hex_rgba(&role_cfg.text).unwrap_or(fallback.0),
+            parse_hex_rgba(&role_cfg.bg).unwrap_or(fallback.1),
+        )
     }
 }
 
@@ -1094,6 +1259,7 @@ impl AppConfig {
             "telegram.admin_cache_ttl_secs must be in 0..=3600, got {}",
             self.telegram.admin_cache_ttl_secs
         );
+        self.quotes.badges.validate()?;
         if let Some(api_url) = self.telegram.api_url.as_deref() {
             validate_http_url("telegram.api_url", api_url)?;
         }
@@ -1732,6 +1898,45 @@ mod tests {
         assert_eq!(
             cfg.select_stage1_model_and_effort(10_000),
             (cfg.model.as_str(), cfg.effort.as_str())
+        );
+    }
+
+    #[test]
+    fn quote_badges_config_validates_hex_and_resolves_case_insensitively() {
+        assert_eq!(parse_hex_rgba("#D0B6FF"), Ok([0xD0, 0xB6, 0xFF, 0xFF]));
+        assert_eq!(parse_hex_rgba("#86EBADF5"), Ok([0x86, 0xEB, 0xAD, 0xF5]));
+        assert!(parse_hex_rgba("#FFF").is_err());
+        assert!(parse_hex_rgba("").is_err());
+        assert!(parse_hex_rgba("#GGGGGG").is_err());
+        assert!(parse_hex_rgba("#1234567").is_err());
+
+        let mut cfg = QuoteBadgesConfig::default();
+        cfg.validate().expect("default badge config validates");
+        cfg.colors.insert(
+            "Red".to_owned(),
+            BadgeColorConfig {
+                text: "#AABBCC".to_owned(),
+                bg: "#11223344".to_owned(),
+            },
+        );
+        cfg.validate().expect("custom color validates");
+        assert_eq!(
+            cfg.resolve_colors("member", Some("red")),
+            ([0xAA, 0xBB, 0xCC, 0xFF], [0x11, 0x22, 0x33, 0x44])
+        );
+        // Numeric id alias "0" resolves to the custom "Red" override.
+        assert_eq!(
+            cfg.resolve_colors("member", Some("0")),
+            ([0xAA, 0xBB, 0xCC, 0xFF], [0x11, 0x22, 0x33, 0x44])
+        );
+        // Bare 6-digit decimal id must not be parsed as hex.
+        assert_eq!(
+            cfg.resolve_colors("member", Some("123456")),
+            cfg.resolve_colors("member", None)
+        );
+        assert_eq!(
+            cfg.resolve_colors("member", Some("#FF6B6B")),
+            ([0xFF, 0x6B, 0x6B, 0xFF], [0xFF, 0x6B, 0x6B, 0x2A])
         );
     }
 }

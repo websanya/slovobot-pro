@@ -237,16 +237,89 @@ pub async fn is_message_from_chat_admin_cached(
     is_chat_admin_cached(bot, state, chat_id, user.id).await
 }
 
+/// Role behind a quote badge, resolved from Telegram's `getChatMember` status.
+/// Mirrors `render::QuoteBadgeRole` without gating this module on `feature = "renderer"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MemberBadgeRole {
+    Owner,
+    Admin,
+    Member,
+}
+
+impl MemberBadgeRole {
+    pub fn as_db(&self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::Admin => "admin",
+            Self::Member => "member",
+        }
+    }
+
+    pub fn from_db(s: &str) -> Option<Self> {
+        match s {
+            "owner" => Some(Self::Owner),
+            "admin" => Some(Self::Admin),
+            "member" => Some(Self::Member),
+            _ => None,
+        }
+    }
+}
+
+/// Author badge resolved for a quote bubble: display text, role, and the raw
+/// Telegram tag color key/id extracted from the `getChatMember` payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedRoleBadge {
+    pub text: String,
+    pub role: MemberBadgeRole,
+    pub color_key: Option<String>,
+}
+
 /// Badge next to the author's name in a quote. Telegram keeps it in two places: owners and
-/// administrators have `custom_title` (fallback "владелец" / "админ"), everyone else has a member `tag`.
-pub(super) fn role_badge(member: &tg_raw::ChatMemberExt) -> Option<String> {
-    let fallback = match member.member.kind {
-        ChatMemberKind::Owner(_) => "владелец",
-        ChatMemberKind::Administrator(_) => "админ",
-        _ => return member.tag().map(str::to_owned),
+/// administrators have `custom_title` (fallback "владелец" / "админ"), everyone else has a
+/// member `tag`. Members who left the chat carry no badge anymore.
+pub(super) fn role_badge(
+    member: &tg_raw::ChatMemberExt,
+    raw_color: Option<String>,
+) -> Option<ResolvedRoleBadge> {
+    let (role, fallback) = match member.member.kind {
+        ChatMemberKind::Owner(_) => (MemberBadgeRole::Owner, "владелец"),
+        ChatMemberKind::Administrator(_) => (MemberBadgeRole::Admin, "админ"),
+        _ => {
+            if !member.is_present() {
+                return None;
+            }
+            return member.tag().map(|tag| ResolvedRoleBadge {
+                text: tag.to_owned(),
+                role: MemberBadgeRole::Member,
+                color_key: raw_color,
+            });
+        }
     };
     let title = member.custom_title().filter(|s| !s.trim().is_empty());
-    Some(title.unwrap_or(fallback).to_owned())
+    Some(ResolvedRoleBadge {
+        text: title.unwrap_or(fallback).to_owned(),
+        role,
+        color_key: raw_color,
+    })
+}
+
+/// Pull the raw tag color out of the `getChatMember` JSON before typed deserialization
+/// drops unknown fields. Checks `tag_color`, `tag_color_id`, and `badge_color`.
+pub fn extract_raw_badge_color(raw: &serde_json::Value) -> Option<String> {
+    for key in ["tag_color", "tag_color_id", "badge_color"] {
+        let Some(value) = raw.get(key) else {
+            continue;
+        };
+        if let Some(text) = value.as_str() {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() && trimmed.chars().count() <= 32 {
+                return Some(trimmed.to_owned());
+            }
+        } else if let Some(num) = value.as_i64() {
+            return Some(num.to_string());
+        }
+    }
+    None
 }
 
 /// Resolve and cache the author's admin title or member tag for QuotLy bubbles.
@@ -255,7 +328,7 @@ pub async fn resolve_role_badge(
     pool: &PgPool,
     chat_id: i64,
     user_id: i64,
-) -> Option<String> {
+) -> Option<ResolvedRoleBadge> {
     if chat_id > 0 {
         return None;
     }
@@ -263,26 +336,67 @@ pub async fn resolve_role_badge(
         && let Some(checked) = member.admin_checked_at
         && Utc::now() - checked < Duration::minutes(10)
     {
-        return member.tg_admin_title;
+        let title = member.tg_admin_title?;
+        let role = member
+            .tg_member_role
+            .as_deref()
+            .and_then(MemberBadgeRole::from_db)
+            .unwrap_or_else(|| {
+                // Row written by v1.12.0 (no `tg_member_role` yet): derive the role
+                // from the legacy admin flag and title.
+                if member.is_tg_admin && title == "владелец" {
+                    MemberBadgeRole::Owner
+                } else if member.is_tg_admin {
+                    MemberBadgeRole::Admin
+                } else {
+                    MemberBadgeRole::Member
+                }
+            });
+        return Some(ResolvedRoleBadge {
+            text: title,
+            role,
+            color_key: member.tg_badge_color,
+        });
     }
 
     let Ok(uid) = u64::try_from(user_id) else {
         return None;
     };
+    // Raw JSON keeps any future tag color fields that typed deserialization would drop.
     // `tg_raw` reports request errors to `Metrics` through its observer.
-    let member = bot
-        .get_chat_member_ext(ChatId(chat_id), UserId(uid))
-        .timeout(std::time::Duration::from_secs(5))
+    let raw = bot
+        .inner()
+        .raw()
+        .call::<_, serde_json::Value>(
+            "getChatMember",
+            &serde_json::json!({ "chat_id": chat_id, "user_id": uid }),
+            std::time::Duration::from_secs(5),
+        )
         .await
         .ok()?;
-    let badge = role_badge(&member);
+    let raw_color = extract_raw_badge_color(&raw);
+    let member: tg_raw::ChatMemberExt = match serde_json::from_value(raw) {
+        Ok(member) => member,
+        Err(err) => {
+            warn!(
+                chat_id,
+                user_id,
+                error = %err,
+                "failed deserializing getChatMember response for quote badge"
+            );
+            return None;
+        }
+    };
+    let badge = role_badge(&member, raw_color);
 
-    let _ = archive::update_member_admin_info(
+    let _ = archive::update_member_badge_info(
         pool,
         chat_id,
         user_id,
         member.is_privileged(),
-        badge.as_deref(),
+        badge.as_ref().map(|b| b.text.as_str()),
+        badge.as_ref().map(|b| b.role.as_db()),
+        badge.as_ref().and_then(|b| b.color_key.as_deref()),
     )
     .await;
     badge

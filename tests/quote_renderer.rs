@@ -8,7 +8,7 @@ use slovobot_pro::render::painter::author_color_rgb;
 use slovobot_pro::render::{
     PollOptionCard, QuoteBackdrop, QuoteBubbleInput, QuoteBubbleStyle, QuoteEntity,
     QuoteEntityKind, QuoteMediaKind, QuoteOutputFormat, QuoteRenderJob, QuoteReplyPreview,
-    QuoteSpecialCard, QuoteStatusEmoji, QuotedFragment, render_sync,
+    QuoteRoleBadge, QuoteSpecialCard, QuoteStatusEmoji, QuotedFragment, render_sync,
 };
 
 fn synthetic_avatar() -> Arc<RgbaImage> {
@@ -84,7 +84,7 @@ fn renders_rich_multi_message_quote_png_and_webp() {
             QuoteBubbleInput {
                 sender_id: 1001,
                 sender_name: "Вебсаня".to_owned(),
-                role_badge: Some("владелец".to_owned()),
+                role_badge: Some(QuoteRoleBadge::owner("владелец")),
                 topic_name: Some("Разработка".to_owned()),
                 avatar_rgba: Some(synthetic_avatar()),
                 emoji_status: None,
@@ -117,7 +117,7 @@ fn renders_rich_multi_message_quote_png_and_webp() {
             QuoteBubbleInput {
                 sender_id: 1001,
                 sender_name: "Вебсаня".to_owned(),
-                role_badge: Some("владелец".to_owned()),
+                role_badge: Some(QuoteRoleBadge::owner("владелец")),
                 topic_name: None,
                 avatar_rgba: Some(synthetic_avatar()),
                 emoji_status: None,
@@ -134,7 +134,7 @@ fn renders_rich_multi_message_quote_png_and_webp() {
             QuoteBubbleInput {
                 sender_id: 2002,
                 sender_name: "Кирилл Тестов".to_owned(),
-                role_badge: Some("админ".to_owned()),
+                role_badge: Some(QuoteRoleBadge::admin("админ")),
                 topic_name: None,
                 avatar_rgba: None, // tests deterministic gradient initials fallback
                 emoji_status: None,
@@ -228,7 +228,7 @@ fn renders_glass_partial_quote_backdrops_and_9x16_story() {
     let base_bubble = QuoteBubbleInput {
         sender_id: 3003,
         sender_name: "Александр".to_owned(),
-        role_badge: Some("архитектор".to_owned()),
+        role_badge: Some(QuoteRoleBadge::admin("архитектор")),
         topic_name: Some("Инциденты".to_owned()),
         avatar_rgba: Some(synthetic_avatar()),
         emoji_status: None,
@@ -320,7 +320,7 @@ fn renders_all_special_cards_service_pill_and_album_collage() {
         QuoteBubbleInput {
             sender_id: 1001,
             sender_name: "Вебсаня".to_owned(),
-            role_badge: Some("владелец".to_owned()),
+            role_badge: Some(QuoteRoleBadge::owner("владелец")),
             topic_name: Some("Релизы".to_owned()),
             avatar_rgba: Some(synthetic_avatar()),
             emoji_status: None,
@@ -509,7 +509,7 @@ fn golden_snapshot_determinism_and_unicode_math_symbols() {
         messages: vec![QuoteBubbleInput {
             sender_id: 7777,
             sender_name: "Математик ∑".to_owned(),
-            role_badge: Some("профессор".to_owned()),
+            role_badge: Some(QuoteRoleBadge::member("профессор")),
             topic_name: Some("Формулы".to_owned()),
             avatar_rgba: Some(synthetic_avatar()),
             emoji_status: None,
@@ -957,10 +957,10 @@ fn renders_premium_emoji_status_next_to_author_name() {
         needs_repainting: false,
     }));
     long_job.messages[0].sender_name = "Очень Длинный Никнейм Участника Чата".to_owned();
-    long_job.messages[0].role_badge = Some("владелец".to_owned());
+    long_job.messages[0].role_badge = Some(QuoteRoleBadge::owner("владелец"));
     let mut long_plain_job = short_quote_job(None);
     long_plain_job.messages[0].sender_name = "Очень Длинный Никнейм Участника Чата".to_owned();
-    long_plain_job.messages[0].role_badge = Some("владелец".to_owned());
+    long_plain_job.messages[0].role_badge = Some(QuoteRoleBadge::owner("владелец"));
     let long_plain = render_sync(&long_plain_job).expect("long nickname without status renders");
     let long_plain_img = image::load_from_memory(&long_plain.bytes)
         .unwrap()
@@ -1029,5 +1029,62 @@ fn repaints_adaptive_emoji_status_to_author_accent_color() {
     assert!(
         opaque_accent as i64 <= base_accent as i64 + 10,
         "opaque square must not trigger repaint (base {base_accent}, got {opaque_accent})"
+    );
+}
+
+#[test]
+fn renders_distinct_colors_for_owner_admin_member_and_custom_badge_config() {
+    let mut base = short_quote_job(None);
+    base.output_format = QuoteOutputFormat::BackdropPhoto {
+        backdrop: QuoteBackdrop::Aurora,
+    };
+
+    let render_with = |badge: QuoteRoleBadge| {
+        let mut job = base.clone();
+        job.messages[0].role_badge = Some(badge);
+        let out = render_sync(&job).expect("badge quote renders");
+        image::load_from_memory(&out.bytes).unwrap().to_rgba8()
+    };
+
+    let owner_img = render_with(QuoteRoleBadge::owner("тег"));
+    let admin_img = render_with(QuoteRoleBadge::admin("тег"));
+    let member_img = render_with(QuoteRoleBadge::member("тег"));
+
+    assert_ne!(
+        owner_img.as_raw(),
+        admin_img.as_raw(),
+        "owner and admin badges must render distinct colors"
+    );
+    assert_ne!(
+        admin_img.as_raw(),
+        member_img.as_raw(),
+        "admin and member badges must render distinct colors"
+    );
+    assert_ne!(
+        owner_img.as_raw(),
+        member_img.as_raw(),
+        "owner and member badges must render distinct colors"
+    );
+
+    let mut cfg = slovobot_pro::config::QuoteBadgesConfig::default();
+    cfg.colors.insert(
+        "amber".to_owned(),
+        slovobot_pro::config::BadgeColorConfig {
+            text: "#FFB74DF5".to_owned(),
+            bg: "#FF980040".to_owned(),
+        },
+    );
+    cfg.validate().expect("badge config validates");
+    let (text_rgba, bg_rgba) = cfg.resolve_colors("member", Some("AMBER"));
+    let custom_img = render_with(QuoteRoleBadge {
+        text: "тег".to_owned(),
+        role: slovobot_pro::render::QuoteBadgeRole::Member,
+        text_rgba,
+        bg_rgba,
+    });
+    assert_ne!(
+        custom_img.as_raw(),
+        member_img.as_raw(),
+        "custom color override must change rendered pixels"
     );
 }
