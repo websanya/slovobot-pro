@@ -420,25 +420,28 @@ async fn quote_shows_member_tag_of_regular_user() {
         .execute(ctx.pool())
         .await
         .unwrap();
-    let mut left_restricted = member(USER, "restricted");
-    left_restricted["is_member"] = json!(false);
-    left_restricted["tag"] = json!(tag);
-    left_restricted["can_send_messages"] = json!(false);
-    left_restricted["can_send_audios"] = json!(false);
-    left_restricted["can_send_documents"] = json!(false);
-    left_restricted["can_send_photos"] = json!(false);
-    left_restricted["can_send_videos"] = json!(false);
-    left_restricted["can_send_video_notes"] = json!(false);
-    left_restricted["can_send_voice_notes"] = json!(false);
-    left_restricted["can_send_polls"] = json!(false);
-    left_restricted["can_send_other_messages"] = json!(false);
-    left_restricted["can_add_web_page_previews"] = json!(false);
-    left_restricted["can_react_to_messages"] = json!(false);
-    left_restricted["can_change_info"] = json!(false);
-    left_restricted["can_invite_users"] = json!(false);
-    left_restricted["can_pin_messages"] = json!(false);
-    left_restricted["can_manage_topics"] = json!(false);
-    left_restricted["until_date"] = json!(0);
+    let left_restricted = json!({
+        "status": "restricted",
+        "user": user(USER),
+        "is_member": false,
+        "tag": tag,
+        "can_send_messages": false,
+        "can_send_audios": false,
+        "can_send_documents": false,
+        "can_send_photos": false,
+        "can_send_videos": false,
+        "can_send_video_notes": false,
+        "can_send_voice_notes": false,
+        "can_send_polls": false,
+        "can_send_other_messages": false,
+        "can_add_web_page_previews": false,
+        "can_react_to_messages": false,
+        "can_change_info": false,
+        "can_invite_users": false,
+        "can_pin_messages": false,
+        "can_manage_topics": false,
+        "until_date": 0,
+    });
     ctx.mock.set_response("getChatMember", left_restricted);
     ctx.send(reply(message(GROUP, 9, USER, "/q"), original))
         .await;
