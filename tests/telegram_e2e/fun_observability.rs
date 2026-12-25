@@ -864,7 +864,10 @@ async fn v1_3_0_pardon_privacy_pii_and_forum_cooldown_e2e() {
         .unwrap()
         .expect("bob stats recorded in stats-only mode");
     assert_eq!(bob_words.user_messages, 1);
-    assert!(bob_words.top_words.iter().any(|w| w.word == "секретное"));
+    assert!(
+        bob_words.top_words.is_empty(),
+        "archive off must not store words in word_stats"
+    );
 
     // 4. Re-enable archive, test /forget_me redacts only caller's texts.
     ctx.send(message(GROUP, 8, ADMIN, "/privacy archive on"))
@@ -985,6 +988,7 @@ async fn v1_3_0_pardon_privacy_pii_and_forum_cooldown_e2e() {
         texts_after_leave, 0,
         "delete_on_leave must redact all texts"
     );
+    ctx.state.shutdown.cancel();
 }
 
 #[tokio::test]

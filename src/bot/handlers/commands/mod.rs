@@ -147,7 +147,7 @@ pub(in crate::bot::handlers) async fn dispatch_command(
                 let chat_id = msg.chat.id;
                 let thread_id = msg.thread_id;
                 let msg_id = msg.id;
-                state.tasks.spawn(async move {
+                state.command_tasks.spawn(async move {
                     let state = task_state;
                     use teloxide::payloads::SendMessageSetters as _;
                     let mut req = bot

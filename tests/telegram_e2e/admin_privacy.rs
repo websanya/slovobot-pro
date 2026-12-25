@@ -1407,12 +1407,15 @@ async fn new_chat_defaults_to_core_three_modules_and_toggles_cleanly() {
     // Disabled modules return a clean ephemeral notice and do not execute.
     ctx.mock.take_requests();
     ctx.send(message(GROUP, 2, USER, "/pidor")).await;
-    ctx.drain().await;
-    let reply = only_request(&ctx.mock, "sendMessage").fields["text"]
-        .as_str()
-        .unwrap()
-        .to_owned();
+    ctx.state.outbound.drain().await;
+    let disabled_req = only_request(&ctx.mock, "sendMessage");
+    let reply = disabled_req.fields["text"].as_str().unwrap().to_owned();
     assert!(reply.contains("отключен в этом чате"), "{reply}");
+    assert!(
+        disabled_req.fields["reply_markup"]
+            .to_string()
+            .contains(&format!("start=cfg_{GROUP}_mods"))
+    );
 
     // Enabling the Daily module persists to DB and unlocks /reg immediately.
     let updated = ctx
@@ -1428,12 +1431,13 @@ async fn new_chat_defaults_to_core_three_modules_and_toggles_cleanly() {
     assert!(updated.daily);
     ctx.mock.take_requests();
     ctx.send(message(GROUP, 3, USER, "/reg")).await;
-    ctx.drain().await;
+    ctx.state.outbound.drain().await;
     let reg_reply = only_request(&ctx.mock, "sendMessage").fields["text"]
         .as_str()
         .unwrap()
         .to_owned();
     assert!(!reg_reply.contains("отключен в этом чате"), "{reg_reply}");
+    ctx.state.shutdown.cancel();
 }
 
 #[tokio::test]
