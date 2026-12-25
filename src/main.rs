@@ -422,6 +422,19 @@ async fn async_main(action: CliAction) -> Result<()> {
         });
     }
 
+    {
+        let bf_pool = db.pool().clone();
+        let bf_cancel = shutdown.clone();
+        tasks.spawn(async move {
+            if let Err(err) =
+                slovobot_pro::db::achievements::run_achievements_backfill(&bf_pool, Some(bf_cancel))
+                    .await
+            {
+                warn!(error = %err, "background achievements backfill failed");
+            }
+        });
+    }
+
     // Lightweight Tokio scheduler saturation probe (250ms tick lag histogram).
     {
         let lag_metrics = Arc::clone(&metrics);
@@ -730,6 +743,11 @@ async fn async_main(action: CliAction) -> Result<()> {
             .time_to_live(Duration::from_secs(2 * 3600))
             .build(),
         aggregated_slots: Arc::new(DashMap::new()),
+        achievement_dirty: Arc::new(DashSet::new()),
+        achievement_sync_debounce: SyncCache::builder()
+            .max_capacity(20_000)
+            .time_to_live(Duration::from_secs(300))
+            .build(),
         openai_oauth: cfg
             .summary
             .enabled
@@ -749,6 +767,11 @@ async fn async_main(action: CliAction) -> Result<()> {
         metrics.set_runtime_probe(Arc::new(move || snapshot_state.runtime_snapshot()));
     }
     slovobot_pro::bot::schedulers::spawn_background_schedulers(
+        bot.clone(),
+        state.clone(),
+        shutdown.clone(),
+    );
+    slovobot_pro::bot::schedulers::spawn_achievements_worker(
         bot.clone(),
         state.clone(),
         shutdown.clone(),

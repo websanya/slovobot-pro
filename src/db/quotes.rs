@@ -419,6 +419,69 @@ pub async fn link_existing_pack(
     Ok(LinkPackOutcome::Linked(inserted))
 }
 
+pub fn single_human_author_id(ids: impl IntoIterator<Item = Option<i64>>) -> Option<i64> {
+    const SERVICE: [i64; 3] = [777_000, 1_087_968_824, 136_817_688];
+    let mut first: Option<i64> = None;
+    for id in ids {
+        let id = id?;
+        if id <= 0 || SERVICE.contains(&id) {
+            return None;
+        }
+        match first {
+            Some(u) if u != id => return None,
+            _ => first = Some(id),
+        }
+    }
+    first
+}
+
+pub async fn resolve_single_quote_author_from_db(
+    pool: &PgPool,
+    chat_id: i64,
+    source_message_id: Option<i32>,
+) -> Option<i64> {
+    let source_message_id = source_message_id?;
+    let archived: bool = match sqlx::query_scalar(
+        "SELECT archive_texts FROM chats WHERE chat_id = $1",
+    )
+    .bind(chat_id)
+    .fetch_optional(pool)
+    .await
+    {
+        Ok(Some(v)) => v,
+        Ok(None) => return None,
+        Err(err) => {
+            tracing::warn!(chat_id, error = %err, "resolve_single_quote_author_from_db: archive_texts lookup failed");
+            return None;
+        }
+    };
+    if !archived {
+        return None;
+    }
+    let rows: Vec<Option<i64>> = sqlx::query_scalar(
+        r#"
+        SELECT m.user_id
+        FROM messages m
+        LEFT JOIN users u ON u.user_id = m.user_id
+        WHERE m.chat_id = $1
+          AND m.message_id = $2
+          AND NOT m.text_redacted
+          AND m.forward_origin IS NULL
+          AND m.sender_chat_id IS NULL
+          AND m.user_id IS NOT NULL
+          AND m.user_id > 0
+          AND m.user_id NOT IN (777000, 1087968824, 136817688)
+          AND NOT COALESCE(u.is_bot, FALSE)
+        "#,
+    )
+    .bind(chat_id)
+    .bind(source_message_id)
+    .fetch_all(pool)
+    .await
+    .ok()?;
+    single_human_author_id(rows)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn record_pack_item(
     pool: &PgPool,
@@ -428,16 +491,45 @@ pub async fn record_pack_item(
     source_chat_id: i64,
     source_message_id: Option<i32>,
     added_by_user_id: i64,
+    author_user_id: Option<i64>,
     exact_count: Option<i32>,
 ) -> AppResult<()> {
     let mut tx = pool.begin().await?;
+    let verified_author = match author_user_id {
+        Some(author_uid) => {
+            crate::db::achievements::lock_user_achievements(&mut tx, source_chat_id, author_uid)
+                .await?;
+            let allowed: bool = sqlx::query_scalar(
+                r#"
+                SELECT EXISTS (
+                    SELECT 1 FROM chats
+                    WHERE chat_id = $1
+                      AND archive_texts = TRUE
+                      AND (
+                          $2::int4 IS NULL
+                          OR NOT EXISTS (
+                              SELECT 1 FROM messages
+                              WHERE chat_id = $1 AND message_id = $2 AND text_redacted = TRUE
+                          )
+                      )
+                )
+                "#,
+            )
+            .bind(source_chat_id)
+            .bind(source_message_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            allowed.then_some(author_uid)
+        }
+        None => None,
+    };
     sqlx::query(
         r#"
         INSERT INTO sticker_pack_items (
             pack_id, sticker_file_id, sticker_file_unique_id,
-            source_chat_id, source_message_id, added_by_user_id
+            source_chat_id, source_message_id, added_by_user_id, author_user_id
         )
-        VALUES ($1, $2, $3, $4, $5, $6)
+        VALUES ($1, $2, $3, $4, $5, $6, $7)
         "#,
     )
     .bind(pack_id)
@@ -446,6 +538,7 @@ pub async fn record_pack_item(
     .bind(source_chat_id)
     .bind(source_message_id)
     .bind(added_by_user_id)
+    .bind(verified_author)
     .execute(&mut *tx)
     .await?;
 

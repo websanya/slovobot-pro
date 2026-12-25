@@ -161,6 +161,8 @@ impl TestContext {
             bot_reply_groups: Cache::new(100),
             last_user_bot_msg: Cache::new(100),
             aggregated_slots: Default::default(),
+            achievement_dirty: Default::default(),
+            achievement_sync_debounce: Cache::new(100),
             openai_oauth: None,
         };
         Some(Self { mock, bot, state })

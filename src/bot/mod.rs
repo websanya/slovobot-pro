@@ -171,6 +171,8 @@ pub struct AppState {
     pub bot_reply_groups: SyncCache<(i64, i32), Arc<Vec<i32>>>,
     pub last_user_bot_msg: SyncCache<(i64, i64), i32>,
     pub aggregated_slots: Arc<DashMap<(i64, i32, &'static str), telegram::AggregatedSlotState>>,
+    pub achievement_dirty: Arc<DashSet<(i64, i64)>>,
+    pub achievement_sync_debounce: SyncCache<(i64, i64), ()>,
     pub openai_oauth: Option<Arc<crate::features::ai_summary::OpenAiOAuthStore>>,
 }
 
@@ -234,6 +236,46 @@ impl AppState {
 
     pub fn reputation(&self) -> services::ReputationService<'_> {
         services::ReputationService::new(self)
+    }
+
+    pub fn mark_achievement_dirty(&self, chat_id: i64, user_id: i64) {
+        if chat_id >= 0 || crate::features::achievements::is_system_or_bot_user(user_id, false) {
+            return;
+        }
+        self.achievement_dirty.insert((chat_id, user_id));
+    }
+
+    pub fn clear_achievement_dirty(&self, chat_id: Option<i64>, user_id: i64) {
+        match chat_id {
+            Some(cid) => {
+                self.achievement_dirty.remove(&(cid, user_id));
+            }
+            None => {
+                self.achievement_dirty
+                    .retain(|&(c, u)| !(c < 0 && u == user_id));
+            }
+        }
+    }
+
+    pub async fn sync_user_achievements_debounced(
+        &self,
+        chat_id: i64,
+        user_id: i64,
+    ) -> crate::error::AppResult<()> {
+        if chat_id >= 0 || crate::features::achievements::is_system_or_bot_user(user_id, false) {
+            return Ok(());
+        }
+        if self
+            .achievement_sync_debounce
+            .get(&(chat_id, user_id))
+            .is_some()
+        {
+            return Ok(());
+        }
+        crate::db::achievements::sync_user(self.db.pool(), chat_id, user_id, false).await?;
+        self.achievement_sync_debounce
+            .insert((chat_id, user_id), ());
+        Ok(())
     }
 
     pub fn runtime_snapshot(&self) -> RuntimeSnapshot {

@@ -175,7 +175,10 @@ async function bootstrap(startappOverride = null) {
     if (data.modules) state.modules = data.modules;
 
     if (data.tab === 'stats') state.activeTab = 'stats';
-    else if (data.tab === 'quiz' || data.tab === 'play') {
+    else if (data.tab === 'achievements') {
+      state.activeTab = 'stats';
+      state.statsSub = 'achievements';
+    } else if (data.tab === 'quiz' || data.tab === 'play') {
       state.activeTab = 'play';
       state.playSub = data.tab === 'quiz' ? 'quiz' : 'games';
     } else if (data.tab === 'quotes') state.activeTab = 'quotes';
@@ -1270,8 +1273,20 @@ function renderStatsHubTab() {
         renderStatsHubTab();
       },
     },
+    {
+      label: '🏆 Достижения',
+      active: state.statsSub === 'achievements',
+      onClick: () => {
+        haptic('impact', 'light');
+        state.statsSub = 'achievements';
+        renderStatsHubTab();
+      },
+    },
   ]);
-  if (state.statsSub === 'reputation') {
+  if (state.statsSub === 'achievements') {
+    clear($content);
+    renderAchievementsSubTab(gen);
+  } else if (state.statsSub === 'reputation') {
     clear($content);
     if (!state.modules.reputation) {
       $content.appendChild(el('div', { class: 'card' }, [emptyBox('Модуль «Репутация» выключен в этом чате.')]));
@@ -1285,6 +1300,100 @@ function renderStatsHubTab() {
       return;
     }
     renderStatsTab();
+  }
+}
+
+const ACH_GROUPS = {
+  stats: 'Статистика',
+  quotes: 'Цитаты',
+  daily: 'Игры дня',
+  reputation: 'Репутация',
+  challenges: 'Челленджи',
+  mini_app: 'Mini App',
+};
+
+const ACH_RARITY_LABELS = {
+  common: 'Обычная',
+  rare: 'Редкая',
+  epic: 'Эпическая',
+  legendary: 'Легендарная',
+};
+
+async function renderAchievementsSubTab(gen) {
+  const card = el('div', { class: 'card muted', text: 'Загружаем достижения...' });
+  $content.appendChild(card);
+  try {
+    const data = await apiJson(`/api/v1/chats/${state.chatId}/achievements`);
+    if (gen !== state.viewGen || !card.isConnected) return;
+    clear(card);
+    card.className = 'card';
+    card.appendChild(el('div', { class: 'card-title', text: `🏆 Открыто ${data.unlocked_unique} из ${data.total_catalog}` }));
+    if (!data.backfill_completed) {
+      card.appendChild(el('div', { class: 'muted', style: 'margin-bottom:10px;font-size:13px', text: 'Идет первичный подсчет истории чата.' }));
+    }
+
+    const groups = {};
+    for (const item of data.items || []) {
+      (groups[item.group] ||= []).push(item);
+    }
+
+    for (const [group, label] of Object.entries(ACH_GROUPS)) {
+      const items = groups[group];
+      if (!items || !items.length) continue;
+      const section = el('div', { class: 'card' });
+      section.appendChild(el('div', { class: 'card-title', text: label }));
+      for (const item of items) {
+        const unlocked = item.unlocked_level > 0;
+        const secretHidden = item.is_secret && !unlocked;
+        const row = el('div', { style: 'display:flex;gap:10px;align-items:flex-start;padding:8px 0;border-top:1px solid var(--line, rgba(128,128,128,0.18))' });
+        row.appendChild(el('div', { style: 'font-size:20px;line-height:1.2;width:26px;text-align:center;flex:0 0 26px', text: secretHidden ? '🔒' : item.emoji }));
+        const body = el('div', { style: 'flex:1;min-width:0' });
+        const levelTxt = unlocked && item.unlocked_level > 1 ? ` ${['I', 'II', 'III'][item.unlocked_level - 1] || item.unlocked_level}` : '';
+        body.appendChild(el('div', {
+          style: `font-weight:600;${unlocked ? '' : 'opacity:0.78'}`,
+          text: secretHidden ? 'Секретное достижение' : `${item.title}${levelTxt}`,
+        }));
+        body.appendChild(el('div', { class: 'muted', style: 'font-size:12.5px;margin-top:2px', text: item.description || '' }));
+
+        const meta = [];
+        if (item.rarity) meta.push(ACH_RARITY_LABELS[item.rarity] || item.rarity);
+        if (unlocked) {
+          meta.push(item.backfilled
+            ? 'получено до v1.13'
+            : (item.unlocked_at ? new Date(item.unlocked_at).toLocaleDateString('ru-RU') : ''));
+        }
+        if (item.chat_percent != null) meta.push(`${Math.round(item.chat_percent)}% чата`);
+        const metaStr = meta.filter(Boolean).join(' · ');
+        if (metaStr) {
+          body.appendChild(el('div', { class: 'muted', style: 'font-size:12px;margin-top:2px', text: metaStr }));
+        }
+
+        if (!secretHidden && item.target_value != null && item.target_value > 0) {
+          const cur = Math.max(0, Number(item.current_value || 0));
+          const pct = Math.min(100, Math.round((cur / item.target_value) * 100));
+          const bar = el('div', { style: 'height:5px;border-radius:4px;background:rgba(128,128,128,0.22);overflow:hidden;margin-top:6px' });
+          bar.appendChild(el('div', { style: `height:100%;width:${pct}%;background:var(--accent, #6c5ce7)` }));
+          body.appendChild(bar);
+          body.appendChild(el('div', { class: 'muted', style: 'font-size:11.5px;margin-top:2px', text: `${cur} / ${item.target_value}` }));
+        }
+
+        row.appendChild(body);
+        section.appendChild(row);
+      }
+      $content.appendChild(section);
+    }
+
+    const muteCard = el('div', { class: 'card' });
+    muteCard.appendChild(
+      toggleRow('Не анонсировать мои достижения в чате', Boolean(data.muted), async (v) => {
+        const res = await apiJson(`/api/v1/chats/${state.chatId}/privacy/achievement-mute`, { method: 'POST', body: { muted: v } });
+        showToast(res.achievement_muted ? 'Анонсы достижений скрыты.' : 'Анонсы достижений включены.');
+      })
+    );
+    $content.appendChild(muteCard);
+  } catch (err) {
+    if (gen !== state.viewGen) return;
+    card.textContent = err.message;
   }
 }
 
@@ -1689,6 +1798,12 @@ async function renderPrivacySubTab(gen) {
       })
     );
     card.appendChild(
+      toggleRow('Не анонсировать мои достижения в чате', Boolean(data.achievement_muted), async (v) => {
+        const res = await apiJson(`/api/v1/chats/${state.chatId}/privacy/achievement-mute`, { method: 'POST', body: { muted: v } });
+        showToast(res.achievement_muted ? 'Анонсы достижений скрыты.' : 'Анонсы достижений включены.');
+      })
+    );
+    card.appendChild(
       el('button', {
         class: 'btn secondary',
         type: 'button',
@@ -1771,13 +1886,65 @@ async function renderAdminSettingsSubTab(gen) {
       el('div', { class: 'card-title', text: '🧹 Очистка, дайджесты и приватность' }),
       toggleRow('Архив текстов сообщений', s.archive_texts, (v) => savePatch({ archive_texts: v })),
       toggleRow('Удалять команды-триггеры (+20с)', s.delete_trigger_commands, (v) => savePatch({ delete_trigger_commands: v })),
-      toggleRow('Итоги дня в 21:55', s.daily_summary_enabled, (v) => savePatch({ daily_summary_enabled: v })),
+      toggleRow('Итоги дня в 21:55', s.daily_summary_enabled, async (v) => {
+        await savePatch({ daily_summary_enabled: v });
+        s.daily_summary_enabled = v;
+        syncDeliveryWarn(s.achievement_delivery, v);
+      }),
       toggleRow('Недельный дайджест (вс 20:00)', s.weekly_digest_enabled, (v) => savePatch({ weekly_digest_enabled: v })),
       toggleRow('Уведомления репутации', s.rating_enabled, (v) => savePatch({ rating_enabled: v })),
       toggleRow('Хардкор «Без мата»', s.nofuck_hardcore, (v) => savePatch({ nofuck_hardcore: v })),
       toggleRow('Фильтр мата в викторине', s.quiz_profanity_filter, (v) => savePatch({ quiz_profanity_filter: v })),
       toggleRow('Уведомления о релизах', s.release_notifications, (v) => savePatch({ release_notifications: v })),
     ]);
+
+    const deliveryWarn = el('div', {
+      class: 'muted',
+      style: 'font-size:12px;margin-top:6px;color:var(--warn, #e67e22)',
+      text: 'Итоги дня выключены: анонсы достижений в 21:55 доставляться не будут.',
+    });
+    const syncDeliveryWarn = (mode, summaryOn) => {
+      deliveryWarn.style.display = mode === 'summary' && !summaryOn ? 'block' : 'none';
+    };
+    const deliverySel = el('select', {
+      style: 'margin-top:6px;width:100%;padding:8px;border-radius:8px;background:var(--card-bg, rgba(128,128,128,0.12));color:inherit;border:1px solid var(--line, rgba(128,128,128,0.25))',
+    });
+    const deliveryOptions = [
+      ['summary', 'В итогах дня (21:55)', false],
+      ['rare', 'Отдельный пост (эпик и выше)', false],
+      ['off', 'Выключены', false],
+    ];
+    if (s.achievement_delivery === 'all_ephemeral') {
+      deliveryOptions.push(['all_ephemeral', 'Эфемерно (позже)', true]);
+    }
+    for (const [value, label, disabled] of deliveryOptions) {
+      const opt = el('option', { value, text: label, disabled });
+      deliverySel.appendChild(opt);
+    }
+    deliverySel.value = s.achievement_delivery || 'summary';
+    deliverySel.onchange = async () => {
+      const next = deliverySel.value;
+      const prev = s.achievement_delivery;
+      deliverySel.disabled = true;
+      try {
+        await savePatch({ achievement_delivery: next });
+        s.achievement_delivery = next;
+        syncDeliveryWarn(next, s.daily_summary_enabled);
+      } catch (err) {
+        deliverySel.value = prev;
+        showToast(err.message);
+      } finally {
+        deliverySel.disabled = false;
+      }
+    };
+    behavCard.appendChild(
+      el('div', { style: 'padding-top:10px;border-top:1px solid var(--line, rgba(128,128,128,0.18));margin-top:6px' }, [
+        el('div', { style: 'font-size:14px;font-weight:500', text: '🏆 Анонсы достижений' }),
+        deliverySel,
+        deliveryWarn,
+      ])
+    );
+    syncDeliveryWarn(deliverySel.value, s.daily_summary_enabled);
     $content.appendChild(behavCard);
   } catch (err) {
     if (gen !== state.viewGen || !card.isConnected) return;

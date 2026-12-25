@@ -7,6 +7,63 @@ pub(super) async fn resolve_chat_activity_rank(state: &AppState, chat_id: i64) -
 }
 
 #[cfg(feature = "stats")]
+async fn build_group_me_html(
+    state: &AppState,
+    chat_id: i64,
+    user_id: i64,
+    display_name: &str,
+    stat: &db_stats::UserChatStatSummary,
+) -> String {
+    let mut html = format_user_chat_me(display_name, stat, &state.bot_username);
+    if let Ok(Some(prof)) =
+        crate::db::profanity::get_user_profanity_profile(state.db.pool(), chat_id, user_id).await
+    {
+        let tier = crate::db::profanity::profanity_tier_ru(prof.swear_pct);
+        let rank = prof
+            .rank_by_count
+            .map(|r| format!(" · #{r} по количеству"))
+            .unwrap_or_default();
+        let clean = match prof.clean_days {
+            Some(0) => "сегодня уже ругались".to_owned(),
+            Some(d) => format!("чистый {d} дн."),
+            None => "ни одного мата".to_owned(),
+        };
+        html.push_str(&format!(
+            "\n\n🤬 <b>Мат:</b> {} ({:.1}% слов{rank}) · <b>{tier}</b>\n\
+             Комбо: {} за сообщение · <i>{clean}</i>",
+            crate::features::text::format_number(prof.swear_count),
+            prof.swear_pct,
+            prof.max_swear_in_msg
+        ));
+    }
+    if let Err(err) = state
+        .sync_user_achievements_debounced(chat_id, user_id)
+        .await
+    {
+        tracing::warn!(chat_id, user_id, error = %err, "achievements debounced sync failed in /me");
+    }
+    match crate::db::achievements::load_user_unlocked_badges(state.db.pool(), chat_id, user_id)
+        .await
+    {
+        Ok(badges) => {
+            let unique_count: std::collections::HashSet<&str> =
+                badges.iter().map(|b| b.achievement_id.as_str()).collect();
+            let top3 = crate::features::achievements::select_top_rare_badges(&badges, 3);
+            html.push_str("\n\n");
+            html.push_str(&crate::features::achievements::render_me_achievements_line(
+                unique_count.len(),
+                crate::features::achievements::ACHIEVEMENTS.len(),
+                &top3,
+            ));
+        }
+        Err(err) => {
+            tracing::warn!(chat_id, user_id, error = %err, "failed loading achievements line for /me");
+        }
+    }
+    html
+}
+
+#[cfg(feature = "stats")]
 pub(super) async fn handle_me_command(
     bot: &AppBot,
     state: &AppState,
@@ -23,51 +80,23 @@ pub(super) async fn handle_me_command(
     if is_group_chat(&msg.chat) {
         match db_stats::get_user_chat_stats(state.db.pool(), chat_id.0, user.id.0 as i64).await? {
             Some(stat) => {
-                let mut html =
-                    format_user_chat_me(&user_display_name(user), &stat, &state.bot_username);
-                if let Ok(Some(prof)) = crate::db::profanity::get_user_profanity_profile(
-                    state.db.pool(),
+                let html = build_group_me_html(
+                    state,
                     chat_id.0,
                     user.id.0 as i64,
+                    &user_display_name(user),
+                    &stat,
                 )
-                .await
-                {
-                    let tier = crate::db::profanity::profanity_tier_ru(prof.swear_pct);
-                    let rank = prof
-                        .rank_by_count
-                        .map(|r| format!(" · #{r} по количеству"))
-                        .unwrap_or_default();
-                    let clean = match prof.clean_days {
-                        Some(0) => "сегодня уже ругались".to_owned(),
-                        Some(d) => format!("чистый {d} дн."),
-                        None => "ни одного мата".to_owned(),
-                    };
-                    html.push_str(&format!(
-                        "\n\n🤬 <b>Мат:</b> {} ({:.1}% слов{rank}) · <b>{tier}</b>\n\
-                         Комбо: {} за сообщение · <i>{clean}</i>",
-                        crate::features::text::format_number(prof.swear_count),
-                        prof.swear_pct,
-                        prof.max_swear_in_msg
-                    ));
-                }
-                #[cfg(feature = "renderer")]
-                {
-                    state.outbound.enqueue_markup_html(
-                        bot,
-                        state,
-                        chat_id,
-                        thread_id,
-                        Some(msg.id),
-                        html,
-                        me_card_keyboard(chat_id.0, user.id.0 as i64),
-                    );
-                }
-                #[cfg(not(feature = "renderer"))]
-                {
-                    state
-                        .outbound
-                        .enqueue_html(bot, state, chat_id, thread_id, Some(msg.id), html);
-                }
+                .await;
+                state.outbound.enqueue_markup_html(
+                    bot,
+                    state,
+                    chat_id,
+                    thread_id,
+                    Some(msg.id),
+                    html,
+                    me_keyboard(state, chat_id.0, user.id.0 as i64, true),
+                );
             }
             None => {
                 state.outbound.enqueue_ephemeral_html(
@@ -159,6 +188,168 @@ pub(super) fn top_words_keyboard(active: StatsPeriod) -> InlineKeyboardMarkup {
         })
         .collect();
     InlineKeyboardMarkup::new(vec![row])
+}
+
+#[cfg(feature = "stats")]
+pub(super) fn me_keyboard(
+    #[cfg_attr(not(feature = "miniapp"), allow(unused_variables))] state: &AppState,
+    scope_chat_id: i64,
+    user_id: i64,
+    show_ach_button: bool,
+) -> InlineKeyboardMarkup {
+    let mut rows: Vec<Vec<InlineKeyboardButton>> = Vec::new();
+    #[cfg(feature = "renderer")]
+    rows.push(vec![InlineKeyboardButton::callback(
+        "🖼 Карточка",
+        format!("me_card:{scope_chat_id}:{user_id}"),
+    )]);
+    if show_ach_button && scope_chat_id < 0 {
+        #[cfg(feature = "miniapp")]
+        let ach_btn = {
+            let webapp = &state.cfg.webapp;
+            let short_name = webapp.short_name.trim();
+            if webapp.enabled && !short_name.is_empty() {
+                let secret = webapp.effective_secret(&state.cfg.telegram.token);
+                let url = crate::webapp::build_direct_link(
+                    &state.bot_username,
+                    short_name,
+                    &secret,
+                    scope_chat_id,
+                    crate::webapp::auth::LaunchTab::Achievements,
+                );
+                match reqwest::Url::parse(&url) {
+                    Ok(parsed) => InlineKeyboardButton::url("🏆 Достижения", parsed),
+                    Err(_) => InlineKeyboardButton::callback(
+                        "🏆 Достижения",
+                        format!("me_ach:{scope_chat_id}:{user_id}:list"),
+                    ),
+                }
+            } else {
+                InlineKeyboardButton::callback(
+                    "🏆 Достижения",
+                    format!("me_ach:{scope_chat_id}:{user_id}:list"),
+                )
+            }
+        };
+        #[cfg(not(feature = "miniapp"))]
+        let ach_btn = InlineKeyboardButton::callback(
+            "🏆 Достижения",
+            format!("me_ach:{scope_chat_id}:{user_id}:list"),
+        );
+        rows.push(vec![ach_btn]);
+    }
+    InlineKeyboardMarkup::new(rows)
+}
+
+#[cfg(feature = "stats")]
+pub(in crate::bot::handlers) async fn handle_me_ach_callback(
+    bot: &AppBot,
+    state: &AppState,
+    q: &CallbackQuery,
+) -> AppResult<()> {
+    let Some(data) = q.data.as_deref() else {
+        let _ = bot.answer_callback_query(q.id.clone()).await;
+        return Ok(());
+    };
+    let Some(rest) = data.strip_prefix("me_ach:") else {
+        let _ = bot.answer_callback_query(q.id.clone()).await;
+        return Ok(());
+    };
+    let mut parts = rest.split(':');
+    let (Some(c_raw), Some(u_raw), Some(mode)) = (parts.next(), parts.next(), parts.next()) else {
+        let _ = bot.answer_callback_query(q.id.clone()).await;
+        return Ok(());
+    };
+    let (Ok(chat_id), Ok(owner_uid)) = (c_raw.parse::<i64>(), u_raw.parse::<i64>()) else {
+        let _ = bot.answer_callback_query(q.id.clone()).await;
+        return Ok(());
+    };
+    if q.from.id.0 as i64 != owner_uid {
+        let _ = bot
+            .answer_callback_query(q.id.clone())
+            .text("Это карточка другого участника. Откройте свои достижения командой /me.")
+            .show_alert(true)
+            .await;
+        return Ok(());
+    }
+    let Some(msg) = q.message.as_ref().and_then(|m| m.regular_message()) else {
+        let _ = bot.answer_callback_query(q.id.clone()).await;
+        return Ok(());
+    };
+    if is_group_chat(&msg.chat) && msg.chat.id.0 != chat_id {
+        let _ = bot.answer_callback_query(q.id.clone()).await;
+        return Ok(());
+    }
+
+    let trigger_id = state.bot_message_triggers.get(&(chat_id, msg.id.0));
+    match mode {
+        "list" => {
+            if let Err(err) = state
+                .sync_user_achievements_debounced(chat_id, owner_uid)
+                .await
+            {
+                tracing::warn!(chat_id, user_id = owner_uid, error = %err, "me_ach sync failed");
+            }
+            match crate::db::achievements::load_user_unlocked_badges(
+                state.db.pool(),
+                chat_id,
+                owner_uid,
+            )
+            .await
+            {
+                Ok(badges) => {
+                    let html = crate::features::achievements::render_me_achievements_list(
+                        &badges,
+                        crate::features::achievements::ACHIEVEMENTS.len(),
+                    );
+                    let mut kb =
+                        InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::callback(
+                            "📊 Статистика",
+                            format!("me_ach:{chat_id}:{owner_uid}:stat"),
+                        )]]);
+                    if is_group_chat(&msg.chat) {
+                        kb = crate::bot::telegram::append_delete_button(kb, owner_uid, trigger_id);
+                    }
+                    let _ = bot
+                        .edit_message_text(msg.chat.id, msg.id, html)
+                        .parse_mode(ParseMode::Html)
+                        .reply_markup(kb)
+                        .await;
+                }
+                Err(err) => {
+                    tracing::warn!(chat_id, user_id = owner_uid, error = %err, "me_ach load badges failed");
+                }
+            }
+        }
+        "stat" => match db_stats::get_user_chat_stats(state.db.pool(), chat_id, owner_uid).await {
+            Ok(Some(stat)) => {
+                let html = build_group_me_html(
+                    state,
+                    chat_id,
+                    owner_uid,
+                    &user_display_name(&q.from),
+                    &stat,
+                )
+                .await;
+                let mut kb = me_keyboard(state, chat_id, owner_uid, true);
+                if is_group_chat(&msg.chat) {
+                    kb = crate::bot::telegram::append_delete_button(kb, owner_uid, trigger_id);
+                }
+                let _ = bot
+                    .edit_message_text(msg.chat.id, msg.id, html)
+                    .parse_mode(ParseMode::Html)
+                    .reply_markup(kb)
+                    .await;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(chat_id, user_id = owner_uid, error = %err, "me_ach load stat failed");
+            }
+        },
+        _ => {}
+    }
+    let _ = bot.answer_callback_query(q.id.clone()).await;
+    Ok(())
 }
 
 #[cfg(all(feature = "stats", feature = "renderer"))]

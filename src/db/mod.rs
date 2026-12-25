@@ -1,3 +1,4 @@
+pub mod achievements;
 pub mod anek;
 pub mod archive;
 pub mod cooldowns;

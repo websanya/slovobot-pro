@@ -118,7 +118,9 @@ use privacy::*;
 pub(in crate::bot::handlers) use stats_app::handle_me_card_callback;
 use stats_app::*;
 #[cfg(feature = "stats")]
-pub(in crate::bot::handlers) use stats_app::{handle_stat_callback, handle_top_callback};
+pub(in crate::bot::handlers) use stats_app::{
+    handle_me_ach_callback, handle_stat_callback, handle_top_callback,
+};
 
 pub(in crate::bot::handlers) use privacy::handle_group_forget_me_callback;
 

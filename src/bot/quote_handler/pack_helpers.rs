@@ -20,6 +20,105 @@ use super::render::{HydrateOptions, collect_twemoji_texts, hydrate_bubbles, mess
 const MAX_STICKER_EMOJIS: usize = 20;
 pub(super) const MAX_PACK_TITLE_CHARS: usize = 64;
 
+/// Resolves a single human quote author for `/qs` and `/qpack new` uniformly:
+/// returns `None` when `archive_texts = FALSE`, for multi-author quote contexts,
+/// for arbitrary Telegram stickers, for forwards/channel posts, and for bots/service UIDs.
+pub(super) async fn resolve_pack_quote_author(
+    state: &AppState,
+    chat_id: i64,
+    replied: &Message,
+) -> Option<i64> {
+    use crate::db::quotes;
+    if !state
+        .chat_settings()
+        .archive_texts_enabled(chat_id)
+        .await
+        .unwrap_or(false)
+    {
+        return None;
+    }
+    let pool = state.db.pool();
+    match quotes::get_quote_sticker_context(pool, chat_id, replied.id.0).await {
+        Ok(Some(ctx)) => {
+            let msg_ids: Vec<i32> = ctx
+                .payload_json
+                .get("message_ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_i64().and_then(|n| i32::try_from(n).ok()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if msg_ids.len() == 1 {
+                return quotes::resolve_single_quote_author_from_db(
+                    pool,
+                    chat_id,
+                    Some(msg_ids[0]),
+                )
+                .await;
+            }
+            if msg_ids.len() > 1 {
+                let mut author: Option<i64> = None;
+                for mid in msg_ids {
+                    let a = quotes::resolve_single_quote_author_from_db(pool, chat_id, Some(mid))
+                        .await?;
+                    if author.is_some_and(|prev| prev != a) {
+                        return None;
+                    }
+                    author = Some(a);
+                }
+                return author;
+            }
+            let bubble_senders = ctx
+                .payload_json
+                .get("fallback_bubbles")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .map(|b| b.get("sender_id").and_then(|s| s.as_i64()))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            quotes::single_human_author_id(bubble_senders)
+        }
+        Ok(None) => {
+            if replied.sticker().is_some()
+                || replied.sender_chat.is_some()
+                || replied.forward_origin().is_some()
+            {
+                return None;
+            }
+            if let Some(a) =
+                quotes::resolve_single_quote_author_from_db(pool, chat_id, Some(replied.id.0)).await
+            {
+                return Some(a);
+            }
+            // Fallback only when the message row has not been ingested yet (never if redacted).
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE chat_id = $1 AND message_id = $2)",
+            )
+            .bind(chat_id)
+            .bind(replied.id.0)
+            .fetch_one(pool)
+            .await
+            .unwrap_or(true);
+            if exists {
+                return None;
+            }
+            quotes::single_human_author_id([replied
+                .from
+                .as_ref()
+                .filter(|u| !u.is_bot)
+                .map(|u| u.id.0 as i64)])
+        }
+        Err(err) => {
+            tracing::warn!(chat_id, message_id = replied.id.0, error = %err, "get_quote_sticker_context failed");
+            None
+        }
+    }
+}
+
 pub(super) async fn prepare_sticker_source(
     bot: &AppBot,
     state: &AppState,

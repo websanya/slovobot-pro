@@ -602,3 +602,235 @@ async fn daily_games_full_lifecycle_e2e() {
             .contains("снова в игре")
     );
 }
+
+#[tokio::test]
+async fn me_achievements_callback_owner_guard_and_summary_notified() {
+    use chrono::{Datelike, TimeZone, Utc};
+    use slovobot_pro::bot::schedulers::run_daily_summary_tick_for_chat;
+    use slovobot_pro::db::achievements::{
+        ACHIEVEMENTS_BACKFILL_TASK, backfill_chat_achievements, sync_user,
+    };
+    use slovobot_pro::features::achievements::CATALOG_VERSION;
+
+    const GROUP: i64 = -100_880_950;
+    const OWNER: i64 = 880_950;
+    const OTHER: i64 = 880_951;
+    let Some(ctx) = TestContext::new(&[GROUP], &[OWNER, OTHER]).await else {
+        return;
+    };
+    ctx.enable_all_modules(&[GROUP]).await;
+    let pool = ctx.pool();
+
+    // Ensure UTC timezone and daily summary enabled.
+    sqlx::query(
+        "INSERT INTO daily_game_settings (chat_id, timezone) VALUES ($1, 'UTC')
+         ON CONFLICT (chat_id) DO UPDATE SET timezone = 'UTC'",
+    )
+    .bind(GROUP)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE chats SET daily_summary_enabled = TRUE, daily_summary_last_sent_date = NULL, achievement_delivery = 'summary'
+         WHERE chat_id = $1",
+    )
+    .bind(GROUP)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // Seed 8 past UTC days x 3 msgs for OWNER + 5 msgs today (for 21:55 daily summary threshold).
+    let today = Utc::now().date_naive();
+    let mut seq = 1_i32;
+    for d in 1..=8_i64 {
+        let day = today - chrono::Duration::days(d);
+        let ts = Utc.from_utc_datetime(&day.and_hms_opt(12, 0, 0).unwrap());
+        for _ in 0..3 {
+            sqlx::query(
+                "INSERT INTO messages (chat_id, message_id, user_id, text, analytics_counted, migrated_history, text_redacted, created_at)
+                 VALUES ($1, $2, $3, $4, TRUE, FALSE, FALSE, $5)",
+            )
+            .bind(GROUP)
+            .bind(seq)
+            .bind(OWNER)
+            .bind(format!("owner msg {seq}"))
+            .bind(ts)
+            .execute(pool)
+            .await
+            .unwrap();
+            seq += 1;
+        }
+    }
+    let today_ts = Utc.from_utc_datetime(&today.and_hms_opt(12, 0, 0).unwrap());
+    for _ in 0..5 {
+        sqlx::query(
+            "INSERT INTO messages (chat_id, message_id, user_id, text, analytics_counted, migrated_history, text_redacted, created_at)
+             VALUES ($1, $2, $3, $4, TRUE, FALSE, FALSE, $5)",
+        )
+        .bind(GROUP)
+        .bind(seq)
+        .bind(OWNER)
+        .bind(format!("today msg {seq}"))
+        .bind(today_ts)
+        .execute(pool)
+        .await
+        .unwrap();
+        seq += 1;
+    }
+    sqlx::query(
+        "INSERT INTO user_chat_counters (chat_id, user_id, msg_count, word_count, last_msg_at)
+         VALUES ($1, $2, 29, 58, $3)
+         ON CONFLICT (chat_id, user_id) DO UPDATE SET msg_count = 29, word_count = 58",
+    )
+    .bind(GROUP)
+    .bind(OWNER)
+    .bind(today_ts)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    sqlx::query(
+        "INSERT INTO backfill_progress (task_name, last_chat_id, last_message_id, processed_rows, fingerprint, completed, updated_at)
+         VALUES ($1, 0, 0, 0, $2, TRUE, NOW())
+         ON CONFLICT (task_name) DO UPDATE SET completed = TRUE, fingerprint = EXCLUDED.fingerprint, updated_at = NOW()",
+    )
+    .bind(ACHIEVEMENTS_BACKFILL_TASK)
+    .bind(CATALOG_VERSION)
+    .execute(pool)
+    .await
+    .unwrap();
+    backfill_chat_achievements(pool, GROUP, None).await.unwrap();
+    sync_user(pool, GROUP, OWNER, false).await.unwrap();
+
+    // 1. OWNER calls /me -> sees achievements summary line and me_ach fallback button.
+    ctx.mock.take_requests();
+    ctx.send(message(GROUP, 500, OWNER, "/me")).await;
+    ctx.drain().await;
+    let me_req = only_request(&ctx.mock, "sendMessage");
+    let me_text = me_req.fields["text"].as_str().unwrap();
+    assert!(me_text.contains("🏆 Достижения:"), "{me_text}");
+    let me_kb = me_req.fields["reply_markup"].to_string();
+    assert!(
+        me_kb.contains(&format!("me_ach:{GROUP}:{OWNER}:list")),
+        "{me_kb}"
+    );
+
+    // 2. OTHER clicks OWNER's button -> owner-only alert, no editMessageText.
+    ctx.mock.take_requests();
+    ctx.callback(
+        "cb_other",
+        OTHER,
+        &format!("me_ach:{GROUP}:{OWNER}:list"),
+        message(GROUP, 501, BOT_ID, "me"),
+    )
+    .await;
+    ctx.drain().await;
+    let alert = only_request(&ctx.mock, "answerCallbackQuery");
+    assert!(
+        alert.fields["text"]
+            .as_str()
+            .unwrap()
+            .contains("другого участника")
+    );
+    assert_eq!(alert.fields["show_alert"].as_bool(), Some(true));
+    assert!(ctx.mock.requests("editMessageText").is_empty());
+
+    // 3. OWNER clicks list -> sees Свой в чате and preserves delete button.
+    ctx.mock.take_requests();
+    ctx.callback(
+        "cb_owner_list",
+        OWNER,
+        &format!("me_ach:{GROUP}:{OWNER}:list"),
+        message(GROUP, 501, BOT_ID, "me"),
+    )
+    .await;
+    ctx.drain().await;
+    let edit_list = only_request(&ctx.mock, "editMessageText");
+    assert!(
+        edit_list.fields["text"]
+            .as_str()
+            .unwrap()
+            .contains("Свой в чате")
+    );
+    assert!(
+        edit_list.fields["reply_markup"]
+            .to_string()
+            .contains("del:")
+    );
+
+    // 4. OWNER clicks stat -> returns to /me text and preserves delete button.
+    ctx.mock.take_requests();
+    ctx.callback(
+        "cb_owner_stat",
+        OWNER,
+        &format!("me_ach:{GROUP}:{OWNER}:stat"),
+        message(GROUP, 501, BOT_ID, "list"),
+    )
+    .await;
+    ctx.drain().await;
+    let edit_stat = only_request(&ctx.mock, "editMessageText");
+    assert!(
+        edit_stat.fields["text"]
+            .as_str()
+            .unwrap()
+            .contains("🏆 Достижения:")
+    );
+    assert!(
+        edit_stat.fields["reply_markup"]
+            .to_string()
+            .contains("del:")
+    );
+
+    // 5. 21:55 daily summary: notified_at set ONLY after confirmed sendMessage success.
+    let now = Utc
+        .with_ymd_and_hms(today.year(), today.month(), today.day(), 21, 55, 0)
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO chat_achievements (chat_id, user_id, achievement_id, level, unlocked_at, notified_at, backfilled)
+         VALUES ($1, $2, 'daily_combo', 1, $3, NULL, FALSE)
+         ON CONFLICT (chat_id, user_id, achievement_id, level) DO UPDATE
+         SET unlocked_at = EXCLUDED.unlocked_at, notified_at = NULL, backfilled = FALSE",
+    )
+    .bind(GROUP)
+    .bind(OWNER)
+    .bind(now - chrono::Duration::hours(1))
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // HTTP 429 triggers RequestError::RetryAfter (transient -> claim released, notified_at stays NULL).
+    ctx.mock.enqueue(
+        "sendMessage",
+        429,
+        json!({
+            "ok": false,
+            "error_code": 429,
+            "description": "Too Many Requests: retry after 1",
+            "parameters": { "retry_after": 1 }
+        }),
+    );
+    let _ = run_daily_summary_tick_for_chat(&ctx.bot, &ctx.state, now, Some(GROUP)).await;
+    let notified_after_fail: Option<chrono::DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT notified_at FROM chat_achievements
+         WHERE chat_id = $1 AND user_id = $2 AND achievement_id = 'daily_combo' AND level = 1",
+    )
+    .bind(GROUP)
+    .bind(OWNER)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(notified_after_fail.is_none());
+
+    ctx.mock.take_requests();
+    let _ = run_daily_summary_tick_for_chat(&ctx.bot, &ctx.state, now, Some(GROUP)).await;
+    let notified_after_ok: Option<chrono::DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT notified_at FROM chat_achievements
+         WHERE chat_id = $1 AND user_id = $2 AND achievement_id = 'daily_combo' AND level = 1",
+    )
+    .bind(GROUP)
+    .bind(OWNER)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(notified_after_ok.is_some());
+}

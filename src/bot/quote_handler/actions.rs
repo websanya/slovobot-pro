@@ -712,6 +712,12 @@ async fn save_voted_quote_to_pack(
             "quote source message unavailable for pack save"
         )));
     }
+    let quote_author_uid = if bubbles.len() == 1 {
+        quotes::resolve_single_quote_author_from_db(state.db.pool(), chat_id.0, source_message_id)
+            .await
+    } else {
+        None
+    };
     let twemoji_texts = collect_twemoji_texts(&bubbles);
     let twemoji_map = state
         .assets
@@ -771,9 +777,14 @@ async fn save_voted_quote_to_pack(
                 chat_id.0,
                 source_message_id,
                 added_by_user_id,
+                quote_author_uid,
                 Some(live_count),
             )
             .await;
+            state.mark_achievement_dirty(chat_id.0, added_by_user_id);
+            if let Some(author_uid) = quote_author_uid {
+                state.mark_achievement_dirty(chat_id.0, author_uid);
+            }
         }
     } else {
         let _ = quotes::sync_pack_state(state.db.pool(), pack.id, live_count, None).await;
