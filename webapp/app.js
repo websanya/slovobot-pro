@@ -829,11 +829,23 @@ async function renderStatsTab() {
   const body = el('div', {}, [el('div', { class: 'card muted', text: 'Загружаем статистику...' })]);
   $content.appendChild(body);
 
+  const statsApi = async (url) => {
+    try {
+      return await apiJson(url);
+    } catch (e) {
+      const msg = `${String((e && e.message) || '')} ${String((e && e.reason) || '')}`;
+      if (/отключ|disabled/i.test(msg)) {
+        throw new Error('Модуль статистики выключен в настройках чата.');
+      }
+      throw e;
+    }
+  };
+
   try {
     const [overview, heatmap, me] = await Promise.all([
-      apiJson(`/api/v1/stats/overview?chat_id=${state.chatId}&period=${state.statsPeriod}`),
-      apiJson(`/api/v1/stats/heatmap?chat_id=${state.chatId}`),
-      apiJson(`/api/v1/stats/me?chat_id=${state.chatId}`),
+      statsApi(`/api/v1/stats/overview?chat_id=${state.chatId}&period=${state.statsPeriod}`),
+      statsApi(`/api/v1/stats/heatmap?chat_id=${state.chatId}`),
+      statsApi(`/api/v1/stats/me?chat_id=${state.chatId}`),
     ]);
     clear(body);
 
@@ -964,6 +976,15 @@ async function renderStatsTab() {
           `/api/v1/stats/categories?chat_id=${state.chatId}&category=${encodeURIComponent(cat)}&period=${encodeURIComponent(state.statsPeriod === 'today' ? '7d' : state.statsPeriod)}`
         );
         clear(catList);
+        if (state.statsPeriod === 'today') {
+          catList.appendChild(
+            el('div', {
+              class: 'muted',
+              text: 'За последние 7 дней (минимальное окно для категорий)',
+              style: 'margin-bottom:6px;font-size:12px;',
+            })
+          );
+        }
         if (typeof res.chat_pct === 'number' && (res.total_words ?? 0) > 0) {
           catList.appendChild(
             el('div', {
@@ -1128,18 +1149,37 @@ async function renderHomeTab() {
     if (gen !== state.viewGen) return;
     holder.remove();
 
-    const grid = el('div', { class: 'hud-grid' }, [
-      hudTile('/assets/badge-daily.webp', 'Игры дня', data.human_today || data.pidor_today ? `${data.human_today ? '👑 ' + data.human_today : ''} ${data.pidor_today ? '🌈 ' + data.pidor_today : ''}`.trim() : 'Еще не разыграны'),
-      hudTile('/assets/badge-crown.webp', 'Корона токсика', data.toxic_holder || 'Свободна'),
-      hudTile('/assets/badge-shield.webp', 'Без мата', `Держатся: ${data.active_nomat}`),
-      hudTile('/assets/badge-quote.webp', 'Стикерпаки', `Паков: ${data.packs_count}`),
-    ]);
-    $content.appendChild(grid);
+    const mods = data.modules || null;
+    const modOn = (name) => (mods ? !!mods[name] : true);
 
-    $content.appendChild(
-      el('div', { class: 'card' }, [
-        el('div', { class: 'card-title', text: `📊 Сегодня сообщений: ${data.messages_today}` }),
-        el('div', { style: 'display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px' }, [
+    const tiles = [];
+    if (modOn('daily')) {
+      tiles.push(
+        hudTile('/assets/badge-daily.webp', 'Игры дня', data.human_today || data.pidor_today ? `${data.human_today ? '👑 ' + data.human_today : ''} ${data.pidor_today ? '🌈 ' + data.pidor_today : ''}`.trim() : 'Еще не разыграны')
+      );
+    }
+    if (modOn('challenges')) {
+      tiles.push(hudTile('/assets/badge-crown.webp', 'Корона токсика', data.toxic_holder || 'Свободна'));
+      tiles.push(hudTile('/assets/badge-shield.webp', 'Без мата', `Держатся: ${data.active_nomat}`));
+    }
+    if (modOn('quotes')) {
+      tiles.push(hudTile('/assets/badge-quote.webp', 'Стикерпаки', `Паков: ${data.packs_count}`));
+    }
+    if (tiles.length) {
+      $content.appendChild(el('div', { class: 'hud-grid' }, tiles));
+    }
+
+    const showStatsCard = modOn('stats');
+    const showQuizBtn = modOn('miniapp');
+    const showAnekBtn = modOn('fun');
+    if (showStatsCard || showQuizBtn || showAnekBtn) {
+      const cardBody = [];
+      if (showStatsCard) {
+        cardBody.push(el('div', { class: 'card-title', text: `📊 Сегодня сообщений: ${data.messages_today}` }));
+      }
+      const buttons = [];
+      if (showQuizBtn) {
+        buttons.push(
           el('button', {
             class: 'btn',
             type: 'button',
@@ -1151,7 +1191,11 @@ async function renderHomeTab() {
               syncTabs();
               renderActiveTab();
             },
-          }),
+          })
+        );
+      }
+      if (showAnekBtn) {
+        buttons.push(
           el('button', {
             class: 'btn secondary',
             type: 'button',
@@ -1175,10 +1219,20 @@ async function renderHomeTab() {
                 }
               );
             },
-          }),
-        ]),
-      ])
-    );
+          })
+        );
+      }
+      if (buttons.length) {
+        cardBody.push(el('div', { style: `display:grid;grid-template-columns:repeat(${buttons.length},1fr);gap:8px;margin-top:10px` }, buttons));
+      }
+      $content.appendChild(el('div', { class: 'card' }, cardBody));
+    }
+
+    if (mods && !mods.daily && !mods.challenges && !mods.quotes && !mods.stats && !mods.miniapp && !mods.fun) {
+      $content.appendChild(
+        el('div', { class: 'card muted', text: 'Все дополнительные модули сейчас выключены' })
+      );
+    }
   } catch (err) {
     if (gen !== state.viewGen) return;
     holder.textContent = err.message;
@@ -1430,6 +1484,12 @@ async function renderGamesSubTab(gen) {
                         body: { action: 'human' },
                       });
                       showToast(res.message);
+                      if (res.reason === 'not_enough_players') {
+                        state.activeTab = 'play';
+                        state.playSub = 'games';
+                        syncTabs();
+                        renderActiveTab();
+                      }
                     } catch (e) {
                       showToast(e.message);
                     }
@@ -1452,6 +1512,12 @@ async function renderGamesSubTab(gen) {
                         body: { action: 'pidor' },
                       });
                       showToast(res.message);
+                      if (res.reason === 'not_enough_players') {
+                        state.activeTab = 'play';
+                        state.playSub = 'games';
+                        syncTabs();
+                        renderActiveTab();
+                      }
                     } catch (e) {
                       showToast(e.message);
                     }

@@ -203,19 +203,171 @@ pub(super) async fn handle_forget_me_command(
     if !acquire_command_cooldown(bot, state, msg, BotCommand::ForgetMe).await? {
         return Ok(());
     }
-    let cleared =
-        archive::redact_user_texts_in_chat(state.db.pool(), chat_id.0, user.id.0 as i64).await?;
+    // Двухшаговое подтверждение: удаление только по кнопке `fgm:do:<uid>` от автора команды.
+    let uid = user.id.0;
     let label = user_display_name(user).replace('@', "＠");
-    state.outbound.enqueue_html(
+    let text = format!(
+        "🔒 <b>Удаление сохраненных текстов</b>\n\n\
+         <b>{label}</b>, подтвердите удаление: стираются прошлые сохраненные тексты ваших сообщений \
+         и дневные сводки в этом чате.\n\n\
+         Числовые счетчики статистики, счетчики слов и уже созданные стикеры-цитаты остаются. \
+         Новые сообщения продолжат сохраняться, пока в чате включена архивация текстов.",
+        label = escape_html(&label)
+    );
+    let markup = teloxide::types::InlineKeyboardMarkup::new(vec![
+        vec![teloxide::types::InlineKeyboardButton::callback(
+            "✅ Удалить мои тексты",
+            format!("fgm:do:{uid}"),
+        )],
+        vec![teloxide::types::InlineKeyboardButton::callback(
+            "❌ Отмена",
+            format!("fgm:cancel:{uid}"),
+        )],
+    ]);
+    use teloxide::payloads::SendMessageSetters as _;
+    let mut req = bot
+        .send_message(chat_id, text)
+        .parse_mode(teloxide::types::ParseMode::Html)
+        .reply_markup(markup)
+        .reply_parameters(teloxide::types::ReplyParameters::new(msg.id));
+    if let Some(tid) = thread_id {
+        req = req.message_thread_id(tid);
+    }
+    let sent = req
+        .await
+        .inspect_err(|err| state.metrics.record_telegram_error(err))?;
+    crate::bot::telegram::schedule_linked_message_cleanup(
         bot,
         state,
         chat_id,
-        thread_id,
+        sent.id,
+        std::time::Duration::from_secs(90),
         Some(msg.id),
-        format!(
-            "✅ Готово, <b>{}</b>: ваши сохраненные тексты сообщений в этом чате удалены (обработано записей: <b>{cleared}</b>). Персональная статистика, счетчики слов и уже созданные цитаты-стикеры сохранены; сбор новых сообщений не отключается.",
-            escape_html(&label)
-        ),
-    );
+        None,
+    )
+    .await?;
     Ok(())
+}
+
+/// Разбирает callback `fgm:<do|cancel>:<owner_uid>` из группового `/forget_me`.
+fn parse_group_forget_me_callback(data: &str) -> Option<(&str, u64)> {
+    let rest = data.strip_prefix("fgm:")?;
+    let (action, uid) = rest.split_once(':')?;
+    let owner_uid = uid.parse().ok()?;
+    match action {
+        "do" | "cancel" => Some((action, owner_uid)),
+        _ => None,
+    }
+}
+
+/// Обрабатывает кнопки подтверждения группового `/forget_me` (`fgm:*`).
+pub(in crate::bot::handlers) async fn handle_group_forget_me_callback(
+    bot: &AppBot,
+    state: &AppState,
+    q: &teloxide::types::CallbackQuery,
+) -> AppResult<()> {
+    use teloxide::payloads::AnswerCallbackQuerySetters as _;
+    let Some(data) = q.data.as_deref() else {
+        return Ok(());
+    };
+    let Some((action, owner_uid)) = parse_group_forget_me_callback(data) else {
+        let _ = bot
+            .answer_callback_query(q.id.clone())
+            .text("Запрос устарел, отправьте /forget_me заново.")
+            .await;
+        return Ok(());
+    };
+    let Some(msg) = q.regular_message() else {
+        let _ = bot
+            .answer_callback_query(q.id.clone())
+            .text("Запрос устарел, отправьте /forget_me заново.")
+            .await;
+        return Ok(());
+    };
+    if !is_group_chat(&msg.chat) {
+        let _ = bot
+            .answer_callback_query(q.id.clone())
+            .text("Запрос устарел, отправьте /forget_me заново.")
+            .await;
+        return Ok(());
+    }
+    if q.from.id.0 != owner_uid {
+        bot.answer_callback_query(q.id.clone())
+            .text("Подтвердить или отменить удаление может только автор команды.")
+            .show_alert(true)
+            .await?;
+        return Ok(());
+    }
+    use teloxide::payloads::EditMessageTextSetters as _;
+    if action == "cancel" {
+        bot.edit_message_text(
+            msg.chat.id,
+            msg.id,
+            "Удаление сохраненных текстов отменено.",
+        )
+        .reply_markup(teloxide::types::InlineKeyboardMarkup::default())
+        .await?;
+        let _ = bot.answer_callback_query(q.id.clone()).await;
+        return Ok(());
+    }
+    if let Err(err) =
+        archive::redact_user_texts_in_chat(state.db.pool(), msg.chat.id.0, owner_uid as i64).await
+    {
+        tracing::warn!(
+            chat_id = msg.chat.id.0,
+            user_id = owner_uid,
+            error = %err,
+            "group forget_me redaction failed"
+        );
+        let _ = bot
+            .answer_callback_query(q.id.clone())
+            .text("Не удалось удалить тексты, попробуйте еще раз.")
+            .show_alert(true)
+            .await;
+        return Ok(());
+    }
+    let name = user_display_name(&q.from).replace('@', "＠");
+    let text = format!(
+        "✅ Готово, <b>{name}</b>: прошлые сохраненные тексты в этом чате удалены. \
+         Числовые счетчики статистики, счетчики слов и созданные стикеры-цитаты сохранены; новые сообщения \
+         продолжат сохраняться, пока включена архивация текстов.",
+        name = escape_html(&name)
+    );
+    let _ = bot
+        .edit_message_text(msg.chat.id, msg.id, text)
+        .parse_mode(teloxide::types::ParseMode::Html)
+        .reply_markup(teloxide::types::InlineKeyboardMarkup::default())
+        .await
+        .inspect_err(|err| {
+            tracing::warn!(chat_id = msg.chat.id.0, error = %err, "group forget_me edit failed");
+        });
+    let _ = bot.answer_callback_query(q.id.clone()).await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_group_forget_me_callback;
+
+    #[test]
+    fn parse_group_forget_me_callback_accepts_do_and_cancel() {
+        assert_eq!(
+            parse_group_forget_me_callback("fgm:do:42"),
+            Some(("do", 42))
+        );
+        assert_eq!(
+            parse_group_forget_me_callback("fgm:cancel:42"),
+            Some(("cancel", 42))
+        );
+    }
+
+    #[test]
+    fn parse_group_forget_me_callback_rejects_invalid() {
+        assert_eq!(parse_group_forget_me_callback("fgm:"), None);
+        assert_eq!(parse_group_forget_me_callback("fgm:do:"), None);
+        assert_eq!(parse_group_forget_me_callback("fgm:maybe:42"), None);
+        assert_eq!(parse_group_forget_me_callback("fgm:do:abc"), None);
+        assert_eq!(parse_group_forget_me_callback("fgm:do:42:extra"), None);
+        assert_eq!(parse_group_forget_me_callback("fm:do:42"), None);
+    }
 }

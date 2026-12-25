@@ -1582,16 +1582,41 @@ async fn welcome_promotion_edit_dm_forget_me_and_non_silent_dm_commands() {
     assert!(
         picker.fields["reply_markup"]
             .to_string()
-            .contains(&format!("fm:{GROUP}"))
+            .contains(&format!("fm:ask:{GROUP}"))
     );
+    ctx.mock.take_requests();
+    ctx.mock
+        .set_response("editMessageText", message(USER, 60, BOT_ID, "Confirm"));
+    // Legacy 1-click button must show the confirmation screen without deleting anything.
+    ctx.callback(
+        "fm_pick_legacy",
+        USER,
+        &format!("fm:{GROUP}"),
+        message(USER, 60, BOT_ID, "Picker"),
+    )
+    .await;
+    let confirm_edit = only_request(&ctx.mock, "editMessageText");
+    assert!(
+        confirm_edit.fields["reply_markup"]
+            .to_string()
+            .contains(&format!("fm:do:{GROUP}"))
+    );
+    let still_there: Option<String> =
+        sqlx::query_scalar("SELECT text FROM messages WHERE chat_id = $1 AND message_id = 51")
+            .bind(GROUP)
+            .fetch_one(ctx.pool())
+            .await
+            .unwrap();
+    assert!(still_there.is_some());
+
     ctx.mock.take_requests();
     ctx.mock
         .set_response("editMessageText", message(USER, 60, BOT_ID, "Done"));
     ctx.callback(
-        "fm_pick",
+        "fm_do_group",
         USER,
-        &format!("fm:{GROUP}"),
-        message(USER, 60, BOT_ID, "Picker"),
+        &format!("fm:do:{GROUP}"),
+        message(USER, 60, BOT_ID, "Confirm"),
     )
     .await;
     let remaining: Option<String> =
@@ -1602,7 +1627,7 @@ async fn welcome_promotion_edit_dm_forget_me_and_non_silent_dm_commands() {
             .unwrap();
     assert_eq!(remaining, None);
 
-    // The all-groups action also invalidates the saved summary of each affected group.
+    // The all-groups action also requires confirmation and invalidates each affected summary.
     use slovobot_pro::features::ai_summary::{load_latest_daily_summary, save_daily_summary};
     ctx.send(message(GROUP, 52, USER, "Еще одно сообщение в группе"))
         .await;
@@ -1610,10 +1635,23 @@ async fn welcome_promotion_edit_dm_forget_me_and_non_silent_dm_commands() {
         .await
         .unwrap();
     ctx.callback(
-        "fm_all",
+        "fm_all_legacy",
         USER,
         "fm:all",
         message(USER, 60, BOT_ID, "Picker"),
+    )
+    .await;
+    assert!(
+        load_latest_daily_summary(ctx.pool(), GROUP)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    ctx.callback(
+        "fm_all_do",
+        USER,
+        "fm:do:all",
+        message(USER, 60, BOT_ID, "Confirm"),
     )
     .await;
     assert!(
@@ -1629,8 +1667,8 @@ async fn welcome_promotion_edit_dm_forget_me_and_non_silent_dm_commands() {
     ctx.callback(
         "fm_repeat",
         USER,
-        "fm:all",
-        message(USER, 60, BOT_ID, "Picker"),
+        "fm:do:all",
+        message(USER, 60, BOT_ID, "Confirm"),
     )
     .await;
     assert_eq!(

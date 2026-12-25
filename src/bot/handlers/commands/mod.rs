@@ -45,6 +45,7 @@ use crate::bot::quote_handler::{
 };
 #[cfg(feature = "fun")]
 use crate::bot::telegram::CollapseThresholds;
+#[cfg(feature = "challenges")]
 use crate::bot::telegram::EventNotice;
 #[cfg(any(feature = "quotes", feature = "fun"))]
 use crate::bot::telegram::spawn_chat_action;
@@ -119,6 +120,8 @@ use stats_app::*;
 #[cfg(feature = "stats")]
 pub(in crate::bot::handlers) use stats_app::{handle_stat_callback, handle_top_callback};
 
+pub(in crate::bot::handlers) use privacy::handle_group_forget_me_callback;
+
 pub(in crate::bot::handlers) async fn dispatch_command(
     bot: &AppBot,
     state: &AppState,
@@ -133,15 +136,74 @@ pub(in crate::bot::handlers) async fn dispatch_command(
         return Ok(());
     }
     if is_group_chat(&msg.chat) && !modules.is_enabled(feature) {
-        state.outbound.enqueue_event_notice(
-            bot,
-            state,
-            msg.chat.id,
-            msg.thread_id,
-            Some(msg.id),
-            EventNotice::Hint,
-            modules::disabled_module_message(feature),
-        );
+        if !modules::claim_disabled_module_notice(msg.chat.id.0, feature) {
+            return Ok(());
+        }
+        let text = modules::disabled_module_message(feature);
+        match modules::disabled_module_markup(msg.chat.id.0, &state.bot_username) {
+            Some(markup) => {
+                let bot = bot.clone();
+                let task_state = state.clone();
+                let chat_id = msg.chat.id;
+                let thread_id = msg.thread_id;
+                let msg_id = msg.id;
+                state.tasks.spawn(async move {
+                    let state = task_state;
+                    use teloxide::payloads::SendMessageSetters as _;
+                    let mut req = bot
+                        .send_message(chat_id, text)
+                        .parse_mode(teloxide::types::ParseMode::Html)
+                        .reply_markup(markup)
+                        .link_preview_options(teloxide::types::LinkPreviewOptions {
+                            is_disabled: true,
+                            url: None,
+                            prefer_small_media: false,
+                            prefer_large_media: false,
+                            show_above_text: false,
+                        })
+                        .reply_parameters(teloxide::types::ReplyParameters::new(msg_id));
+                    if let Some(tid) = thread_id {
+                        req = req.message_thread_id(tid);
+                    }
+                    match req.await {
+                        Ok(sent) => {
+                            if let Err(err) = crate::bot::telegram::schedule_linked_message_cleanup(
+                                &bot,
+                                &state,
+                                chat_id,
+                                sent.id,
+                                Duration::from_secs(90),
+                                Some(msg_id),
+                                None,
+                            )
+                            .await
+                            {
+                                tracing::warn!(
+                                    chat_id = chat_id.0,
+                                    error = %err,
+                                    "disabled module notice cleanup failed"
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            state.metrics.record_telegram_error(&err);
+                            modules::release_disabled_module_notice(chat_id.0, feature);
+                        }
+                    }
+                });
+            }
+            None => {
+                state.outbound.enqueue_auto_delete_html_with_trigger(
+                    bot,
+                    state,
+                    msg.chat.id,
+                    msg.thread_id,
+                    Some(msg.id),
+                    text,
+                    Duration::from_secs(90),
+                );
+            }
+        }
         return Ok(());
     }
 
@@ -266,16 +328,15 @@ async fn run_command(
                     markup,
                 );
             } else {
-                if let Some(target_chat) = args
-                    .trim()
-                    .strip_prefix("cfg_")
-                    .and_then(|raw| raw.parse::<i64>().ok())
+                if let Some((target_chat, section)) =
+                    dm_settings::parse_settings_deep_link(args.trim())
                 {
-                    return dm_settings::handle_dm_settings_entry(
+                    return dm_settings::handle_dm_settings_entry_with_section(
                         bot,
                         state,
                         msg,
                         Some(target_chat),
+                        section,
                     )
                     .await;
                 }

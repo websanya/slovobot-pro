@@ -15,29 +15,9 @@ use crate::bot::telegram::send_content_html_keep_parent;
 use crate::db::daily_games::CallerParticipation;
 use crate::features::text::escape_html;
 use crate::webapp::middleware::{
-    ApiError, VerifiedWebAppUser, WebAppRuntime, api_error, verify_chat_member,
+    ApiError, VerifiedWebAppUser, WebAppRuntime, api_error, require_module, resolve_chat_timezone,
+    verify_chat_member,
 };
-
-async fn require_module(
-    rt: &WebAppRuntime,
-    chat_id: i64,
-    module: FeatureModule,
-) -> Result<ChatModules, ApiError> {
-    let mods = rt
-        .state
-        .chat_settings()
-        .chat_modules(chat_id)
-        .await
-        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "db_error", "Ошибка БД."))?;
-    if !mods.is_enabled(module) {
-        return Err(api_error(
-            StatusCode::FORBIDDEN,
-            "module_disabled",
-            "Этот модуль отключен в настройках чата.",
-        ));
-    }
-    Ok(mods)
-}
 
 pub fn hub_routes() -> Router<Arc<WebAppRuntime>> {
     Router::new()
@@ -118,38 +98,62 @@ async fn today_handler(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let _access = verify_chat_member(&rt, chat_id, user.user.id).await?;
     let pool = rt.state.db.pool();
+    let tz = resolve_chat_timezone(pool, chat_id).await;
+    let mods = rt
+        .state
+        .chat_settings()
+        .chat_modules(chat_id)
+        .await
+        .map_err(|err| {
+            tracing::warn!(
+                chat_id,
+                error = %err,
+                "webapp today failed loading chat modules"
+            );
+            api_error(StatusCode::INTERNAL_SERVER_ERROR, "db_error", "Ошибка БД.")
+        })?;
 
-    let msgs_today: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)::BIGINT FROM messages
-         WHERE chat_id = $1
-           AND created_at >= (date_trunc('day', NOW() AT TIME ZONE 'Europe/Moscow') AT TIME ZONE 'Europe/Moscow')
-           AND analytics_counted = TRUE",
-    )
-    .bind(chat_id)
-    .fetch_one(pool)
-    .await
-    .unwrap_or(0);
+    let msgs_today: i64 = if mods.is_enabled(FeatureModule::Stats) {
+        sqlx::query_scalar(
+            "SELECT COUNT(*)::BIGINT FROM messages
+             WHERE chat_id = $1
+               AND created_at >= (date_trunc('day', NOW() AT TIME ZONE $2) AT TIME ZONE $2)
+               AND analytics_counted = TRUE",
+        )
+        .bind(chat_id)
+        .bind(&tz)
+        .fetch_one(pool)
+        .await
+        .unwrap_or(0)
+    } else {
+        0
+    };
 
-    let winners: Vec<DailyWinnerRow> = sqlx::query_as(
-        r#"
-        SELECT
-            r.game_kind,
-            COALESCE(
-                NULLIF(TRIM(CONCAT_WS(' ', u.first_name, u.last_name)), ''),
-                NULLIF(u.username, ''),
-                'id:' || r.winner_user_id::TEXT
-            ) AS display_name
-        FROM daily_game_rolls r
-        LEFT JOIN users u ON u.user_id = r.winner_user_id
-        WHERE r.chat_id = $1
-          AND r.revealed = TRUE
-          AND r.roll_date = (NOW() AT TIME ZONE 'Europe/Moscow')::date
-        "#,
-    )
-    .bind(chat_id)
-    .fetch_all(pool)
-    .await
-    .unwrap_or_default();
+    let winners: Vec<DailyWinnerRow> = if mods.is_enabled(FeatureModule::Daily) {
+        sqlx::query_as(
+            r#"
+            SELECT
+                r.game_kind,
+                COALESCE(
+                    NULLIF(TRIM(CONCAT_WS(' ', u.first_name, u.last_name)), ''),
+                    NULLIF(u.username, ''),
+                    'id:' || r.winner_user_id::TEXT
+                ) AS display_name
+            FROM daily_game_rolls r
+            LEFT JOIN users u ON u.user_id = r.winner_user_id
+            WHERE r.chat_id = $1
+              AND r.revealed = TRUE
+              AND r.roll_date = (NOW() AT TIME ZONE $2)::date
+            "#,
+        )
+        .bind(chat_id)
+        .bind(&tz)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     let human_today = winners
         .iter()
@@ -160,38 +164,47 @@ async fn today_handler(
         .find(|w| w.game_kind == "pidor")
         .map(|w| w.display_name.clone());
 
-    let toxic_holder: Option<String> = sqlx::query_scalar(
-        r#"
-        SELECT COALESCE(
-            NULLIF(TRIM(CONCAT_WS(' ', u.first_name, u.last_name)), ''),
-            NULLIF(u.username, ''),
-            'id:' || t.current_user_id::TEXT
+    let (toxic_holder, active_nomat) = if mods.is_enabled(FeatureModule::Challenges) {
+        let toxic_holder: Option<String> = sqlx::query_scalar(
+            r#"
+            SELECT COALESCE(
+                NULLIF(TRIM(CONCAT_WS(' ', u.first_name, u.last_name)), ''),
+                NULLIF(u.username, ''),
+                'id:' || t.current_user_id::TEXT
+            )
+            FROM toxic_state t
+            LEFT JOIN users u ON u.user_id = t.current_user_id
+            WHERE t.chat_id = $1 AND t.current_user_id IS NOT NULL
+            "#,
         )
-        FROM toxic_state t
-        LEFT JOIN users u ON u.user_id = t.current_user_id
-        WHERE t.chat_id = $1 AND t.current_user_id IS NOT NULL
-        "#,
-    )
-    .bind(chat_id)
-    .fetch_optional(pool)
-    .await
-    .ok()
-    .flatten();
+        .bind(chat_id)
+        .fetch_optional(pool)
+        .await
+        .ok()
+        .flatten();
 
-    let active_nomat: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)::BIGINT FROM nofuck_challenges WHERE chat_id = $1 AND active = TRUE",
-    )
-    .bind(chat_id)
-    .fetch_one(pool)
-    .await
-    .unwrap_or(0);
+        let active_nomat: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::BIGINT FROM nofuck_challenges WHERE chat_id = $1 AND active = TRUE",
+        )
+        .bind(chat_id)
+        .fetch_one(pool)
+        .await
+        .unwrap_or(0);
 
-    let packs_count: i64 =
+        (toxic_holder, active_nomat)
+    } else {
+        (None, 0)
+    };
+
+    let packs_count: i64 = if mods.is_enabled(FeatureModule::Quotes) {
         sqlx::query_scalar("SELECT COUNT(*)::BIGINT FROM sticker_packs WHERE chat_id = $1")
             .bind(chat_id)
             .fetch_one(pool)
             .await
-            .unwrap_or(0);
+            .unwrap_or(0)
+    } else {
+        0
+    };
 
     Ok(Json(json!({
         "messages_today": msgs_today,
@@ -200,7 +213,45 @@ async fn today_handler(
         "toxic_holder": toxic_holder,
         "active_nomat": active_nomat,
         "packs_count": packs_count,
+        "modules": {
+            "stats": mods.is_enabled(FeatureModule::Stats),
+            "reputation": mods.is_enabled(FeatureModule::Reputation),
+            "quotes": mods.is_enabled(FeatureModule::Quotes),
+            "daily": mods.is_enabled(FeatureModule::Daily),
+            "challenges": mods.is_enabled(FeatureModule::Challenges),
+            "fun": mods.is_enabled(FeatureModule::Fun),
+            "miniapp": mods.is_enabled(FeatureModule::MiniApp),
+        },
     })))
+}
+
+#[cfg(feature = "daily")]
+fn scheduled_roll_response(
+    outcome: crate::bot::handlers::daily_games::ScheduledRollOutcome,
+) -> (bool, &'static str, &'static str) {
+    use crate::bot::handlers::daily_games::ScheduledRollOutcome;
+    match outcome {
+        ScheduledRollOutcome::Published => (true, "published", "Розыгрыш опубликован в чат."),
+        ScheduledRollOutcome::AlreadyRolled => (
+            false,
+            "already_rolled",
+            "Сегодня этот розыгрыш уже проведен.",
+        ),
+        ScheduledRollOutcome::InProgress => (false, "in_progress", "Розыгрыш уже выполняется."),
+        ScheduledRollOutcome::Disabled => {
+            (false, "disabled", "Розыгрыш отключен в настройках чата.")
+        }
+        ScheduledRollOutcome::NotEnoughPlayers => (
+            false,
+            "not_enough_players",
+            "Недостаточно участников для розыгрыша (нужно минимум 2). Запишитесь во вкладке «Игры».",
+        ),
+        ScheduledRollOutcome::TransientError => (
+            false,
+            "transient_error",
+            "Временная ошибка, попробуйте позже.",
+        ),
+    }
 }
 
 async fn reputation_handler(
@@ -500,7 +551,7 @@ async fn publish_handler(
             } else {
                 crate::features::daily_games::DailyGameKind::Pidor
             };
-            let ran = crate::bot::handlers::daily_games::run_scheduled_daily_roll(
+            let outcome = crate::bot::handlers::daily_games::run_scheduled_daily_roll_outcome(
                 &rt.bot,
                 &rt.state,
                 ChatId(chat_id),
@@ -516,10 +567,17 @@ async fn publish_handler(
                     "Не удалось провести розыгрыш.",
                 )
             })?;
+            let (published, reason, message) = scheduled_roll_response(outcome);
+            if !published {
+                rt.state
+                    .command_cooldowns
+                    .clear_user(chat_id, user.user.id, Some(cooldown_cmd));
+            }
             Ok(Json(json!({
                 "ok": true,
-                "published": ran,
-                "message": if ran { "Розыгрыш опубликован в чат." } else { "Сегодня этот розыгрыш уже проведен." }
+                "published": published,
+                "reason": reason,
+                "message": message,
             })))
         }
         "anek" => {
@@ -972,4 +1030,65 @@ async fn patch_admin_settings_handler(
     }
 
     Ok(Json(json!({ "ok": true })))
+}
+
+#[cfg(all(test, feature = "daily"))]
+mod tests {
+    use super::scheduled_roll_response;
+    use crate::bot::handlers::daily_games::ScheduledRollOutcome;
+
+    #[test]
+    fn published() {
+        let (published, reason, message) = scheduled_roll_response(ScheduledRollOutcome::Published);
+        assert!(published);
+        assert_eq!(reason, "published");
+        assert_eq!(message, "Розыгрыш опубликован в чат.");
+    }
+
+    #[test]
+    fn already_rolled() {
+        let (published, reason, message) =
+            scheduled_roll_response(ScheduledRollOutcome::AlreadyRolled);
+        assert!(!published);
+        assert_eq!(reason, "already_rolled");
+        assert_eq!(message, "Сегодня этот розыгрыш уже проведен.");
+    }
+
+    #[test]
+    fn in_progress() {
+        let (published, reason, message) =
+            scheduled_roll_response(ScheduledRollOutcome::InProgress);
+        assert!(!published);
+        assert_eq!(reason, "in_progress");
+        assert_eq!(message, "Розыгрыш уже выполняется.");
+    }
+
+    #[test]
+    fn disabled() {
+        let (published, reason, message) = scheduled_roll_response(ScheduledRollOutcome::Disabled);
+        assert!(!published);
+        assert_eq!(reason, "disabled");
+        assert_eq!(message, "Розыгрыш отключен в настройках чата.");
+    }
+
+    #[test]
+    fn not_enough_players() {
+        let (published, reason, message) =
+            scheduled_roll_response(ScheduledRollOutcome::NotEnoughPlayers);
+        assert!(!published);
+        assert_eq!(reason, "not_enough_players");
+        assert_eq!(
+            message,
+            "Недостаточно участников для розыгрыша (нужно минимум 2). Запишитесь во вкладке «Игры»."
+        );
+    }
+
+    #[test]
+    fn transient_error() {
+        let (published, reason, message) =
+            scheduled_roll_response(ScheduledRollOutcome::TransientError);
+        assert!(!published);
+        assert_eq!(reason, "transient_error");
+        assert_eq!(message, "Временная ошибка, попробуйте позже.");
+    }
 }

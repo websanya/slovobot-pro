@@ -18,13 +18,15 @@ use teloxide::types::{
 use tracing::warn;
 
 use crate::bot::avatar::fetch_user_avatar;
+use crate::bot::modules::FeatureModule;
 use crate::db::stats::{self as db_stats, StatsPeriod};
 use crate::features::text::{capitalize_first, escape_html, format_number, plural_ru};
 use crate::render::StatCardInput;
 use crate::webapp::auth::LaunchTab;
 use crate::webapp::build_direct_link;
 use crate::webapp::middleware::{
-    ApiError, VerifiedWebAppUser, WebAppRuntime, api_error, verify_chat_member,
+    ApiError, VerifiedWebAppUser, WebAppRuntime, api_error, require_module, resolve_chat_timezone,
+    verify_chat_member,
 };
 
 #[derive(Debug, Deserialize)]
@@ -75,6 +77,7 @@ async fn overview_handler(
     State(rt): State<Arc<WebAppRuntime>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     verify_chat_member(&rt, query.chat_id, user.user.id).await?;
+    let mods = require_module(&rt, query.chat_id, FeatureModule::Stats).await?;
     let period = query
         .period
         .as_deref()
@@ -105,22 +108,26 @@ async fn overview_handler(
     )
     .await
     .unwrap_or_default();
-    let rep_top: Vec<RepRankRow> = sqlx::query_as(
-        r#"
-        SELECT
-            COALESCE(NULLIF(TRIM(CONCAT_WS(' ', u.first_name, u.last_name)), ''), '@' || u.username, 'Участник') AS display_name,
-            rb.balance
-        FROM rep_balances rb
-        JOIN users u ON u.user_id = rb.user_id
-        WHERE rb.chat_id = $1 AND rb.balance > 0
-        ORDER BY rb.balance DESC, u.updated_at ASC, u.user_id ASC
-        LIMIT 10
-        "#,
-    )
-    .bind(query.chat_id)
-    .fetch_all(pool)
-    .await
-    .unwrap_or_default();
+    let rep_top: Vec<RepRankRow> = if mods.is_enabled(FeatureModule::Reputation) {
+        sqlx::query_as(
+            r#"
+            SELECT
+                COALESCE(NULLIF(TRIM(CONCAT_WS(' ', u.first_name, u.last_name)), ''), '@' || u.username, 'Участник') AS display_name,
+                rb.balance
+            FROM rep_balances rb
+            JOIN users u ON u.user_id = rb.user_id
+            WHERE rb.chat_id = $1 AND rb.balance > 0
+            ORDER BY rb.balance DESC, u.updated_at ASC, u.user_id ASC
+            LIMIT 10
+            "#,
+        )
+        .bind(query.chat_id)
+        .fetch_all(pool)
+        .await
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
     Ok(Json(json!({
         "period": period.as_code(),
@@ -158,26 +165,13 @@ async fn heatmap_handler(
     State(rt): State<Arc<WebAppRuntime>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     verify_chat_member(&rt, query.chat_id, user.user.id).await?;
+    require_module(&rt, query.chat_id, FeatureModule::Stats).await?;
     if let Some(cached) = rt.heatmap_cache.get(&query.chat_id).await {
         return Ok(Json(cached));
     }
     let pool = rt.state.db.pool();
 
-    let tz: String = sqlx::query_scalar(
-        r#"
-        SELECT COALESCE(
-            (SELECT p.name
-             FROM daily_game_settings d
-             JOIN pg_timezone_names p ON p.name = d.timezone
-             WHERE d.chat_id = $1),
-            'Europe/Moscow'
-        )
-        "#,
-    )
-    .bind(query.chat_id)
-    .fetch_one(pool)
-    .await
-    .unwrap_or_else(|_| "Europe/Moscow".to_owned());
+    let tz = resolve_chat_timezone(pool, query.chat_id).await;
 
     let cells: Vec<HeatmapCell> = sqlx::query_as(
         r#"
@@ -233,6 +227,7 @@ async fn me_handler(
     State(rt): State<Arc<WebAppRuntime>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     verify_chat_member(&rt, query.chat_id, user.user.id).await?;
+    require_module(&rt, query.chat_id, FeatureModule::Stats).await?;
     let pool = rt.state.db.pool();
 
     let stat = db_stats::get_user_chat_stats(pool, query.chat_id, user.user.id)
@@ -295,6 +290,7 @@ async fn me_card_handler(
     State(rt): State<Arc<WebAppRuntime>>,
 ) -> Result<Response, ApiError> {
     verify_chat_member(&rt, query.chat_id, user.user.id).await?;
+    require_module(&rt, query.chat_id, FeatureModule::Stats).await?;
     let pool = rt.state.db.pool();
 
     let stat = db_stats::get_user_chat_stats(pool, query.chat_id, user.user.id)
@@ -395,6 +391,7 @@ async fn me_share_handler(
     Json(req): Json<ShareMeRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     verify_chat_member(&rt, req.chat_id, user.user.id).await?;
+    require_module(&rt, req.chat_id, FeatureModule::Stats).await?;
     let pool = rt.state.db.pool();
 
     let stat = db_stats::get_user_chat_stats(pool, req.chat_id, user.user.id)
@@ -518,6 +515,7 @@ async fn categories_handler(
     State(rt): State<Arc<WebAppRuntime>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     verify_chat_member(&rt, query.chat_id, user.user.id).await?;
+    require_module(&rt, query.chat_id, FeatureModule::Stats).await?;
     let cat = match query.category.as_deref().unwrap_or("slang") {
         "mat" => "mat",
         "toxic" => "toxic",
@@ -665,6 +663,7 @@ async fn quotes_search_handler(
     State(rt): State<Arc<WebAppRuntime>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     verify_chat_member(&rt, query.chat_id, user.user.id).await?;
+    require_module(&rt, query.chat_id, FeatureModule::Quotes).await?;
     let term = query.q.as_deref().unwrap_or("").trim();
     if term.chars().count() > 80 {
         return Err(api_error(
@@ -738,6 +737,7 @@ async fn quotes_share_handler(
     Json(req): Json<QuoteShareRequest>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     verify_chat_member(&rt, req.chat_id, user.user.id).await?;
+    require_module(&rt, req.chat_id, FeatureModule::Quotes).await?;
     let belongs: Option<(i64,)> = sqlx::query_as(
         r#"
         SELECT spi.id

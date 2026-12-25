@@ -42,8 +42,9 @@ use crate::render::DailyBadgeInput;
 use super::commands::acquire_command_cooldown;
 use super::{spawn_heavy_command, user_display_name};
 
-const MAX_MEMBERSHIP_PROBES: usize = 6;
+const MAX_MEMBERSHIP_PROBES: usize = 16;
 const MEMBERSHIP_PROBE_BUDGET: Duration = Duration::from_secs(5);
+const MEMBERSHIP_RETRY_DELAY: Duration = Duration::from_millis(200);
 const SEND_STEP_TIMEOUT: Duration = Duration::from_secs(8);
 const BADGE_WAIT_TIMEOUT: Duration = Duration::from_secs(8);
 const DAYSTATS_DEBOUNCE: Duration = Duration::from_secs(1);
@@ -457,82 +458,136 @@ enum VerifiedWinnerOutcome {
 }
 
 /// Fail-closed membership verification: probes up to `MAX_MEMBERSHIP_PROBES` shuffled candidates
-/// within `MEMBERSHIP_PROBE_BUDGET`, requiring strictly `>= MIN_PLAYERS` (2) confirmed active
-/// members before returning the first verified candidate. Transient Telegram errors and budget
-/// exhaustion NEVER count as confirmed alive.
-async fn select_verified_winner(
-    bot: &AppBot,
-    chat_id: ChatId,
+/// within `budget`, requiring strictly `>= MIN_PLAYERS` (2) confirmed active members before
+/// returning the first verified candidate. Transient Telegram errors and budget exhaustion NEVER
+/// count as confirmed alive: every transient failure gets exactly one short retry, and any
+/// candidate whose membership stays unconfirmed is never selected as a winner.
+///
+/// `check_member` returns `Ok(true)` for a confirmed active member, `Ok(false)` for a departed,
+/// banned or missing member, and `Err(err)` for Telegram errors.
+async fn select_verified_winner_with<F, Fut>(
     shuffled_candidates: &[crate::db::archive::UserRow],
-) -> VerifiedWinnerOutcome {
-    let deadline = Instant::now() + MEMBERSHIP_PROBE_BUDGET;
+    budget: Duration,
+    retry_delay: Duration,
+    chat_id: i64,
+    mut check_member: F,
+) -> VerifiedWinnerOutcome
+where
+    F: FnMut(i64, Duration) -> Fut,
+    Fut: std::future::Future<Output = Result<bool, teloxide::RequestError>>,
+{
+    let deadline = Instant::now() + budget;
     let mut first_alive: Option<crate::db::archive::UserRow> = None;
     let mut verified_alive = 0usize;
     let mut saw_transient_or_budget = false;
 
-    for cand in shuffled_candidates.iter().take(MAX_MEMBERSHIP_PROBES) {
+    'candidates: for cand in shuffled_candidates.iter().take(MAX_MEMBERSHIP_PROBES) {
         let rem = deadline.saturating_duration_since(Instant::now());
         if rem.is_zero() {
             saw_transient_or_budget = true;
             break;
         }
-        match tokio::time::timeout(
-            rem,
-            bot.get_chat_member(chat_id, UserId(cand.user_id as u64)),
+        match check_member(
+            cand.user_id,
+            deadline.saturating_duration_since(Instant::now()),
         )
         .await
         {
-            Ok(Ok(member)) => {
-                let is_alive = !matches!(
-                    member.kind,
-                    ChatMemberKind::Left
-                        | ChatMemberKind::Banned(_)
-                        | ChatMemberKind::Restricted(teloxide::types::Restricted {
-                            is_member: false,
-                            ..
-                        })
-                );
-                if is_alive {
-                    verified_alive += 1;
-                    if first_alive.is_none() {
-                        first_alive = Some(cand.clone());
-                    }
-                    if verified_alive >= MIN_PLAYERS {
-                        return VerifiedWinnerOutcome::Selected(
-                            first_alive.expect("verified_alive >= MIN_PLAYERS implies first_alive"),
-                        );
-                    }
-                } else {
-                    debug!(
-                        chat_id = chat_id.0,
-                        user_id = cand.user_id,
-                        "skipping departed user in daily game roll"
+            Ok(true) => {
+                verified_alive += 1;
+                if first_alive.is_none() {
+                    first_alive = Some(cand.clone());
+                }
+                if verified_alive >= MIN_PLAYERS {
+                    return VerifiedWinnerOutcome::Selected(
+                        first_alive.expect("verified_alive >= MIN_PLAYERS implies first_alive"),
                     );
                 }
             }
-            Ok(Err(err)) if is_deterministic_missing_member_error(&err) => {
+            Ok(false) => {
                 debug!(
-                    chat_id = chat_id.0,
                     user_id = cand.user_id,
-                    "skipping missing user in daily game roll"
+                    chat_id, "skipping departed user in daily game roll"
                 );
             }
-            Ok(Err(err)) => {
-                saw_transient_or_budget = true;
+            Err(err) if is_deterministic_missing_member_error(&err) => {
                 debug!(
-                    chat_id = chat_id.0,
                     user_id = cand.user_id,
-                    error = %err,
-                    "transient getChatMember error during daily roll; not counting candidate as confirmed"
+                    chat_id, "skipping missing user in daily game roll"
                 );
             }
-            Err(_) => {
-                saw_transient_or_budget = true;
-                debug!(
-                    chat_id = chat_id.0,
-                    "membership probe budget exhausted during daily roll"
-                );
-                break;
+            Err(err) => {
+                let mut should_retry = false;
+                if let teloxide::RequestError::RetryAfter(secs) = &err {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    let wait = retry_delay.max(Duration::from_secs(secs.seconds().into()));
+                    if wait < rem {
+                        tokio::time::sleep(wait).await;
+                        should_retry = true;
+                    } else {
+                        debug!(
+                            user_id = cand.user_id,
+                            chat_id,
+                            retry_after_secs = secs.seconds(),
+                            "retry-after exceeds remaining membership probe budget during daily roll"
+                        );
+                        saw_transient_or_budget = true;
+                        break 'candidates;
+                    }
+                } else {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem > retry_delay {
+                        tokio::time::sleep(retry_delay.min(rem)).await;
+                        should_retry = true;
+                    } else {
+                        saw_transient_or_budget = true;
+                        debug!(
+                            user_id = cand.user_id,
+                            chat_id,
+                            "membership probe budget too small for retry during daily roll"
+                        );
+                    }
+                }
+                if should_retry {
+                    match check_member(
+                        cand.user_id,
+                        deadline.saturating_duration_since(Instant::now()),
+                    )
+                    .await
+                    {
+                        Ok(true) => {
+                            verified_alive += 1;
+                            if first_alive.is_none() {
+                                first_alive = Some(cand.clone());
+                            }
+                            if verified_alive >= MIN_PLAYERS {
+                                return VerifiedWinnerOutcome::Selected(
+                                    first_alive.expect(
+                                        "verified_alive >= MIN_PLAYERS implies first_alive",
+                                    ),
+                                );
+                            }
+                        }
+                        Ok(false) => {}
+                        Err(retry_err) if is_deterministic_missing_member_error(&retry_err) => {}
+                        Err(retry_err) => {
+                            saw_transient_or_budget = true;
+                            debug!(
+                                user_id = cand.user_id,
+                                chat_id,
+                                error = %retry_err,
+                                "second membership probe failed during daily roll; not counting candidate as confirmed"
+                            );
+                            if let teloxide::RequestError::RetryAfter(secs) = &retry_err {
+                                let retry_after = Duration::from_secs(secs.seconds().into());
+                                if retry_after > deadline.saturating_duration_since(Instant::now())
+                                {
+                                    break 'candidates;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -542,6 +597,42 @@ async fn select_verified_winner(
     } else {
         VerifiedWinnerOutcome::InsufficientMembers
     }
+}
+
+/// Thin wrapper over [`select_verified_winner_with`]: probes real Telegram membership with a
+/// per-call timeout, mapping elapsed timeouts to a transient `Io` error so the helper stays
+/// fail-closed.
+async fn select_verified_winner(
+    bot: &AppBot,
+    chat_id: ChatId,
+    shuffled_candidates: &[crate::db::archive::UserRow],
+) -> VerifiedWinnerOutcome {
+    select_verified_winner_with(
+        shuffled_candidates,
+        MEMBERSHIP_PROBE_BUDGET,
+        MEMBERSHIP_RETRY_DELAY,
+        chat_id.0,
+        |user_id, rem| async move {
+            match tokio::time::timeout(rem, bot.get_chat_member(chat_id, UserId(user_id as u64)))
+                .await
+            {
+                Ok(Ok(member)) => Ok(!matches!(
+                    member.kind,
+                    ChatMemberKind::Left
+                        | ChatMemberKind::Banned(_)
+                        | ChatMemberKind::Restricted(teloxide::types::Restricted {
+                            is_member: false,
+                            ..
+                        })
+                )),
+                Ok(Err(err)) => Err(err),
+                Err(_) => Err(teloxide::RequestError::Io(std::sync::Arc::new(
+                    std::io::Error::other("getChatMember probe timed out during daily roll"),
+                ))),
+            }
+        },
+    )
+    .await
 }
 
 fn is_deterministic_missing_member_error(err: &teloxide::RequestError) -> bool {
@@ -571,18 +662,38 @@ fn is_fatal_chat_delivery_error(err: &AppError) -> bool {
     )
 }
 
-/// Запускает тихий авторозыгрыш из фонового планировщика без спама при нехватке игроков.
-pub(crate) async fn run_scheduled_daily_roll(
+/// Structured outcome of a quiet scheduled daily roll (see [`run_scheduled_daily_roll_outcome`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScheduledRollOutcome {
+    Published,
+    AlreadyRolled,
+    InProgress,
+    Disabled,
+    NotEnoughPlayers,
+    TransientError,
+}
+
+fn outcome_after_delivery(delivered: bool) -> ScheduledRollOutcome {
+    if delivered {
+        ScheduledRollOutcome::Published
+    } else {
+        ScheduledRollOutcome::TransientError
+    }
+}
+
+/// Запускает тихий авторозыгрыш из фонового планировщика без спама при нехватке игроков,
+/// возвращая точный исход вместо голого `bool`.
+pub(crate) async fn run_scheduled_daily_roll_outcome(
     bot: &AppBot,
     state: &AppState,
     chat_id: ChatId,
     thread_id: Option<ThreadId>,
     kind: DailyGameKind,
     now: chrono::DateTime<Utc>,
-) -> AppResult<bool> {
+) -> AppResult<ScheduledRollOutcome> {
     let lock_key = (chat_id.0, kind.as_db());
     if !state.daily_rolls_in_progress.insert(lock_key) {
-        return Ok(false);
+        return Ok(ScheduledRollOutcome::InProgress);
     }
     let _guard = ActiveRollGuard {
         set: std::sync::Arc::clone(&state.daily_rolls_in_progress),
@@ -592,16 +703,18 @@ pub(crate) async fn run_scheduled_daily_roll(
         let prepared =
             db_daily::prepare_daily_roll(state.db.pool(), chat_id.0, kind, None, now).await?;
         let candidates = match prepared {
-            PrepareRollOutcome::Disabled
-            | PrepareRollOutcome::AlreadyRolled(_)
-            | PrepareRollOutcome::InProgress
-            | PrepareRollOutcome::NotEnoughPlayers { .. } => return Ok(false),
+            PrepareRollOutcome::Disabled => return Ok(ScheduledRollOutcome::Disabled),
+            PrepareRollOutcome::AlreadyRolled(_) => return Ok(ScheduledRollOutcome::AlreadyRolled),
+            PrepareRollOutcome::InProgress => return Ok(ScheduledRollOutcome::InProgress),
+            PrepareRollOutcome::NotEnoughPlayers { .. } => {
+                return Ok(ScheduledRollOutcome::NotEnoughPlayers);
+            }
             PrepareRollOutcome::PendingReveal {
                 record,
                 sticker_enabled,
                 lease_token,
             } => {
-                return deliver_roll_announcement(
+                let delivered = deliver_roll_announcement(
                     bot,
                     state,
                     chat_id,
@@ -613,7 +726,8 @@ pub(crate) async fn run_scheduled_daily_roll(
                     &lease_token,
                     None,
                 )
-                .await;
+                .await?;
+                return Ok(outcome_after_delivery(delivered));
             }
             PrepareRollOutcome::Candidates {
                 candidates,
@@ -626,10 +740,14 @@ pub(crate) async fn run_scheduled_daily_roll(
             let mut rng = rand::rng();
             weighted_shuffle_candidates(&mut candidates, opposite_winner_id, &mut rng);
         }
-        let VerifiedWinnerOutcome::Selected(chosen_user) =
-            select_verified_winner(bot, chat_id, &candidates).await
-        else {
-            return Ok(false);
+        let chosen_user = match select_verified_winner(bot, chat_id, &candidates).await {
+            VerifiedWinnerOutcome::Selected(user) => user,
+            VerifiedWinnerOutcome::InsufficientMembers => {
+                return Ok(ScheduledRollOutcome::NotEnoughPlayers);
+            }
+            VerifiedWinnerOutcome::TransientCheckError => {
+                return Ok(ScheduledRollOutcome::TransientError);
+            }
         };
         match db_daily::commit_daily_roll(
             state.db.pool(),
@@ -641,11 +759,11 @@ pub(crate) async fn run_scheduled_daily_roll(
         )
         .await?
         {
-            CommitRollOutcome::Disabled
-            | CommitRollOutcome::AlreadyRolled(_)
-            | CommitRollOutcome::InProgress => return Ok(false),
+            CommitRollOutcome::Disabled => return Ok(ScheduledRollOutcome::Disabled),
+            CommitRollOutcome::AlreadyRolled(_) => return Ok(ScheduledRollOutcome::AlreadyRolled),
+            CommitRollOutcome::InProgress => return Ok(ScheduledRollOutcome::InProgress),
             CommitRollOutcome::RetryNeeded if attempt == 0 => continue,
-            CommitRollOutcome::RetryNeeded => return Ok(false),
+            CommitRollOutcome::RetryNeeded => return Ok(ScheduledRollOutcome::TransientError),
             CommitRollOutcome::PendingReveal {
                 record,
                 sticker_enabled,
@@ -656,7 +774,7 @@ pub(crate) async fn run_scheduled_daily_roll(
                 sticker_enabled,
                 lease_token,
             } => {
-                return deliver_roll_announcement(
+                let delivered = deliver_roll_announcement(
                     bot,
                     state,
                     chat_id,
@@ -668,11 +786,12 @@ pub(crate) async fn run_scheduled_daily_roll(
                     &lease_token,
                     None,
                 )
-                .await;
+                .await?;
+                return Ok(outcome_after_delivery(delivered));
             }
         }
     }
-    Ok(false)
+    Ok(ScheduledRollOutcome::TransientError)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1985,7 +2104,8 @@ pub(crate) async fn handle_daily_reg_callback(
         Some("dg:badges") => match daily_badges_today(state.db.pool(), chat_id).await {
             Ok(target_date) => {
                 if !claim_badge_resend_cooldown(chat_id, target_date) {
-                    "Бейджи дня уже отправлялись недавно, прокрутите чуть выше.".to_owned()
+                    "Бейджи дня уже отправлялись недавно. Повторить можно через пару минут."
+                        .to_owned()
                 } else {
                     match db_daily::list_date_revealed_badges(state.db.pool(), chat_id, target_date)
                         .await
@@ -2020,7 +2140,8 @@ pub(crate) async fn handle_daily_reg_callback(
             match target_date {
                 Ok(target_date) => {
                     if !claim_badge_resend_cooldown(chat_id, target_date) {
-                        "Бейджи дня уже отправлялись недавно, прокрутите чуть выше.".to_owned()
+                        "Бейджи дня уже отправлялись недавно. Повторить можно через пару минут."
+                            .to_owned()
                     } else {
                         match db_daily::list_date_revealed_badges(
                             state.db.pool(),
@@ -2760,5 +2881,118 @@ mod tests {
         let mut empty: Vec<UserRow> = Vec::new();
         weighted_shuffle_candidates(&mut empty, Some(1), &mut rng);
         assert!(empty.is_empty());
+    }
+
+    #[tokio::test]
+    async fn select_verified_winner_with_skips_departed_and_selects_alive() {
+        let candidates: Vec<UserRow> = (1..=10i64).map(mk_user).collect();
+        let outcome = select_verified_winner_with(
+            &candidates,
+            Duration::from_secs(5),
+            Duration::ZERO,
+            0,
+            |user_id, _rem| async move { Ok::<bool, teloxide::RequestError>(user_id >= 9) },
+        )
+        .await;
+        let VerifiedWinnerOutcome::Selected(chosen) = outcome else {
+            panic!("expected Selected winner");
+        };
+        assert_eq!(chosen.user_id, 9);
+    }
+
+    #[tokio::test]
+    async fn select_verified_winner_with_retries_once_on_transient_error() {
+        let candidates: Vec<UserRow> = vec![mk_user(1), mk_user(2)];
+        let probes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probes_cb = std::sync::Arc::clone(&probes);
+        let outcome = select_verified_winner_with(
+            &candidates,
+            Duration::from_secs(5),
+            Duration::ZERO,
+            0,
+            |user_id, _rem| {
+                let probes = std::sync::Arc::clone(&probes_cb);
+                async move {
+                    let seen = probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let first_probe_failed = user_id == 1 && seen == 0;
+                    let result: Result<bool, teloxide::RequestError> = if first_probe_failed {
+                        Err(teloxide::RequestError::Io(std::sync::Arc::new(
+                            std::io::Error::other("transient probe failure"),
+                        )))
+                    } else {
+                        Ok(true)
+                    };
+                    result
+                }
+            },
+        )
+        .await;
+        let VerifiedWinnerOutcome::Selected(chosen) = outcome else {
+            panic!("expected Selected winner");
+        };
+        assert_eq!(chosen.user_id, 1);
+        assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn select_verified_winner_with_fail_closed_on_transient_errors() {
+        let candidates: Vec<UserRow> = vec![mk_user(1), mk_user(2), mk_user(3)];
+        let outcome = select_verified_winner_with(
+            &candidates,
+            Duration::from_secs(5),
+            Duration::ZERO,
+            0,
+            |_user_id, _rem| async move {
+                let err = teloxide::RequestError::Io(std::sync::Arc::new(std::io::Error::other(
+                    "transient probe failure",
+                )));
+                Err(err)
+            },
+        )
+        .await;
+        assert!(matches!(
+            outcome,
+            VerifiedWinnerOutcome::TransientCheckError
+        ));
+    }
+
+    #[tokio::test]
+    async fn select_verified_winner_with_retry_after_beyond_budget_breaks_without_retry() {
+        let candidates: Vec<UserRow> = vec![mk_user(1)];
+        let probes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let probes_cb = std::sync::Arc::clone(&probes);
+        let outcome = select_verified_winner_with(
+            &candidates,
+            Duration::from_secs(5),
+            Duration::ZERO,
+            0,
+            |_user_id, _rem| {
+                let probes = std::sync::Arc::clone(&probes_cb);
+                async move {
+                    probes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Err(teloxide::RequestError::RetryAfter(
+                        teloxide::types::Seconds::from_seconds(10),
+                    ))
+                }
+            },
+        )
+        .await;
+        assert!(matches!(
+            outcome,
+            VerifiedWinnerOutcome::TransientCheckError
+        ));
+        assert_eq!(probes.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn outcome_after_delivery_maps_false_to_transient_error() {
+        assert!(matches!(
+            outcome_after_delivery(true),
+            ScheduledRollOutcome::Published
+        ));
+        assert!(matches!(
+            outcome_after_delivery(false),
+            ScheduledRollOutcome::TransientError
+        ));
     }
 }

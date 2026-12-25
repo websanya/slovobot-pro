@@ -426,3 +426,66 @@ async fn verify_chat_access(
     rt.member_cache.insert((chat_id, user_id), access).await;
     Ok(access)
 }
+
+pub(crate) async fn require_module(
+    rt: &WebAppRuntime,
+    chat_id: i64,
+    module: crate::bot::modules::FeatureModule,
+) -> Result<crate::bot::modules::ChatModules, ApiError> {
+    let mods = rt
+        .state
+        .chat_settings()
+        .chat_modules(chat_id)
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "db_error", "Ошибка БД."))?;
+    if !mods.is_enabled(module) {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "module_disabled",
+            "Этот модуль отключен в настройках чата.",
+        ));
+    }
+    Ok(mods)
+}
+
+static CHAT_TIMEZONE_CACHE: std::sync::LazyLock<moka::future::Cache<i64, String>> =
+    std::sync::LazyLock::new(|| {
+        moka::future::Cache::builder()
+            .time_to_live(Duration::from_secs(60))
+            .max_capacity(2_000)
+            .build()
+    });
+
+pub(crate) async fn resolve_chat_timezone(pool: &sqlx::PgPool, chat_id: i64) -> String {
+    if let Some(tz) = CHAT_TIMEZONE_CACHE.get(&chat_id).await {
+        return tz;
+    }
+    match sqlx::query_scalar::<_, String>(
+        r#"
+        SELECT COALESCE(
+            (SELECT p.name
+             FROM daily_game_settings d
+             JOIN pg_timezone_names p ON p.name = d.timezone
+             WHERE d.chat_id = $1),
+            'Europe/Moscow'
+        )
+        "#,
+    )
+    .bind(chat_id)
+    .fetch_one(pool)
+    .await
+    {
+        Ok(tz) => {
+            CHAT_TIMEZONE_CACHE.insert(chat_id, tz.clone()).await;
+            tz
+        }
+        Err(err) => {
+            tracing::warn!(
+                chat_id,
+                error = %err,
+                "failed resolving chat timezone; falling back to Europe/Moscow"
+            );
+            "Europe/Moscow".to_owned()
+        }
+    }
+}

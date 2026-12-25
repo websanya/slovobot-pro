@@ -59,14 +59,16 @@ struct TagVoteRow {
 
 #[derive(Debug)]
 enum TagCheckError {
-    Retryable(teloxide::RequestError),
+    Retryable(Option<u16>, teloxide::RequestError),
     Permanent(String),
 }
 
 impl TagCheckError {
     fn user_message(&self) -> String {
         match self {
-            Self::Retryable(_) => "Не удалось связаться с Telegram. Попробуйте позже.".to_owned(),
+            Self::Retryable(_, _) => {
+                "Не удалось связаться с Telegram. Попробуйте позже.".to_owned()
+            }
             Self::Permanent(reason) => reason.clone(),
         }
     }
@@ -74,10 +76,16 @@ impl TagCheckError {
 
 fn tag_check_error(err: tg_raw::RawTelegramError, fallback: &str) -> TagCheckError {
     if err.is_retryable() {
-        TagCheckError::Retryable(err.request_error)
+        TagCheckError::Retryable(err.http_status, err.request_error)
     } else {
         TagCheckError::Permanent(fallback.to_owned())
     }
+}
+
+/// `true` only for bot-wide Telegram throttling: HTTP 429 or an explicit `retry_after`.
+/// Single-chat transient errors must not stop the whole expiry tick.
+fn is_global_rate_limit(http_status: Option<u16>, err: &teloxide::RequestError) -> bool {
+    http_status == Some(429) || matches!(err, teloxide::RequestError::RetryAfter(_))
 }
 
 /// Fetch `ChatMemberExt` (full `teloxide::types::ChatMember` + Bot API 9.5+ `tag` and `can_manage_tags`).
@@ -1098,14 +1106,25 @@ pub async fn run_tag_votes_expiry_tick(
             let retry_window_open = now.signed_duration_since(vote.expires_at)
                 < chrono::Duration::minutes(TAG_VOTE_APPLY_RETRY_WINDOW_MINS);
             match check_bot_and_target(bot, state, vote.chat_id, target_uid).await {
-                Err(TagCheckError::Retryable(request_error)) if retry_window_open => {
+                Err(TagCheckError::Retryable(http_status, request_error)) if retry_window_open => {
+                    if is_global_rate_limit(http_status, &request_error) {
+                        warn!(
+                            chat_id = vote.chat_id,
+                            vote_id = vote.id,
+                            status = ?http_status,
+                            error = %request_error,
+                            "tag vote apply deferred: transient Telegram error; stopping tick"
+                        );
+                        break;
+                    }
                     warn!(
                         chat_id = vote.chat_id,
                         vote_id = vote.id,
+                        status = ?http_status,
                         error = %request_error,
-                        "tag vote apply deferred: transient Telegram error; stopping tick"
+                        "tag vote apply deferred for single chat: transient Telegram error"
                     );
-                    break;
+                    continue;
                 }
                 Err(err) => {
                     let _ = sqlx::query("UPDATE tag_votes SET status = 'failed' WHERE id = $1")
@@ -1156,14 +1175,24 @@ pub async fn run_tag_votes_expiry_tick(
                             }
                         }
                         Err(err) if err.is_retryable() && retry_window_open => {
+                            if is_global_rate_limit(err.http_status, &err.request_error) {
+                                warn!(
+                                    chat_id = vote.chat_id,
+                                    vote_id = vote.id,
+                                    status = ?err.http_status,
+                                    error = %err.request_error,
+                                    "setChatMemberTag deferred: transient Telegram error; stopping tick"
+                                );
+                                break;
+                            }
                             warn!(
                                 chat_id = vote.chat_id,
                                 vote_id = vote.id,
                                 status = ?err.http_status,
                                 error = %err.request_error,
-                                "setChatMemberTag deferred: transient Telegram error; stopping tick"
+                                "setChatMemberTag deferred for single chat: transient Telegram error"
                             );
-                            break;
+                            continue;
                         }
                         Err(err) => {
                             warn!(
@@ -1220,5 +1249,32 @@ mod tests {
         assert!(validate_tag_text("Король 🔥").is_err());
         assert!(validate_tag_text("Тег\nперенос").is_ok()); // collapsed to single space
         assert!(validate_tag_text("Тег\x07звонок").is_err());
+    }
+
+    #[test]
+    fn is_global_rate_limit_matches_only_global_throttling() {
+        use std::sync::Arc;
+        use teloxide::types::Seconds;
+
+        let retry_after = teloxide::RequestError::RetryAfter(Seconds::from_seconds(5));
+        assert!(is_global_rate_limit(Some(429), &retry_after));
+        assert!(is_global_rate_limit(None, &retry_after));
+
+        let server_error =
+            teloxide::RequestError::Api(teloxide::ApiError::Unknown("bad gateway".to_owned()));
+        assert!(!is_global_rate_limit(Some(500), &server_error));
+        assert!(!is_global_rate_limit(Some(502), &server_error));
+
+        let invalid_json = teloxide::RequestError::InvalidJson {
+            source: Arc::new(serde_json::from_str::<serde_json::Value>("{").unwrap_err()),
+            raw: "{".into(),
+        };
+        assert!(!is_global_rate_limit(Some(200), &invalid_json));
+
+        let timeout = teloxide::RequestError::Io(Arc::new(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "connection timed out",
+        )));
+        assert!(!is_global_rate_limit(None, &timeout));
     }
 }

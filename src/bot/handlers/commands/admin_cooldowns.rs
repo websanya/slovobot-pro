@@ -101,6 +101,17 @@ pub(in crate::bot::handlers) async fn acquire_command_cooldown(
     }
 }
 
+/// Seconds before the cooldown notice is auto-deleted. An explicit configured delay wins
+/// (capped so the notice outlives the remaining cooldown); otherwise fall back to a
+/// clamped remainder so a notice never lives forever.
+fn cooldown_notice_delete_delay_secs(configured_delay: u64, remaining_secs: u64) -> u64 {
+    if configured_delay > 0 {
+        configured_delay.min(remaining_secs.max(2))
+    } else {
+        remaining_secs.clamp(5, 30)
+    }
+}
+
 pub(super) async fn handle_cooldown_rejection(
     bot: &AppBot,
     state: &AppState,
@@ -124,22 +135,16 @@ pub(super) async fn handle_cooldown_rejection(
             }
         };
         let configured_delay = state.cfg.cooldowns.notice_delete_secs;
-        if configured_delay > 0 {
-            let delay_secs = configured_delay.min(remaining_secs.max(2));
-            state.outbound.enqueue_auto_delete_html_with_trigger(
-                bot,
-                state,
-                chat_id,
-                thread_id,
-                Some(msg.id),
-                reply,
-                Duration::from_secs(delay_secs),
-            );
-        } else {
-            state
-                .outbound
-                .enqueue_html(bot, state, chat_id, thread_id, None, reply);
-        }
+        let delay_secs = cooldown_notice_delete_delay_secs(configured_delay, remaining_secs);
+        state.outbound.enqueue_auto_delete_html_with_trigger(
+            bot,
+            state,
+            chat_id,
+            thread_id,
+            Some(msg.id),
+            reply,
+            Duration::from_secs(delay_secs),
+        );
     }
     Ok(())
 }
@@ -638,4 +643,24 @@ pub(super) async fn handle_quiz_off_command(
         .outbound
         .enqueue_ephemeral_html(bot, state, chat_id, thread_id, Some(msg.id), html);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cooldown_notice_delete_delay_secs;
+
+    #[test]
+    fn cooldown_notice_delay_falls_back_to_clamped_remainder() {
+        assert_eq!(cooldown_notice_delete_delay_secs(0, 1), 5);
+        assert_eq!(cooldown_notice_delete_delay_secs(0, 10), 10);
+        assert_eq!(cooldown_notice_delete_delay_secs(0, 90), 30);
+    }
+
+    #[test]
+    fn cooldown_notice_delay_caps_configured_value_by_remaining() {
+        assert_eq!(cooldown_notice_delete_delay_secs(7, 100), 7);
+        assert_eq!(cooldown_notice_delete_delay_secs(7, 3), 3);
+        assert_eq!(cooldown_notice_delete_delay_secs(7, 1), 2);
+        assert_eq!(cooldown_notice_delete_delay_secs(2, 30), 2);
+    }
 }

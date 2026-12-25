@@ -622,7 +622,9 @@ pub async fn handle_help_callback(
         parts.next(),
         parts.next(),
     ) else {
-        bot.answer_callback_query(q.id.clone()).await?;
+        bot.answer_callback_query(q.id.clone())
+            .text("Меню устарело, отправьте /help заново.")
+            .await?;
         return Ok(());
     };
     let (Ok(chat_id), Ok(owner_uid), Some(msg)) = (
@@ -630,7 +632,9 @@ pub async fn handle_help_callback(
         owner.parse::<u64>(),
         q.regular_message(),
     ) else {
-        bot.answer_callback_query(q.id.clone()).await?;
+        bot.answer_callback_query(q.id.clone())
+            .text("Меню устарело, отправьте /help заново.")
+            .await?;
         return Ok(());
     };
     let is_group = msg.chat.is_group() || msg.chat.is_supergroup();
@@ -837,6 +841,52 @@ pub fn disabled_module_message(module: FeatureModule) -> String {
         "Модуль «{}» отключен в этом чате. Администратор может включить его в настройках.",
         module.title()
     )
+}
+
+fn disabled_module_notice_cache() -> &'static moka::sync::Cache<(i64, &'static str), ()> {
+    static CACHE: std::sync::LazyLock<moka::sync::Cache<(i64, &'static str), ()>> =
+        std::sync::LazyLock::new(|| {
+            moka::sync::Cache::builder()
+                .max_capacity(5_000)
+                .time_to_live(Duration::from_secs(45))
+                .build()
+        });
+    &CACHE
+}
+
+/// True не чаще одного раза в 45 секунд на пару (чат, модуль).
+pub fn claim_disabled_module_notice(chat_id: i64, module: FeatureModule) -> bool {
+    let mut claimed = false;
+    disabled_module_notice_cache()
+        .entry((chat_id, module.title()))
+        .and_compute_with(|existing| {
+            if existing.is_some() {
+                Op::Nop
+            } else {
+                claimed = true;
+                Op::Put(())
+            }
+        });
+    claimed
+}
+
+/// Освобождает слот уведомления о выключенном модуле, если отправка сообщения не удалась.
+pub fn release_disabled_module_notice(chat_id: i64, module: FeatureModule) {
+    disabled_module_notice_cache().invalidate(&(chat_id, module.title()));
+}
+
+/// Кнопка-диплинк в настройки чата для включения отключенного модуля.
+pub fn disabled_module_markup(chat_id: i64, bot_username: &str) -> Option<InlineKeyboardMarkup> {
+    if bot_username.is_empty() {
+        return None;
+    }
+    let url = reqwest::Url::parse(&format!(
+        "https://t.me/{bot_username}?start=cfg_{chat_id}_mods"
+    ))
+    .ok()?;
+    Some(InlineKeyboardMarkup::new(vec![vec![
+        InlineKeyboardButton::url("⚙️ Включить модуль", url),
+    ]]))
 }
 
 pub fn llm_configured(cfg: &crate::config::LlmConfig) -> bool {
@@ -1104,6 +1154,39 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+
+    #[test]
+    fn disabled_module_notice_throttles_per_chat_and_module() {
+        let chat_id = -100_999_000_000_001;
+        assert!(claim_disabled_module_notice(chat_id, FeatureModule::Stats));
+        assert!(!claim_disabled_module_notice(chat_id, FeatureModule::Stats));
+        assert!(claim_disabled_module_notice(
+            chat_id,
+            FeatureModule::Reputation
+        ));
+        assert!(claim_disabled_module_notice(
+            chat_id - 1,
+            FeatureModule::Stats
+        ));
+    }
+
+    #[test]
+    fn release_disabled_module_notice_frees_slot() {
+        let chat_id = -100_999_000_000_099;
+        assert!(claim_disabled_module_notice(chat_id, FeatureModule::Stats));
+        assert!(!claim_disabled_module_notice(chat_id, FeatureModule::Stats));
+        release_disabled_module_notice(chat_id, FeatureModule::Stats);
+        assert!(claim_disabled_module_notice(chat_id, FeatureModule::Stats));
+    }
+
+    #[test]
+    fn disabled_module_markup_requires_bot_username() {
+        assert!(disabled_module_markup(-100_999_000_000_001, "").is_none());
+        let markup = disabled_module_markup(-100_999_000_000_001, "slovobot_pro_bot")
+            .expect("кнопка должна быть при непустом username");
+        assert_eq!(markup.inline_keyboard[0][0].text, "⚙️ Включить модуль");
+        assert_markup(markup);
+    }
 
     fn assert_typography(text: &str) {
         assert!(!text.contains(['ё', 'Ё', '—', '\u{202f}']), "{text}");

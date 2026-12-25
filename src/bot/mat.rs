@@ -3,7 +3,7 @@
 
 use std::fmt::Write as _;
 
-use teloxide::payloads::SendPollSetters;
+use teloxide::payloads::{AnswerCallbackQuerySetters, SendPollSetters};
 use teloxide::prelude::*;
 use teloxide::types::{
     CallbackQuery, ChatId, CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup,
@@ -463,15 +463,26 @@ pub async fn handle_mat_callback(
     q: &CallbackQuery,
     data: &str,
 ) -> AppResult<()> {
-    let _ = bot.answer_callback_query(q.id.clone()).await;
     let parts: Vec<&str> = data.split(':').collect();
     if parts.len() != 3 {
+        let _ = bot
+            .answer_callback_query(q.id.clone())
+            .text("Таблица устарела, обновите /mat.")
+            .await;
         return Ok(());
     }
     let Some(msg) = q.regular_message() else {
+        let _ = bot
+            .answer_callback_query(q.id.clone())
+            .text("Таблица устарела, обновите /mat.")
+            .await;
         return Ok(());
     };
     if msg.chat.id.0 >= 0 {
+        let _ = bot
+            .answer_callback_query(q.id.clone())
+            .text("Таблица устарела, обновите /mat.")
+            .await;
         return Ok(());
     }
     if msg
@@ -479,8 +490,14 @@ pub async fn handle_mat_callback(
         .as_ref()
         .is_some_and(|u| !u.is_bot || u.id.0 as i64 != state.bot_user_id)
     {
+        let _ = bot
+            .answer_callback_query(q.id.clone())
+            .text("Таблица устарела, обновите /mat.")
+            .await;
         return Ok(());
     }
+
+    let _ = bot.answer_callback_query(q.id.clone()).await;
 
     let sort = ProfanitySort::from_code(parts[1]).unwrap_or(ProfanitySort::Pct);
     let period = parse_period_token(parts[2]).unwrap_or(StatsPeriod::Days7);
