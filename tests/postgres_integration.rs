@@ -1482,6 +1482,7 @@ async fn full_postgres_integration_suite() {
         old_group_id,
         Some(10),
         alice,
+        None,
         Some(120),
     )
     .await
@@ -1815,6 +1816,8 @@ fn test_bot_state(db: &Database) -> (AppBot, AppState) {
         bot_reply_groups: Cache::new(10),
         last_user_bot_msg: Cache::new(10),
         aggregated_slots: Default::default(),
+        achievement_dirty: Default::default(),
+        achievement_sync_debounce: Cache::new(100),
         openai_oauth: None,
     };
     (bot, state)
@@ -3873,4 +3876,500 @@ async fn profanity_stats_migration_0030_and_backfill_end_to_end() {
         .execute(pool)
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn achievements_v1_13_lifecycle_and_privacy() {
+    use chrono::TimeZone;
+    use slovobot_pro::db::achievements::{
+        ACHIEVEMENTS_BACKFILL_TASK, backfill_chat_achievements, get_achievement_delivery,
+        is_achievement_muted, list_pending_rare_chats, mark_achievements_notified,
+        set_achievement_delivery, set_achievement_muted, sync_user,
+    };
+    use slovobot_pro::db::archive::{migrate_chat_id, redact_user_texts_in_chat};
+    use slovobot_pro::features::achievements::{AchievementDelivery, CATALOG_VERSION};
+
+    let Some(db) = maybe_test_db().await else {
+        return;
+    };
+    let pool = db.pool();
+
+    let old_chat_id = -1_009_910_001_i64;
+    let new_chat_id = -1_009_910_002_i64;
+    let solo_chat_id = -1_009_910_003_i64;
+    let alice = 991_001_i64;
+    let bob = 991_002_i64;
+    let solo_user = 991_003_i64;
+
+    for cid in [old_chat_id, new_chat_id, solo_chat_id] {
+        sqlx::query("DELETE FROM chats WHERE chat_id = $1")
+            .bind(cid)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM messages WHERE chat_id = $1")
+            .bind(cid)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM sticker_packs WHERE chat_id = $1")
+            .bind(cid)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("DELETE FROM chat_migrations WHERE old_chat_id = $1")
+        .bind(old_chat_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "DELETE FROM users WHERE user_id IN ($1, $2, $3) OR user_id BETWEEN 991101 AND 991110",
+    )
+    .bind(alice)
+    .bind(bob)
+    .bind(solo_user)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    archive::upsert_chat(
+        pool,
+        old_chat_id,
+        "group",
+        Some("Ach Old"),
+        None,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    archive::upsert_chat(
+        pool,
+        new_chat_id,
+        "supergroup",
+        Some("Ach New"),
+        None,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    archive::upsert_chat(
+        pool,
+        solo_chat_id,
+        "group",
+        Some("Ach NoArchive"),
+        None,
+        false,
+        false,
+    )
+    .await
+    .unwrap();
+    sqlx::query("UPDATE chats SET archive_texts = FALSE WHERE chat_id = $1")
+        .bind(solo_chat_id)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    archive::upsert_user(pool, alice, Some("alice_ach"), "Алиса", None, false)
+        .await
+        .unwrap();
+    archive::upsert_user(pool, bob, Some("bob_ach"), "Боб", None, false)
+        .await
+        .unwrap();
+    archive::upsert_user(pool, solo_user, Some("solo_ach"), "Соло", None, false)
+        .await
+        .unwrap();
+
+    let today = Utc::now().date_naive();
+    let day_noon = |offset: i64| -> DateTime<Utc> {
+        let d = today - chrono::Duration::days(offset);
+        Utc.from_utc_datetime(&d.and_hms_opt(12, 0, 0).unwrap())
+    };
+
+    // 8 past UTC days x 5 msgs + 1 day x 80 msgs (capped to 40/day => 40 + 40 = 80 total).
+    let mut seq = 1_i32;
+    for d in 1..=8_i64 {
+        let ts = day_noon(d);
+        for _ in 0..5 {
+            sqlx::query(
+                "INSERT INTO messages (chat_id, message_id, user_id, text, analytics_counted, migrated_history, text_redacted, created_at)
+                 VALUES ($1, $2, $3, $4, TRUE, FALSE, FALSE, $5)",
+            )
+            .bind(old_chat_id)
+            .bind(seq)
+            .bind(alice)
+            .bind(format!("msg {seq}"))
+            .bind(ts)
+            .execute(pool)
+            .await
+            .unwrap();
+            seq += 1;
+        }
+    }
+    let capped_day = day_noon(9);
+    for _ in 0..80 {
+        sqlx::query(
+            "INSERT INTO messages (chat_id, message_id, user_id, text, analytics_counted, migrated_history, text_redacted, created_at)
+             VALUES ($1, $2, $3, $4, TRUE, FALSE, FALSE, $5)",
+        )
+        .bind(old_chat_id)
+        .bind(seq)
+        .bind(alice)
+        .bind(format!("cap {seq}"))
+        .bind(capped_day)
+        .execute(pool)
+        .await
+        .unwrap();
+        seq += 1;
+    }
+
+    // One redacted message on day_noon(9) where cap 40 is already saturated (must NOT become author
+    // and must keep capped_total == 80 instead of 81).
+    let redacted_msg_id = 5000_i32;
+    sqlx::query(
+        "INSERT INTO messages (chat_id, message_id, user_id, text, analytics_counted, migrated_history, text_redacted, created_at)
+         VALUES ($1, $2, $3, NULL, TRUE, FALSE, TRUE, $4)",
+    )
+    .bind(old_chat_id)
+    .bind(redacted_msg_id)
+    .bind(alice)
+    .bind(day_noon(9))
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // P1-2: 10 active givers with user_id > alice (991_101..=991_110) must be folded in pass 1 so
+    // alice receives rep_favorite lvl 1 with backfilled = TRUE in pass 2.
+    let mut g_msg_id = 6000_i32;
+    for giver_uid in 991_101_i64..=991_110_i64 {
+        archive::upsert_user(
+            pool,
+            giver_uid,
+            None,
+            &format!("Giver {giver_uid}"),
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        for d in 1..=7_i64 {
+            let ts = day_noon(d);
+            for _ in 0..3 {
+                sqlx::query(
+                    "INSERT INTO messages (chat_id, message_id, user_id, text, analytics_counted, migrated_history, text_redacted, created_at)
+                     VALUES ($1, $2, $3, 'hi', TRUE, FALSE, FALSE, $4)",
+                )
+                .bind(old_chat_id)
+                .bind(g_msg_id)
+                .bind(giver_uid)
+                .bind(ts)
+                .execute(pool)
+                .await
+                .unwrap();
+                g_msg_id += 1;
+            }
+        }
+        sqlx::query(
+            "INSERT INTO rep_ledger (chat_id, giver_id, target_id, message_id, delta, self_cost, trigger_text, created_at)
+             VALUES ($1, $2, $3, 1, 1, 0, '+', $4)",
+        )
+        .bind(old_chat_id)
+        .bind(giver_uid)
+        .bind(alice)
+        .bind(day_noon(1))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    let pack = quotes::create_pack_record(pool, old_chat_id, 1, bob, "ach_pack_991", "Ach Pack", 0)
+        .await
+        .unwrap();
+    quotes::record_pack_item(
+        pool,
+        pack.id,
+        "fid-plain",
+        "fuid-plain",
+        old_chat_id,
+        Some(1),
+        bob,
+        None,
+        Some(1),
+    )
+    .await
+    .unwrap();
+    quotes::record_pack_item(
+        pool,
+        pack.id,
+        "fid-redacted",
+        "fuid-redacted",
+        old_chat_id,
+        Some(redacted_msg_id),
+        bob,
+        None,
+        Some(2),
+    )
+    .await
+    .unwrap();
+
+    // Mark backfill completed without deleting global progress (safe for parallel PG tests).
+    sqlx::query(
+        "INSERT INTO backfill_progress (task_name, last_chat_id, last_message_id, processed_rows, fingerprint, completed, updated_at)
+         VALUES ($1, 0, 0, 0, $2, TRUE, NOW())
+         ON CONFLICT (task_name) DO UPDATE SET completed = TRUE, fingerprint = EXCLUDED.fingerprint, updated_at = NOW()",
+    )
+    .bind(ACHIEVEMENTS_BACKFILL_TASK)
+    .bind(CATALOG_VERSION)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let first = backfill_chat_achievements(pool, old_chat_id, None)
+        .await
+        .unwrap();
+    assert!(first > 0);
+
+    let (backfilled, notified_at): (bool, Option<DateTime<Utc>>) = sqlx::query_as(
+        "SELECT backfilled, notified_at FROM chat_achievements
+         WHERE chat_id = $1 AND user_id = $2 AND achievement_id = 'stats_regular' AND level = 1",
+    )
+    .bind(old_chat_id)
+    .bind(alice)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(backfilled);
+    assert!(notified_at.is_none());
+
+    let rep_fav_bf: bool = sqlx::query_scalar(
+        "SELECT backfilled FROM chat_achievements
+         WHERE chat_id = $1 AND user_id = $2 AND achievement_id = 'rep_favorite' AND level = 1",
+    )
+    .bind(old_chat_id)
+    .bind(alice)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(
+        rep_fav_bf,
+        "two-pass backfill must unlock rep_favorite for higher-UID givers"
+    );
+
+    let capped_total: i32 = sqlx::query_scalar(
+        "SELECT capped_msg_total FROM user_chat_achievement_progress
+         WHERE chat_id = $1 AND user_id = $2",
+    )
+    .bind(old_chat_id)
+    .bind(alice)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(capped_total, 80, "8*5 + min(80, 40) must equal 80");
+
+    let author_plain: Option<i64> = sqlx::query_scalar(
+        "SELECT author_user_id FROM sticker_pack_items
+         WHERE pack_id = $1 AND sticker_file_unique_id = 'fuid-plain'",
+    )
+    .bind(pack.id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(author_plain, Some(alice));
+    let author_redacted: Option<i64> = sqlx::query_scalar(
+        "SELECT author_user_id FROM sticker_pack_items
+         WHERE pack_id = $1 AND sticker_file_unique_id = 'fuid-redacted'",
+    )
+    .bind(pack.id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(author_redacted, None);
+
+    // Second per-chat backfill run is strictly idempotent (no duplicate or non-backfilled rows).
+    let _ = backfill_chat_achievements(pool, old_chat_id, None)
+        .await
+        .unwrap();
+    let fresh_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM chat_achievements WHERE chat_id = $1 AND user_id = $2 AND NOT backfilled",
+    )
+    .bind(old_chat_id)
+    .bind(alice)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(fresh_rows, 0);
+
+    // archive_texts = FALSE skips quotes_in_fund & quotes_golden_voice.
+    let solo_pack =
+        quotes::create_pack_record(pool, solo_chat_id, 1, bob, "ach_solo_991", "Solo Pack", 0)
+            .await
+            .unwrap();
+    quotes::record_pack_item(
+        pool,
+        solo_pack.id,
+        "fid-solo",
+        "fuid-solo",
+        solo_chat_id,
+        None,
+        bob,
+        Some(solo_user),
+        Some(1),
+    )
+    .await
+    .unwrap();
+    sync_user(pool, solo_chat_id, solo_user, false)
+        .await
+        .unwrap();
+    let fund_cnt: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM chat_achievements
+         WHERE chat_id = $1 AND user_id = $2
+           AND achievement_id IN ('quotes_in_fund', 'quotes_golden_voice')",
+    )
+    .bind(solo_chat_id)
+    .bind(solo_user)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(fund_cnt, 0);
+
+    // Mute + delivery survive migrate_chat_id; fresh non-backfilled unlocked_at beats backfilled.
+    set_achievement_muted(pool, old_chat_id, alice, true)
+        .await
+        .unwrap();
+    set_achievement_delivery(pool, old_chat_id, AchievementDelivery::Rare)
+        .await
+        .unwrap();
+    let early_ts = day_noon(30);
+    let fresh_ts = day_noon(1);
+    sqlx::query(
+        "INSERT INTO chat_achievements (chat_id, user_id, achievement_id, level, unlocked_at, notified_at, backfilled)
+         VALUES ($1, $2, 'stats_regular', 1, $3, NULL, TRUE)
+         ON CONFLICT (chat_id, user_id, achievement_id, level) DO UPDATE
+         SET unlocked_at = EXCLUDED.unlocked_at, backfilled = TRUE",
+    )
+    .bind(new_chat_id)
+    .bind(alice)
+    .bind(early_ts)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE chat_achievements SET unlocked_at = $3, backfilled = FALSE
+         WHERE chat_id = $1 AND user_id = $2 AND achievement_id = 'stats_regular' AND level = 1",
+    )
+    .bind(old_chat_id)
+    .bind(alice)
+    .bind(fresh_ts)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    assert!(
+        migrate_chat_id(pool, old_chat_id, new_chat_id, 3)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        get_achievement_delivery(pool, new_chat_id).await.unwrap(),
+        AchievementDelivery::Rare
+    );
+    assert!(
+        is_achievement_muted(pool, new_chat_id, alice)
+            .await
+            .unwrap()
+    );
+
+    let (merged_bf, merged_at): (bool, DateTime<Utc>) = sqlx::query_as(
+        "SELECT backfilled, unlocked_at FROM chat_achievements
+         WHERE chat_id = $1 AND user_id = $2 AND achievement_id = 'stats_regular' AND level = 1",
+    )
+    .bind(new_chat_id)
+    .bind(alice)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(!merged_bf);
+    assert_eq!(merged_at, fresh_ts);
+
+    // /forget_me nulls sticker_pack_items.author_user_id while keeping mutes & count grants (Fork 5A).
+    let redacted = redact_user_texts_in_chat(pool, new_chat_id, alice)
+        .await
+        .unwrap();
+    assert!(redacted >= 1);
+    let author_after: Option<i64> = sqlx::query_scalar(
+        "SELECT author_user_id FROM sticker_pack_items
+         WHERE pack_id = $1 AND sticker_file_unique_id = 'fuid-plain'",
+    )
+    .bind(pack.id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(author_after, None);
+    assert!(
+        is_achievement_muted(pool, new_chat_id, alice)
+            .await
+            .unwrap()
+    );
+
+    // 24h rare post cooldown.
+    sqlx::query(
+        "INSERT INTO chat_achievements (chat_id, user_id, achievement_id, level, unlocked_at, notified_at, backfilled)
+         VALUES ($1, $2, 'clean_speech', 1, NOW(), NULL, FALSE)",
+    )
+    .bind(new_chat_id)
+    .bind(bob)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert!(
+        list_pending_rare_chats(pool)
+            .await
+            .unwrap()
+            .contains(&new_chat_id)
+    );
+    let marked =
+        mark_achievements_notified(pool, new_chat_id, &[(bob, "clean_speech".to_owned(), 1)])
+            .await
+            .unwrap();
+    assert_eq!(marked, 1);
+    assert!(
+        !list_pending_rare_chats(pool)
+            .await
+            .unwrap()
+            .contains(&new_chat_id)
+    );
+
+    for cid in [old_chat_id, new_chat_id, solo_chat_id] {
+        sqlx::query("DELETE FROM chats WHERE chat_id = $1")
+            .bind(cid)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM messages WHERE chat_id = $1")
+            .bind(cid)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM sticker_packs WHERE chat_id = $1")
+            .bind(cid)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("DELETE FROM chat_migrations WHERE old_chat_id = $1")
+        .bind(old_chat_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "DELETE FROM users WHERE user_id IN ($1, $2, $3) OR user_id BETWEEN 991101 AND 991110",
+    )
+    .bind(alice)
+    .bind(bob)
+    .bind(solo_user)
+    .execute(pool)
+    .await
+    .unwrap();
 }

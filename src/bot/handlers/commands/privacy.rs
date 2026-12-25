@@ -326,6 +326,7 @@ pub(in crate::bot::handlers) async fn handle_group_forget_me_callback(
             .await;
         return Ok(());
     }
+    state.clear_achievement_dirty(Some(msg.chat.id.0), owner_uid as i64);
     let name = user_display_name(&q.from).replace('@', "＠");
     let text = format!(
         "✅ Готово, <b>{name}</b>: прошлые сохраненные тексты в этом чате удалены. \

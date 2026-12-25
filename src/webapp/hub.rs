@@ -34,10 +34,18 @@ pub fn hub_routes() -> Router<Arc<WebAppRuntime>> {
         .route("/api/v1/chats/{chat_id}/games/nomat", post(nomat_handler))
         .route("/api/v1/chats/{chat_id}/publish", post(publish_handler))
         .route("/api/v1/chats/{chat_id}/quotes", get(quotes_handler))
+        .route(
+            "/api/v1/chats/{chat_id}/achievements",
+            get(achievements_handler),
+        )
         .route("/api/v1/chats/{chat_id}/privacy", get(privacy_handler))
         .route(
             "/api/v1/chats/{chat_id}/privacy/quiz-opt-out",
             post(toggle_quiz_opt_out_handler),
+        )
+        .route(
+            "/api/v1/chats/{chat_id}/privacy/achievement-mute",
+            post(toggle_achievement_mute_handler),
         )
         .route(
             "/api/v1/chats/{chat_id}/privacy/forget-me",
@@ -89,6 +97,7 @@ struct AdminSettingsRow {
     nofuck_hardcore: bool,
     release_notifications: bool,
     quiz_profanity_filter: bool,
+    achievement_delivery: String,
 }
 
 async fn today_handler(
@@ -661,6 +670,70 @@ async fn quotes_handler(
     })))
 }
 
+async fn achievements_handler(
+    user: VerifiedWebAppUser,
+    Path(chat_id): Path<i64>,
+    State(rt): State<Arc<WebAppRuntime>>,
+) -> Result<Json<crate::db::achievements::UserAchievementsShowcase>, ApiError> {
+    let _access = verify_chat_member(&rt, chat_id, user.user.id).await?;
+    if let Err(err) = rt
+        .state
+        .sync_user_achievements_debounced(chat_id, user.user.id)
+        .await
+    {
+        tracing::warn!(
+            chat_id,
+            user_id = user.user.id,
+            error = %err,
+            "achievements sync before showcase failed"
+        );
+    }
+    let showcase =
+        crate::db::achievements::build_user_showcase(rt.state.db.pool(), chat_id, user.user.id)
+            .await
+            .map_err(|err| {
+                tracing::warn!(
+                    chat_id,
+                    user_id = user.user.id,
+                    error = %err,
+                    "build_user_showcase failed"
+                );
+                api_error(StatusCode::INTERNAL_SERVER_ERROR, "db_error", "Ошибка БД.")
+            })?;
+    Ok(Json(showcase))
+}
+
+#[derive(Deserialize)]
+struct SetAchievementMuteBody {
+    muted: Option<bool>,
+}
+
+async fn toggle_achievement_mute_handler(
+    user: VerifiedWebAppUser,
+    Path(chat_id): Path<i64>,
+    State(rt): State<Arc<WebAppRuntime>>,
+    body: Option<Json<SetAchievementMuteBody>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let _access = verify_chat_member(&rt, chat_id, user.user.id).await?;
+    let pool = rt.state.db.pool();
+    let next = match body.and_then(|Json(b)| b.muted) {
+        Some(m) => m,
+        None => {
+            let current =
+                crate::db::achievements::is_achievement_muted(pool, chat_id, user.user.id)
+                    .await
+                    .map_err(|_| {
+                        api_error(StatusCode::INTERNAL_SERVER_ERROR, "db_error", "Ошибка БД.")
+                    })?;
+            !current
+        }
+    };
+    crate::db::achievements::set_achievement_muted(pool, chat_id, user.user.id, next)
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "db_error", "Ошибка БД."))?;
+    Ok(Json(json!({ "achievement_muted": next })))
+}
+
 async fn privacy_handler(
     user: VerifiedWebAppUser,
     Path(chat_id): Path<i64>,
@@ -697,9 +770,14 @@ async fn privacy_handler(
     .await
     .unwrap_or(0);
 
+    let achievement_muted = crate::db::achievements::is_achievement_muted(pool, chat_id, uid)
+        .await
+        .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "db_error", "Ошибка БД."))?;
+
     Ok(Json(json!({
         "archive_texts": archive_texts,
         "quiz_opted_out": quiz_opted_out,
+        "achievement_muted": achievement_muted,
         "archived_text_messages": archived_count,
     })))
 }
@@ -748,6 +826,8 @@ async fn forget_me_handler(
         crate::db::archive::redact_user_texts_in_chat(rt.state.db.pool(), chat_id, user.user.id)
             .await
             .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "db_error", "Ошибка БД."))?;
+    rt.state
+        .clear_achievement_dirty(Some(chat_id), user.user.id);
 
     Ok(Json(json!({ "ok": true, "redacted": redacted })))
 }
@@ -771,7 +851,7 @@ async fn get_admin_settings_handler(
                 archive_texts, delete_archive_on_leave, auto_cleanup_secs,
                 delete_trigger_commands, weekly_digest_enabled, daily_summary_enabled,
                 rating_enabled, nofuck_hardcore, release_notifications,
-                quiz_profanity_filter
+                quiz_profanity_filter, achievement_delivery
          FROM chats WHERE chat_id = $1",
     )
     .bind(chat_id)
@@ -802,6 +882,7 @@ async fn get_admin_settings_handler(
         "nofuck_hardcore": row.nofuck_hardcore,
         "release_notifications": row.release_notifications,
         "quiz_profanity_filter": row.quiz_profanity_filter,
+        "achievement_delivery": row.achievement_delivery,
     })))
 }
 
@@ -824,6 +905,7 @@ struct PatchAdminSettings {
     nofuck_hardcore: Option<bool>,
     release_notifications: Option<bool>,
     quiz_profanity_filter: Option<bool>,
+    achievement_delivery: Option<String>,
 }
 
 async fn patch_admin_settings_handler(
@@ -850,6 +932,19 @@ async fn patch_admin_settings_handler(
             "Интервал очистки должен быть 0 или от 10 до 3600 секунд.",
         ));
     }
+    let parsed_delivery = match body.achievement_delivery.as_deref() {
+        None => None,
+        Some("off") => Some(crate::features::achievements::AchievementDelivery::Off),
+        Some("summary") => Some(crate::features::achievements::AchievementDelivery::Summary),
+        Some("rare") => Some(crate::features::achievements::AchievementDelivery::Rare),
+        Some(_) => {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_achievement_delivery",
+                "Недопустимый режим анонсов достижений.",
+            ));
+        }
+    };
 
     let updated: AdminSettingsRow = sqlx::query_as(
         "UPDATE chats SET
@@ -870,6 +965,7 @@ async fn patch_admin_settings_handler(
             nofuck_hardcore = COALESCE($16, nofuck_hardcore),
             release_notifications = COALESCE($17, release_notifications),
             quiz_profanity_filter = COALESCE($18, quiz_profanity_filter),
+            achievement_delivery = COALESCE($19, achievement_delivery),
             updated_at = NOW()
          WHERE chat_id = $1
          RETURNING module_stats, module_reputation, module_quotes, module_daily,
@@ -877,7 +973,7 @@ async fn patch_admin_settings_handler(
                    archive_texts, delete_archive_on_leave, auto_cleanup_secs,
                    delete_trigger_commands, weekly_digest_enabled, daily_summary_enabled,
                    rating_enabled, nofuck_hardcore, release_notifications,
-                   quiz_profanity_filter",
+                   quiz_profanity_filter, achievement_delivery",
     )
     .bind(chat_id)
     .bind(body.module_stats)
@@ -897,6 +993,7 @@ async fn patch_admin_settings_handler(
     .bind(body.nofuck_hardcore)
     .bind(body.release_notifications)
     .bind(body.quiz_profanity_filter)
+    .bind(parsed_delivery.map(|d| d.as_str()))
     .fetch_one(rt.state.db.pool())
     .await
     .map_err(|_| {
@@ -1022,6 +1119,9 @@ async fn patch_admin_settings_handler(
     }
     if let Some(v) = body.quiz_profanity_filter {
         audit_entries.push((false, format!("Фильтр мата в викторине: {}", on_off(v))));
+    }
+    if let Some(delivery) = parsed_delivery {
+        audit_entries.push((false, format!("Анонсы достижений: {}", delivery.label())));
     }
 
     for (major, line) in audit_entries {

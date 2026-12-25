@@ -195,6 +195,7 @@ pub enum LaunchTab {
     Quotes,
     More,
     Admin,
+    Achievements,
 }
 
 impl LaunchTab {
@@ -207,6 +208,7 @@ impl LaunchTab {
             Self::Quotes => 'c',
             Self::More => 'm',
             Self::Admin => 'a',
+            Self::Achievements => 'v',
         }
     }
 
@@ -219,6 +221,7 @@ impl LaunchTab {
             "c" => Some(Self::Quotes),
             "m" => Some(Self::More),
             "a" => Some(Self::Admin),
+            "v" => Some(Self::Achievements),
             _ => None,
         }
     }
@@ -377,5 +380,12 @@ mod tests {
         assert_eq!(verify_startapp_token(b"wrong", &tok), None);
         let tampered = tok.replacen("h_", "q_", 1);
         assert_eq!(verify_startapp_token(secret, &tampered), None);
+
+        let ach_tok = encode_startapp_token(secret, chat_id, LaunchTab::Achievements);
+        assert!(ach_tok.len() <= 64, "token too long: {}", ach_tok.len());
+        assert_eq!(
+            verify_startapp_token(secret, &ach_tok),
+            Some((chat_id, LaunchTab::Achievements))
+        );
     }
 }

@@ -1162,7 +1162,10 @@ async fn deliver_roll_announcement(
     )
     .await
     {
-        Ok(combo) => combo,
+        Ok(combo) => {
+            state.mark_achievement_dirty(chat_id.0, record.winner.user_id);
+            combo
+        }
         Err(err) => {
             state
                 .metrics

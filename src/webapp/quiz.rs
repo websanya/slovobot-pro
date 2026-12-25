@@ -1276,6 +1276,10 @@ async fn answer_handler(
     tx.commit()
         .await
         .map_err(|_| api_error(StatusCode::INTERNAL_SERVER_ERROR, "db_error", "Ошибка БД."))?;
+    if finished {
+        rt.state
+            .mark_achievement_dirty(session.chat_id, user.user.id);
+    }
 
     // Reveal metadata (never leak author/link if author opted out or redacted message mid-round).
     let author_opted_out: bool = sqlx::query_scalar(

@@ -240,6 +240,7 @@ pub fn spawn_background_schedulers(bot: AppBot, state: AppState, shutdown: Cance
         interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut tick_count: u64 = 0;
         let mut oauth_relogin_alerted = false;
+        let mut active_pairs_cursor: (i64, i64) = (i64::MIN, i64::MIN);
         loop {
             tokio::select! {
                 _ = shutdown.cancelled() => break,
@@ -248,6 +249,9 @@ pub fn spawn_background_schedulers(bot: AppBot, state: AppState, shutdown: Cance
                     let now = Utc::now();
                     if tick_count.is_multiple_of(60) {
                         run_openai_oauth_health_tick(&bot, &state, &mut oauth_relogin_alerted).await;
+                    }
+                    if tick_count.is_multiple_of(15) {
+                        enqueue_recently_active_achievements(&state, &mut active_pairs_cursor).await;
                     }
                     tick_count = tick_count.wrapping_add(1);
                     #[cfg(feature = "daily")]
@@ -286,6 +290,227 @@ pub fn spawn_background_schedulers(bot: AppBot, state: AppState, shutdown: Cance
             }
         }
     });
+}
+
+/// Запускает фоновый воркер Контура A достижений (тик 45 сек, <= 64 пар, параллельность <= 2).
+pub fn spawn_achievements_worker(bot: AppBot, state: AppState, shutdown: CancellationToken) {
+    const RARE_SENT_BACKOFF: Duration = Duration::from_secs(24 * 3600);
+    const RARE_FAILED_BACKOFF: Duration = Duration::from_secs(30 * 60);
+
+    state.tasks.clone().spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_secs(45));
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        let mut rare_chat_backoff: std::collections::HashMap<i64, std::time::Instant> =
+            std::collections::HashMap::new();
+        let mut tick: u64 = 0;
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {}
+                _ = shutdown.cancelled() => break,
+                _ = state.shutdown.cancelled() => break,
+            }
+            tick = tick.wrapping_add(1);
+            let pool = state.db.pool();
+
+            // Self-heal backfill if startup run failed transiently (e.g. concurrent chat delete).
+            if tick.is_multiple_of(10)
+                && !crate::db::achievements::is_backfill_completed(pool)
+                    .await
+                    .unwrap_or(false)
+                && let Err(err) = crate::db::achievements::run_achievements_backfill(
+                    pool,
+                    Some(shutdown.clone()),
+                )
+                .await
+            {
+                warn!(error = %err, "achievements backfill retry failed");
+            }
+
+            let batch: Vec<(i64, i64)> = state
+                .achievement_dirty
+                .iter()
+                .take(64)
+                .map(|r| *r.key())
+                .collect();
+            for pair in &batch {
+                state.achievement_dirty.remove(pair);
+            }
+            for chunk in batch.chunks(2) {
+                match chunk {
+                    [(c1, u1), (c2, u2)] => {
+                        let (r1, r2) = tokio::join!(
+                            crate::db::achievements::sync_user(pool, *c1, *u1, false),
+                            crate::db::achievements::sync_user(pool, *c2, *u2, false),
+                        );
+                        if let Err(err) = r1 {
+                            warn!(chat_id = *c1, user_id = *u1, error = %err, "achievements sync_user failed");
+                        }
+                        if let Err(err) = r2 {
+                            warn!(chat_id = *c2, user_id = *u2, error = %err, "achievements sync_user failed");
+                        }
+                    }
+                    [(c1, u1)] => {
+                        if let Err(err) =
+                            crate::db::achievements::sync_user(pool, *c1, *u1, false).await
+                        {
+                            warn!(chat_id = *c1, user_id = *u1, error = %err, "achievements sync_user failed");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            if matches!(
+                crate::db::achievements::is_backfill_completed(pool).await,
+                Ok(true)
+            ) {
+                let now_inst = std::time::Instant::now();
+                rare_chat_backoff.retain(|_, until| now_inst < *until);
+                let mut handled_chat_ids = HashSet::new();
+                let chats = match crate::db::achievements::list_pending_rare_chats(pool).await {
+                    Ok(c) => c,
+                    Err(err) => {
+                        warn!(error = %err, "failed listing pending rare achievement chats");
+                        continue;
+                    }
+                };
+                let due_chats: Vec<i64> = chats
+                    .into_iter()
+                    .filter(|c| !rare_chat_backoff.contains_key(c))
+                    .take(10)
+                    .collect();
+                for cid in due_chats {
+                    if shutdown.is_cancelled() || state.shutdown.is_cancelled() {
+                        break;
+                    }
+                    let ann = match crate::db::achievements::list_pending_rare_announcement(
+                        pool, cid,
+                    )
+                    .await
+                    {
+                        Ok(Some(a)) => a,
+                        Ok(None) => continue,
+                        Err(err) => {
+                            warn!(chat_id = cid, error = %err, "failed loading rare achievement");
+                            continue;
+                        }
+                    };
+                    let Some(html) = crate::features::achievements::render_rare_post(&ann) else {
+                        continue;
+                    };
+                    let thread_opt: Option<Option<i64>> = match sqlx::query_scalar(
+                        "SELECT home_thread_id FROM chats WHERE chat_id = $1",
+                    )
+                    .bind(cid)
+                    .fetch_optional(pool)
+                    .await
+                    {
+                        Ok(v) => v,
+                        Err(err) => {
+                            warn!(chat_id = cid, error = %err, "failed reading home_thread_id for rare post");
+                            rare_chat_backoff.insert(cid, now_inst + RARE_FAILED_BACKOFF);
+                            continue;
+                        }
+                    };
+                    let tid = home_thread(thread_opt.flatten());
+                    let items = [(ann.user_id, ann.achievement_id, ann.level)];
+                    let outcome = send_content_html_migrating(
+                        &bot,
+                        &state,
+                        cid,
+                        tid,
+                        &html,
+                        None,
+                        Duration::from_secs(crate::bot::telegram::DAILY_SUMMARY_AUTO_CLEANUP_SECS),
+                        &mut handled_chat_ids,
+                    )
+                    .await;
+                    match outcome {
+                        MigratingSendOutcome::Sent { effective_chat_id } => {
+                            rare_chat_backoff.insert(effective_chat_id, now_inst + RARE_SENT_BACKOFF);
+                            rare_chat_backoff.insert(cid, now_inst + RARE_SENT_BACKOFF);
+                            match crate::db::achievements::mark_achievements_notified(
+                                pool,
+                                effective_chat_id,
+                                &items,
+                            )
+                            .await
+                            {
+                                Err(err) => {
+                                    warn!(
+                                        chat_id = effective_chat_id,
+                                        error = %err,
+                                        "failed marking rare achievement notified; retrying once"
+                                    );
+                                    if let Err(err2) =
+                                        crate::db::achievements::mark_achievements_notified(
+                                            pool,
+                                            effective_chat_id,
+                                            &items,
+                                        )
+                                        .await
+                                    {
+                                        warn!(
+                                            chat_id = effective_chat_id,
+                                            error = %err2,
+                                            "rare achievement mark_notified retry failed"
+                                        );
+                                    }
+                                }
+                                Ok(0) if effective_chat_id != cid => {
+                                    let _ = crate::db::achievements::mark_achievements_notified(
+                                        pool, cid, &items,
+                                    )
+                                    .await;
+                                }
+                                Ok(0) => {
+                                    warn!(
+                                        chat_id = effective_chat_id,
+                                        "rare achievement mark_notified affected 0 rows"
+                                    );
+                                }
+                                Ok(_) => {}
+                            }
+                        }
+                        MigratingSendOutcome::Failed {
+                            effective_chat_id, ..
+                        } => {
+                            rare_chat_backoff
+                                .insert(effective_chat_id, now_inst + RARE_FAILED_BACKOFF);
+                            rare_chat_backoff.insert(cid, now_inst + RARE_FAILED_BACKOFF);
+                        }
+                        MigratingSendOutcome::DuplicateSkipped => {}
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Ставит недавно активные пары `(chat_id, user_id)` в очередь Контура A по keyset-курсору.
+pub async fn enqueue_recently_active_achievements(state: &AppState, cursor: &mut (i64, i64)) {
+    const PAGE_LIMIT: i64 = 250;
+    match crate::db::achievements::list_recently_active_pairs(
+        state.db.pool(),
+        36,
+        cursor.0,
+        cursor.1,
+        PAGE_LIMIT,
+    )
+    .await
+    {
+        Ok(pairs) => {
+            for &(cid, uid) in &pairs {
+                state.mark_achievement_dirty(cid, uid);
+            }
+            if pairs.len() as i64 == PAGE_LIMIT {
+                *cursor = pairs[pairs.len() - 1];
+            } else {
+                *cursor = (i64::MIN, i64::MIN);
+            }
+        }
+        Err(err) => warn!(error = %err, "failed listing recently active pairs for achievements"),
+    }
 }
 
 #[cfg(feature = "daily")]
@@ -890,7 +1115,16 @@ pub async fn run_daily_summary_tick(
     state: &AppState,
     now: DateTime<Utc>,
 ) -> AppResult<usize> {
-    let candidates = sqlx::query_as::<_, DueDailySummaryCandidate>(
+    run_daily_summary_tick_for_chat(bot, state, now, None).await
+}
+
+pub async fn run_daily_summary_tick_for_chat(
+    bot: &AppBot,
+    state: &AppState,
+    now: DateTime<Utc>,
+    only_chat_id: Option<i64>,
+) -> AppResult<usize> {
+    let mut candidates = sqlx::query_as::<_, DueDailySummaryCandidate>(
         r#"
         WITH valid_tz AS MATERIALIZED (
             SELECT name FROM pg_timezone_names
@@ -937,6 +1171,9 @@ pub async fn run_daily_summary_tick(
     .bind(SCHEDULER_BATCH_LIMIT)
     .fetch_all(state.db.pool())
     .await?;
+    if let Some(target_cid) = only_chat_id {
+        candidates.retain(|c| c.chat_id == target_cid);
+    }
 
     let mut sent = 0usize;
     let mut handled_chat_ids: HashSet<i64> = HashSet::new();
@@ -1207,6 +1444,30 @@ pub async fn run_daily_summary_tick(
             }
         };
 
+        let (summary_ach_items, achievements_section): (Vec<(i64, String, i16)>, Option<String>) =
+            match crate::db::achievements::list_pending_summary_announcements(
+                state.db.pool(),
+                cand.chat_id,
+            )
+            .await
+            {
+                Ok(mut pending) => {
+                    pending.retain(|a| a.rarity.is_summary_eligible());
+                    pending.sort_by_key(|a| std::cmp::Reverse(a.rarity));
+                    pending.truncate(crate::features::achievements::MAX_SUMMARY_ITEMS);
+                    let section = crate::features::achievements::render_summary_block(&pending);
+                    let ids = pending
+                        .into_iter()
+                        .map(|a| (a.user_id, a.achievement_id, a.level))
+                        .collect();
+                    (ids, section)
+                }
+                Err(err) => {
+                    warn!(chat_id = cand.chat_id, error = %err, "failed loading pending summary achievements");
+                    (Vec::new(), None)
+                }
+            };
+
         let html = match build_daily_summary_html(
             state.db.pool(),
             cand.chat_id,
@@ -1218,6 +1479,7 @@ pub async fn run_daily_summary_tick(
             cand.local_date,
             ai_section.as_deref(),
             profanity_highlight.as_deref(),
+            achievements_section.as_deref(),
         )
         .await
         {
@@ -1245,6 +1507,21 @@ pub async fn run_daily_summary_tick(
         .await
         {
             MigratingSendOutcome::Sent { effective_chat_id } => {
+                if !summary_ach_items.is_empty()
+                    && let Err(err) = crate::db::achievements::mark_achievements_notified(
+                        state.db.pool(),
+                        effective_chat_id,
+                        &summary_ach_items,
+                    )
+                    .await
+                {
+                    warn!(
+                        chat_id = effective_chat_id,
+                        local_date = %cand.local_date,
+                        error = %err,
+                        "failed marking summary achievements notified"
+                    );
+                }
                 if let Err(err) = crate::features::ai_summary::save_daily_summary(
                     state.db.pool(),
                     effective_chat_id,
@@ -1616,6 +1893,7 @@ pub async fn regenerate_daily_summaries_silent(
             target_date,
             ai_section.as_deref(),
             profanity_highlight.as_deref(),
+            None,
         )
         .await?;
 
@@ -1678,6 +1956,7 @@ async fn build_daily_summary_html(
     local_date: NaiveDate,
     ai_section: Option<&str>,
     profanity_highlight: Option<&str>,
+    achievements_section: Option<&str>,
 ) -> AppResult<Option<String>> {
     let mut sections: Vec<String> = Vec::new();
     if let Some(ai_text) = ai_section.map(str::trim).filter(|s| !s.is_empty()) {
@@ -1860,6 +2139,13 @@ async fn build_daily_summary_html(
                 plural_ru(active_nomat, "участник", "участника", "участников"),
             ));
         }
+    }
+
+    if let Some(ach_text) = achievements_section
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        sections.push(ach_text.to_owned());
     }
 
     if sections.is_empty() {

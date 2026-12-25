@@ -668,6 +668,10 @@ async fn report_rating(
             .metrics
             .rep_changes_total
             .fetch_add(1, Ordering::Relaxed);
+        if matches!(outcome, rep::RepChangeOutcome::Applied { delta, .. } if delta > 0) {
+            state.mark_achievement_dirty(context.chat.id.0, actor.id.0 as i64);
+            state.mark_achievement_dirty(context.chat.id.0, target.id.0 as i64);
+        }
     }
     let chat_id = context.chat.id;
     let thread_id = context.thread_id;

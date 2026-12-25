@@ -1,3 +1,4 @@
+pub mod achievements;
 pub mod ai_summary;
 pub mod daily_games;
 #[cfg(feature = "fun")]

@@ -42,6 +42,7 @@ pub struct PendingPackCreation {
     pub webp_bytes: Vec<u8>,
     pub emoji_list: Vec<String>,
     pub source_message_id: Option<i32>,
+    pub author_user_id: Option<i64>,
     pub custom_title: Option<String>,
 }
 
@@ -438,6 +439,8 @@ pub async fn handle_quote_pack_command(
                 .clone();
             let _pack_guard = chat_lock.lock().await;
 
+            let quote_author_uid =
+                super::pack_helpers::resolve_pack_quote_author(state, chat_id.0, replied).await;
             match create_next_pack_locked(
                 bot,
                 state,
@@ -448,6 +451,7 @@ pub async fn handle_quote_pack_command(
                 &webp_bytes,
                 &emoji_list,
                 Some(replied.id.0),
+                quote_author_uid,
             )
             .await
             {
@@ -479,6 +483,7 @@ pub async fn handle_quote_pack_command(
                             webp_bytes,
                             emoji_list,
                             source_message_id: Some(replied.id.0),
+                            author_user_id: quote_author_uid,
                             custom_title,
                         },
                     );
@@ -1063,6 +1068,7 @@ pub async fn handle_qpack_callback(
             &pending.webp_bytes,
             &pending.emoji_list,
             pending.source_message_id,
+            pending.author_user_id,
         )
         .await;
 
@@ -1340,6 +1346,7 @@ pub(super) async fn create_next_pack_locked(
     webp_bytes: &[u8],
     emoji_list: &[String],
     source_message_id: Option<i32>,
+    author_user_id: Option<i64>,
 ) -> Result<StickerPackRow, PackCreateError> {
     let result = async {
         let is_anon_caller = caller_uid.is_none() || caller_uid == Some(GROUP_ANONYMOUS_BOT_ID);
@@ -1430,6 +1437,7 @@ pub(super) async fn create_next_pack_locked(
         .map_err(|e| PackCreateError::Upstream(e.to_string()))?;
 
         if let Some(last) = live_set.as_ref().and_then(|s| s.stickers.last()) {
+            let saver_uid = caller_uid.unwrap_or(owner_uid as u64) as i64;
             let _ = quotes::record_pack_item(
                 state.db.pool(),
                 pack.id,
@@ -1437,10 +1445,15 @@ pub(super) async fn create_next_pack_locked(
                 &last.file.unique_id.0,
                 chat_id.0,
                 source_message_id,
-                caller_uid.unwrap_or(owner_uid as u64) as i64,
+                saver_uid,
+                author_user_id,
                 Some(initial_count),
             )
             .await;
+            state.mark_achievement_dirty(chat_id.0, saver_uid);
+            if let Some(author_uid) = author_user_id {
+                state.mark_achievement_dirty(chat_id.0, author_uid);
+            }
         }
 
         Ok(pack)

@@ -77,7 +77,7 @@ const QUOTE_EMOJIS: &[&str] = &["💜", "💬", "🔥", "😂", "⭐", "🗿"];
 
 const SELECT_CHAT_PANEL_SQL: &str = "SELECT archive_texts, delete_archive_on_leave, release_notifications, \
      home_thread_id, rating_enabled, nofuck_hardcore, weekly_digest_enabled, daily_summary_enabled, \
-     daily_autodraw_enabled, daily_autodraw_hour, mat_weekly_quiz_enabled \
+     daily_autodraw_enabled, daily_autodraw_hour, mat_weekly_quiz_enabled, achievement_delivery \
      FROM chats WHERE chat_id = $1";
 
 const SELECT_USER_GROUP_CHATS_SQL: &str = "SELECT u.chat_id \
@@ -153,6 +153,7 @@ struct ChatPanelFlags {
     daily_autodraw_hour: i16,
     #[cfg_attr(not(feature = "stats"), allow(dead_code))]
     mat_weekly_quiz_enabled: bool,
+    achievement_delivery: String,
 }
 
 impl Default for ChatPanelFlags {
@@ -169,6 +170,7 @@ impl Default for ChatPanelFlags {
             daily_autodraw_enabled: true,
             daily_autodraw_hour: 12,
             mat_weekly_quiz_enabled: false,
+            achievement_delivery: "summary".to_owned(),
         }
     }
 }
@@ -191,6 +193,7 @@ struct PanelView {
     daily_summary: bool,
     #[cfg_attr(not(feature = "stats"), allow(dead_code))]
     mat_weekly_quiz: bool,
+    achievement_delivery: crate::features::achievements::AchievementDelivery,
     #[cfg(feature = "daily")]
     autodraw_on: bool,
     #[cfg(feature = "daily")]
@@ -906,6 +909,31 @@ async fn handle_social_action(
             toast(bot, state, q, "Сохранено").await;
             Ok(true)
         }
+        "ach_delivery" => {
+            use crate::features::achievements::AchievementDelivery;
+            let cur =
+                crate::db::achievements::get_achievement_delivery(state.db.pool(), chat_id).await?;
+            let next = match cur {
+                AchievementDelivery::Summary => AchievementDelivery::Rare,
+                AchievementDelivery::Rare => AchievementDelivery::Off,
+                AchievementDelivery::Off | AchievementDelivery::AllEphemeral => {
+                    AchievementDelivery::Summary
+                }
+            };
+            crate::db::achievements::set_achievement_delivery(state.db.pool(), chat_id, next)
+                .await?;
+            record_audit_change(
+                bot,
+                state,
+                chat_id,
+                false,
+                format!("Анонсы достижений: {}", next.label()),
+            )
+            .await;
+            show_section(bot, state, msg, chat_id, Section::Social).await?;
+            toast(bot, state, q, "Сохранено").await;
+            Ok(true)
+        }
         #[cfg(feature = "daily")]
         "autodraw" => {
             let view = load_panel_view(bot, state, chat_id).await?;
@@ -1227,6 +1255,7 @@ async fn run_forget_me_target(
 ) -> AppResult<Option<String>> {
     if target == "all" {
         let cleared = archive::redact_user_texts_in_all_groups(state.db.pool(), uid).await?;
+        state.clear_achievement_dirty(None, uid);
         return Ok(Some(format!(
             "✅ Готово: прошлые сохраненные тексты удалены во всех общих группах (обработано записей: <b>{cleared}</b>).\n\n\
              Числовые счетчики статистики, счетчики слов и уже созданные стикеры-цитаты сохранены. \
@@ -1240,6 +1269,7 @@ async fn run_forget_me_target(
         return Ok(None);
     }
     let cleared = archive::redact_user_texts_in_chat(state.db.pool(), chat_id, uid).await?;
+    state.clear_achievement_dirty(Some(chat_id), uid);
     let raw_title = chat_title(bot, state, chat_id).await;
     let title = escape_html(&raw_title);
     Ok(Some(format!(
@@ -1511,6 +1541,9 @@ async fn load_panel_view(bot: &AppBot, state: &AppState, chat_id: i64) -> AppRes
         weekly_digest: flags.weekly_digest_enabled,
         daily_summary: flags.daily_summary_enabled,
         mat_weekly_quiz: flags.mat_weekly_quiz_enabled,
+        achievement_delivery: crate::features::achievements::AchievementDelivery::parse_db(
+            &flags.achievement_delivery,
+        ),
         #[cfg(feature = "daily")]
         autodraw_on: flags.daily_autodraw_enabled,
         #[cfg(feature = "daily")]
@@ -1736,6 +1769,21 @@ fn render_social(chat_id: i64, view: &PanelView) -> (String, InlineKeyboardMarku
         let label = format!("🌙 Итоги дня (21:55): {}", on_off(view.daily_summary));
         text.push_str(&format!("{label}\n"));
         rows.push(vec![button(chat_id, "social", "daily_summary", &label)]);
+    }
+    {
+        let label = format!(
+            "🏆 Анонсы достижений: {}",
+            view.achievement_delivery.label()
+        );
+        text.push_str(&format!("{label}\n"));
+        if view.achievement_delivery == crate::features::achievements::AchievementDelivery::Summary
+            && !view.daily_summary
+        {
+            text.push_str(
+                "⚠️ Итоги дня выключены: анонсы достижений в 21:55 доставляться не будут.\n",
+            );
+        }
+        rows.push(vec![button(chat_id, "social", "ach_delivery", &label)]);
     }
     {
         let label = format!("📰 Недельный дайджест: {}", on_off(view.weekly_digest));
@@ -2291,6 +2339,7 @@ mod tests {
             weekly_digest: true,
             daily_summary: true,
             mat_weekly_quiz: false,
+            achievement_delivery: crate::features::achievements::AchievementDelivery::Summary,
             #[cfg(feature = "daily")]
             autodraw_on: true,
             #[cfg(feature = "daily")]

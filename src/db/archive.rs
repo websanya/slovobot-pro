@@ -805,7 +805,7 @@ pub async fn migrate_chat_id(
             daily_autodraw_enabled, daily_autodraw_hour, daily_autodraw_last_attempt, welcome_message_id,
             tag_votes_enabled, tag_vote_quorum, tag_vote_duration_mins, taboo_admin_only,
             daily_summary_enabled, daily_summary_last_sent_date, release_notification_command_id,
-            mat_weekly_quiz_enabled, mat_weekly_quiz_last_week
+            mat_weekly_quiz_enabled, mat_weekly_quiz_last_week, achievement_delivery
         )
         SELECT $2, 'supergroup', title, username, is_forum,
                rating_enabled, gif_enabled, nofuck_hardcore, custom_rep_triggers, command_cooldowns,
@@ -818,7 +818,7 @@ pub async fn migrate_chat_id(
                daily_autodraw_enabled, daily_autodraw_hour, daily_autodraw_last_attempt, welcome_message_id,
                tag_votes_enabled, tag_vote_quorum, tag_vote_duration_mins, taboo_admin_only,
                daily_summary_enabled, daily_summary_last_sent_date, NULL,
-               mat_weekly_quiz_enabled, mat_weekly_quiz_last_week
+               mat_weekly_quiz_enabled, mat_weekly_quiz_last_week, achievement_delivery
         FROM chats
         WHERE chat_id = $1
         ON CONFLICT (chat_id) DO UPDATE SET
@@ -866,6 +866,9 @@ pub async fn migrate_chat_id(
             daily_summary_last_sent_date = GREATEST(chats.daily_summary_last_sent_date, EXCLUDED.daily_summary_last_sent_date),
             mat_weekly_quiz_enabled = EXCLUDED.mat_weekly_quiz_enabled,
             mat_weekly_quiz_last_week = COALESCE(chats.mat_weekly_quiz_last_week, EXCLUDED.mat_weekly_quiz_last_week),
+            achievement_delivery = CASE WHEN chats.achievement_delivery = 'summary'
+                                        THEN EXCLUDED.achievement_delivery
+                                        ELSE chats.achievement_delivery END,
             created_at = LEAST(chats.created_at, EXCLUDED.created_at),
             updated_at = NOW()
         "#,
@@ -1840,6 +1843,79 @@ pub async fn migrate_chat_id(
         .bind(old_chat_id)
         .execute(&mut *tx)
         .await?;
+
+    // 7h. Migrate v1.13 chat achievements tables safely (preserve fresh non-backfilled unlocks).
+    sqlx::query(
+        r#"
+        INSERT INTO chat_achievement_mutes (chat_id, user_id)
+        SELECT $2, user_id FROM chat_achievement_mutes WHERE chat_id = $1
+        ON CONFLICT (chat_id, user_id) DO NOTHING
+        "#,
+    )
+    .bind(old_chat_id)
+    .bind(new_chat_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM chat_achievement_mutes WHERE chat_id = $1")
+        .bind(old_chat_id)
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO user_chat_achievement_progress (
+            chat_id, user_id, first_msg_at, synced_through_day, last_active_day,
+            active_days_total, capped_msg_total, comeback_post_pause_days
+        )
+        SELECT $2, user_id, first_msg_at, synced_through_day, last_active_day,
+               active_days_total, capped_msg_total, comeback_post_pause_days
+        FROM user_chat_achievement_progress WHERE chat_id = $1
+        ON CONFLICT (chat_id, user_id) DO UPDATE SET
+            first_msg_at = LEAST(user_chat_achievement_progress.first_msg_at, EXCLUDED.first_msg_at),
+            synced_through_day = GREATEST(user_chat_achievement_progress.synced_through_day, EXCLUDED.synced_through_day),
+            last_active_day = GREATEST(user_chat_achievement_progress.last_active_day, EXCLUDED.last_active_day),
+            active_days_total = user_chat_achievement_progress.active_days_total + EXCLUDED.active_days_total
+                - CASE WHEN user_chat_achievement_progress.last_active_day IS NOT NULL
+                            AND user_chat_achievement_progress.last_active_day = EXCLUDED.last_active_day
+                       THEN 1 ELSE 0 END,
+            capped_msg_total = user_chat_achievement_progress.capped_msg_total + EXCLUDED.capped_msg_total,
+            comeback_post_pause_days = GREATEST(user_chat_achievement_progress.comeback_post_pause_days, EXCLUDED.comeback_post_pause_days)
+        "#,
+    )
+    .bind(old_chat_id)
+    .bind(new_chat_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM user_chat_achievement_progress WHERE chat_id = $1")
+        .bind(old_chat_id)
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query(
+        r#"
+        INSERT INTO chat_achievements (
+            chat_id, user_id, achievement_id, level, unlocked_at, notified_at, backfilled
+        )
+        SELECT $2, user_id, achievement_id, level, unlocked_at, notified_at, backfilled
+        FROM chat_achievements WHERE chat_id = $1
+        ON CONFLICT (chat_id, user_id, achievement_id, level) DO UPDATE SET
+            unlocked_at = CASE
+                WHEN chat_achievements.backfilled AND NOT EXCLUDED.backfilled THEN EXCLUDED.unlocked_at
+                WHEN NOT chat_achievements.backfilled AND EXCLUDED.backfilled THEN chat_achievements.unlocked_at
+                ELSE LEAST(chat_achievements.unlocked_at, EXCLUDED.unlocked_at)
+            END,
+            notified_at = COALESCE(chat_achievements.notified_at, EXCLUDED.notified_at),
+            backfilled = chat_achievements.backfilled AND EXCLUDED.backfilled
+        "#,
+    )
+    .bind(old_chat_id)
+    .bind(new_chat_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM chat_achievements WHERE chat_id = $1")
+        .bind(old_chat_id)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM bot_event_notice_deletions WHERE chat_id = $1")
         .bind(old_chat_id)
         .execute(&mut *tx)
@@ -2029,6 +2105,48 @@ async fn redact_user_texts(pool: &PgPool, chat_id: Option<i64>, user_id: i64) ->
     .bind(user_id)
     .execute(pool)
     .await?;
+    // Null out quote author attribution under the shared achievement advisory lock (Fork 5A:
+    // keep count-based achievements, progress counters, and chat_achievement_mutes intact).
+    let mut cids: Vec<i64> = match chat_id {
+        Some(cid) => vec![cid],
+        None => {
+            sqlx::query_scalar::<_, i64>(
+                r#"
+            SELECT DISTINCT sp.chat_id
+            FROM sticker_pack_items spi
+            JOIN sticker_packs sp ON sp.id = spi.pack_id
+            WHERE spi.author_user_id = $1 AND sp.chat_id < 0
+            UNION
+            SELECT DISTINCT source_chat_id
+            FROM sticker_pack_items
+            WHERE author_user_id = $1 AND source_chat_id < 0
+            ORDER BY 1
+            "#,
+            )
+            .bind(user_id)
+            .fetch_all(pool)
+            .await?
+        }
+    };
+    cids.sort_unstable();
+    for cid in cids {
+        let mut tx = pool.begin().await?;
+        crate::db::achievements::lock_user_achievements(&mut tx, cid, user_id).await?;
+        sqlx::query(
+            r#"
+            UPDATE sticker_pack_items
+            SET author_user_id = NULL
+            WHERE author_user_id = $1
+              AND (source_chat_id = $2
+                   OR pack_id IN (SELECT id FROM sticker_packs WHERE chat_id = $2))
+            "#,
+        )
+        .bind(user_id)
+        .bind(cid)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+    }
     Ok(total)
 }
 
@@ -2081,6 +2199,17 @@ pub async fn redact_chat_texts(pool: &PgPool, chat_id: i64) -> AppResult<u64> {
         .bind(chat_id)
         .execute(pool)
         .await;
+    sqlx::query(
+        r#"
+        UPDATE sticker_pack_items
+        SET author_user_id = NULL
+        WHERE source_chat_id = $1
+           OR pack_id IN (SELECT id FROM sticker_packs WHERE chat_id = $1)
+        "#,
+    )
+    .bind(chat_id)
+    .execute(pool)
+    .await?;
     Ok(total)
 }
 

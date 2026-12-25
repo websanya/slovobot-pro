@@ -96,6 +96,8 @@ pub async fn handle_quote_save(
 
     let emoji_list = extract_emoji_list(args, source_emoji.as_deref(), &settings.sticker_emoji);
     let chat_title = msg.chat.title().unwrap_or("Цитаты чата").to_owned();
+    let quote_author_uid =
+        super::pack_helpers::resolve_pack_quote_author(state, chat_id.0, replied).await;
 
     let chat_lock = state
         .pack_locks
@@ -117,6 +119,7 @@ pub async fn handle_quote_save(
                     webp_bytes,
                     emoji_list,
                     source_message_id: Some(replied.id.0),
+                    author_user_id: quote_author_uid,
                     custom_title: None,
                 },
             );
@@ -168,6 +171,7 @@ pub async fn handle_quote_save(
                             webp_bytes,
                             emoji_list,
                             source_message_id: Some(replied.id.0),
+                            author_user_id: quote_author_uid,
                             custom_title: None,
                         },
                     );
@@ -209,6 +213,7 @@ pub async fn handle_quote_save(
                     webp_bytes,
                     emoji_list,
                     source_message_id: Some(replied.id.0),
+                    author_user_id: quote_author_uid,
                     custom_title: None,
                 },
             );
@@ -259,6 +264,7 @@ pub async fn handle_quote_save(
                     .await;
                     pack.pack_title = set.title;
                     if let Some(last) = set.stickers.last() {
+                        let saver_uid = caller_uid.unwrap_or(0) as i64;
                         let _ = quotes::record_pack_item(
                             state.db.pool(),
                             pack.id,
@@ -266,10 +272,15 @@ pub async fn handle_quote_save(
                             &last.file.unique_id.0,
                             chat_id.0,
                             Some(replied.id.0),
-                            caller_uid.unwrap_or(0) as i64,
+                            saver_uid,
+                            quote_author_uid,
                             Some(live_count),
                         )
                         .await;
+                        state.mark_achievement_dirty(chat_id.0, saver_uid);
+                        if let Some(aid) = quote_author_uid {
+                            state.mark_achievement_dirty(chat_id.0, aid);
+                        }
                     }
                 } else {
                     let _ =
@@ -329,6 +340,7 @@ pub async fn handle_quote_save(
                             webp_bytes,
                             emoji_list,
                             source_message_id: Some(replied.id.0),
+                            author_user_id: quote_author_uid,
                             custom_title: None,
                         },
                     );
@@ -369,6 +381,7 @@ pub async fn handle_quote_save(
                                     webp_bytes,
                                     emoji_list,
                                     source_message_id: Some(replied.id.0),
+                                    author_user_id: quote_author_uid,
                                     custom_title: None,
                                 },
                             );
@@ -442,6 +455,7 @@ pub async fn handle_quote_save(
                                         .await;
                                         pack.pack_title = set.title;
                                         if let Some(last) = set.stickers.last() {
+                                            let saver_uid = caller_uid.unwrap_or(0) as i64;
                                             let _ = quotes::record_pack_item(
                                                 state.db.pool(),
                                                 pack.id,
@@ -449,10 +463,15 @@ pub async fn handle_quote_save(
                                                 &last.file.unique_id.0,
                                                 chat_id.0,
                                                 Some(replied.id.0),
-                                                caller_uid.unwrap_or(0) as i64,
+                                                saver_uid,
+                                                quote_author_uid,
                                                 Some(live_count),
                                             )
                                             .await;
+                                            state.mark_achievement_dirty(chat_id.0, saver_uid);
+                                            if let Some(aid) = quote_author_uid {
+                                                state.mark_achievement_dirty(chat_id.0, aid);
+                                            }
                                         }
                                     } else {
                                         let _ = quotes::sync_pack_state(
@@ -499,6 +518,7 @@ pub async fn handle_quote_save(
                                     webp_bytes,
                                     emoji_list,
                                     source_message_id: Some(replied.id.0),
+                                    author_user_id: quote_author_uid,
                                     custom_title: None,
                                 },
                             );
@@ -554,6 +574,7 @@ pub async fn handle_quote_save(
         &webp_bytes,
         &emoji_list,
         Some(replied.id.0),
+        quote_author_uid,
     )
     .await;
 
@@ -587,6 +608,7 @@ pub async fn handle_quote_save(
                     webp_bytes,
                     emoji_list,
                     source_message_id: Some(replied.id.0),
+                    author_user_id: quote_author_uid,
                     custom_title: None,
                 },
             );
