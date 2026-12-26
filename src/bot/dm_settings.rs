@@ -78,7 +78,7 @@ const TIMEZONES: &[&str] = &[
 const QUOTE_EMOJIS: &[&str] = &["💜", "💬", "🔥", "😂", "⭐", "🗿"];
 
 const SELECT_CHAT_PANEL_SQL: &str = "SELECT archive_texts, delete_archive_on_leave, release_notifications, \
-     home_thread_id, rating_enabled, nofuck_hardcore, weekly_digest_enabled, daily_summary_enabled, \
+     home_thread_id, rating_enabled, nofuck_hardcore, weekly_digest_enabled, daily_summary_enabled, daily_summary_remarks_enabled, \
      daily_autodraw_enabled, daily_autodraw_hour, mat_weekly_quiz_enabled, achievement_delivery \
      FROM chats WHERE chat_id = $1";
 
@@ -99,6 +99,7 @@ const SET_WEEKLY_DIGEST_SQL: &str =
     "UPDATE chats SET weekly_digest_enabled = $2, updated_at = NOW() WHERE chat_id = $1";
 const TOGGLE_DAILY_SUMMARY_SQL: &str = "UPDATE chats SET daily_summary_enabled = NOT daily_summary_enabled, updated_at = NOW() \
      WHERE chat_id = $1 RETURNING daily_summary_enabled";
+const TOGGLE_DAILY_SUMMARY_REMARKS_SQL: &str = "UPDATE chats SET daily_summary_remarks_enabled = NOT daily_summary_remarks_enabled, updated_at = NOW() WHERE chat_id = $1 RETURNING daily_summary_remarks_enabled";
 #[cfg(feature = "stats")]
 const TOGGLE_MAT_QUIZ_SQL: &str = "UPDATE chats SET mat_weekly_quiz_enabled = NOT mat_weekly_quiz_enabled, updated_at = NOW() \
      WHERE chat_id = $1 RETURNING mat_weekly_quiz_enabled";
@@ -149,6 +150,7 @@ struct ChatPanelFlags {
     nofuck_hardcore: bool,
     weekly_digest_enabled: bool,
     daily_summary_enabled: bool,
+    daily_summary_remarks_enabled: bool,
     #[cfg_attr(not(feature = "daily"), allow(dead_code))]
     daily_autodraw_enabled: bool,
     #[cfg_attr(not(feature = "daily"), allow(dead_code))]
@@ -169,6 +171,7 @@ impl Default for ChatPanelFlags {
             nofuck_hardcore: false,
             weekly_digest_enabled: true,
             daily_summary_enabled: true,
+            daily_summary_remarks_enabled: false,
             daily_autodraw_enabled: true,
             daily_autodraw_hour: 12,
             mat_weekly_quiz_enabled: false,
@@ -193,6 +196,7 @@ struct PanelView {
     nofuck_hardcore: bool,
     weekly_digest: bool,
     daily_summary: bool,
+    daily_summary_remarks: bool,
     #[cfg_attr(not(feature = "stats"), allow(dead_code))]
     mat_weekly_quiz: bool,
     achievement_delivery: crate::features::achievements::AchievementDelivery,
@@ -904,6 +908,27 @@ async fn handle_social_action(
             toast(bot, state, q, "Сохранено").await;
             Ok(true)
         }
+        "daily_summary_remarks" => {
+            let next: Option<bool> = sqlx::query_scalar(TOGGLE_DAILY_SUMMARY_REMARKS_SQL)
+                .bind(chat_id)
+                .fetch_optional(state.db.pool())
+                .await?;
+            let Some(next) = next else {
+                toast(bot, state, q, "Чат не найден").await;
+                return Ok(true);
+            };
+            record_audit_change(
+                bot,
+                state,
+                chat_id,
+                false,
+                format!("Ремарки Словобота: {}", on_off(next)),
+            )
+            .await;
+            show_section(bot, state, msg, chat_id, Section::Social).await?;
+            toast(bot, state, q, "Сохранено").await;
+            Ok(true)
+        }
         #[cfg(feature = "stats")]
         "mat_quiz" => {
             let next: bool = sqlx::query_scalar(TOGGLE_MAT_QUIZ_SQL)
@@ -1598,6 +1623,7 @@ async fn load_panel_view(bot: &AppBot, state: &AppState, chat_id: i64) -> AppRes
         nofuck_hardcore: flags.nofuck_hardcore,
         weekly_digest: flags.weekly_digest_enabled,
         daily_summary: flags.daily_summary_enabled,
+        daily_summary_remarks: flags.daily_summary_remarks_enabled,
         mat_weekly_quiz: flags.mat_weekly_quiz_enabled,
         achievement_delivery: crate::features::achievements::AchievementDelivery::parse_db(
             &flags.achievement_delivery,
@@ -2053,6 +2079,19 @@ fn render_social(chat_id: i64, view: &PanelView) -> (String, InlineKeyboardMarku
         let label = format!("🌙 Итоги дня (21:55): {}", on_off(view.daily_summary));
         text.push_str(&format!("{label}\n"));
         rows.push(vec![button(chat_id, "social", "daily_summary", &label)]);
+    }
+    {
+        let label = format!(
+            "🐾 Ремарки Словобота: {}",
+            on_off(view.daily_summary_remarks)
+        );
+        text.push_str(&format!("{label}\n"));
+        rows.push(vec![button(
+            chat_id,
+            "social",
+            "daily_summary_remarks",
+            &label,
+        )]);
     }
     {
         let label = format!(
@@ -2636,6 +2675,7 @@ mod tests {
             nofuck_hardcore: false,
             weekly_digest: true,
             daily_summary: true,
+            daily_summary_remarks: false,
             mat_weekly_quiz: false,
             achievement_delivery: crate::features::achievements::AchievementDelivery::Summary,
             #[cfg(feature = "daily")]
