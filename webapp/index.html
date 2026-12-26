@@ -33,6 +33,45 @@
       </div>
     </div>
 
+    <dialog id="me-share-dialog" class="share-dialog" aria-labelledby="me-share-title" closedby="any">
+      <h1 id="me-share-title" class="card-title">Настроить карточку</h1>
+      <div class="share-preview-wrap">
+        <div id="me-share-preview-status" class="muted">Собираем превью...</div>
+        <img id="me-share-preview-img" class="quote-img hidden" alt="Превью личной карточки">
+      </div>
+      <div class="share-fields">
+        <label class="share-check" for="me-share-chat-title">
+          <input type="checkbox" id="me-share-chat-title">
+          Показывать название чата
+        </label>
+        <label class="share-check" for="me-share-messages">
+          <input type="checkbox" id="me-share-messages">
+          Сообщения и вклад
+        </label>
+        <label class="share-check" for="me-share-lexicon">
+          <input type="checkbox" id="me-share-lexicon">
+          Словарный запас
+        </label>
+        <label class="share-check" for="me-share-reputation">
+          <input type="checkbox" id="me-share-reputation">
+          Репутация
+        </label>
+        <label class="share-check" for="me-share-achievements">
+          <input type="checkbox" id="me-share-achievements">
+          Достижения
+        </label>
+        <label class="share-check" for="me-share-top-words">
+          <input type="checkbox" id="me-share-top-words">
+          Частые слова
+        </label>
+      </div>
+      <div id="me-share-error" class="muted share-error hidden" role="alert"></div>
+      <div class="sheet-actions">
+        <button id="me-share-send" class="btn" type="button">Отправить в чат</button>
+        <button id="me-share-cancel" class="btn secondary" type="button">Отмена</button>
+      </div>
+    </dialog>
+
     <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 
     <nav id="main-tabs" class="bottom-nav hidden" role="tablist" aria-label="Навигация">

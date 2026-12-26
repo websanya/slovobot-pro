@@ -638,14 +638,13 @@ fn renders_personal_stat_card_png_deterministically() {
         display_name: "Вебсаня".to_owned(),
         subtitle: "Закрытый чат разработчиков".to_owned(),
         avatar_rgba: Some(synthetic_avatar()),
-        metric_1_label: "Сообщений в чате".to_owned(),
-        metric_1_value: "1 234 (28%)".to_owned(),
-        metric_2_label: "Словарный запас".to_owned(),
-        metric_2_value: "842 слова".to_owned(),
-        metric_3_label: "Любимый формат".to_owned(),
-        metric_3_value: "Стикеры".to_owned(),
-        metric_4_label: "Главное слово".to_owned(),
-        metric_4_value: "Релиз (56)".to_owned(),
+        metrics: vec![
+            ("Сообщений в чате".to_owned(), "1 234 (28%)".to_owned()),
+            ("Словарный запас".to_owned(), "842 слова".to_owned()),
+            ("Любимый формат".to_owned(), "Стикеры".to_owned()),
+            ("Главное слово".to_owned(), "Релиз (56)".to_owned()),
+        ],
+        pills_caption: None,
         top_words: vec![
             "Релиз".to_owned(),
             "Бот".to_owned(),
@@ -1087,4 +1086,67 @@ fn renders_distinct_colors_for_owner_admin_member_and_custom_badge_config() {
         member_img.as_raw(),
         "custom color override must change rendered pixels"
     );
+}
+
+#[test]
+fn renders_adaptive_stat_card_png_and_jpeg_variants() {
+    use slovobot_pro::render::{StatCardInput, render_stat_card_jpeg_sync, render_stat_card_sync};
+
+    for count in 0usize..=4usize {
+        let input = StatCardInput {
+            user_id: 1001,
+            display_name: "Вебсаня".to_owned(),
+            subtitle: "Личная карточка участника".to_owned(),
+            avatar_rgba: None,
+            metrics: (0..count)
+                .map(|i| {
+                    (
+                        format!("Метрика {}", i + 1),
+                        format!("Значение {}", (i + 1) * 10),
+                    )
+                })
+                .collect(),
+            pills_caption: if count == 1 {
+                Some("Достижения:".to_owned())
+            } else {
+                None
+            },
+            top_words: vec!["Тест".to_owned(), "Релиз".to_owned()],
+        };
+        let png = render_stat_card_sync(&input)
+            .unwrap_or_else(|e| panic!("count={count}: PNG render failed: {e}"));
+        assert!(
+            png.starts_with(b"\x89PNG\r\n\x1a\n"),
+            "count={count}: stat card must render as PNG"
+        );
+        if count == 1 || count == 4 {
+            let (jpeg, width, height) = render_stat_card_jpeg_sync(&input)
+                .unwrap_or_else(|e| panic!("count={count}: JPEG render failed: {e}"));
+            assert!(
+                jpeg.starts_with(&[0xFF, 0xD8]),
+                "count={count}: JPEG must start with the SOI marker"
+            );
+            assert_eq!((width, height), (900, 520));
+            let img = image::load_from_memory(&jpeg)
+                .unwrap_or_else(|e| panic!("count={count}: JPEG decode failed: {e}"));
+            assert_eq!(
+                (img.width(), img.height()),
+                (900, 520),
+                "count={count}: adaptive JPEG dimensions"
+            );
+        }
+    }
+
+    // count == 0 с пустыми top_words все равно рендерится без паники.
+    let empty = StatCardInput {
+        user_id: 1001,
+        display_name: "Вебсаня".to_owned(),
+        subtitle: "Личная карточка участника".to_owned(),
+        avatar_rgba: None,
+        metrics: Vec::new(),
+        pills_caption: None,
+        top_words: Vec::new(),
+    };
+    let empty_png = render_stat_card_sync(&empty).expect("empty stat card renders");
+    assert!(empty_png.starts_with(b"\x89PNG\r\n\x1a\n"));
 }

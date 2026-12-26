@@ -327,14 +327,8 @@ pub struct StatCardInput {
     pub display_name: String,
     pub subtitle: String,
     pub avatar_rgba: Option<Arc<RgbaImage>>,
-    pub metric_1_label: String,
-    pub metric_1_value: String,
-    pub metric_2_label: String,
-    pub metric_2_value: String,
-    pub metric_3_label: String,
-    pub metric_3_value: String,
-    pub metric_4_label: String,
-    pub metric_4_value: String,
+    pub metrics: Vec<(String, String)>,
+    pub pills_caption: Option<String>,
     pub top_words: Vec<String>,
 }
 
@@ -493,12 +487,46 @@ impl QuoteRenderer {
         .await
         .map_err(|err| AppError::Render(format!("stat card render worker panicked: {err}")))?
     }
+
+    /// Render a compact dark-glass JPEG stat card (for Telegram `InlineQueryResultPhoto`)
+    /// inside the same bounded render worker semaphore as `/q`. Returns `(jpeg_bytes, width, height)`.
+    #[cfg_attr(not(any(feature = "stats", feature = "miniapp")), allow(dead_code))]
+    pub async fn render_stat_card_jpeg(
+        &self,
+        input: StatCardInput,
+    ) -> AppResult<(Vec<u8>, u32, u32)> {
+        let permit = self
+            .semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|err| AppError::Render(format!("render semaphore closed: {err}")))?;
+        let span = info_span!(
+            "stat_card_jpeg.render",
+            otel.kind = "internal",
+            error.kind = field::Empty,
+        );
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            span.in_scope(|| render_stat_card_jpeg_sync(&input))
+        })
+        .await
+        .map_err(|err| AppError::Render(format!("stat card render worker panicked: {err}")))?
+    }
 }
 
 #[cfg(feature = "renderer")]
 pub fn render_stat_card_sync(input: &StatCardInput) -> AppResult<Vec<u8>> {
     let rgba = painter::paint_stat_card(input)?;
     encode::encode_png(&rgba)
+}
+
+#[cfg(feature = "renderer")]
+pub fn render_stat_card_jpeg_sync(input: &StatCardInput) -> AppResult<(Vec<u8>, u32, u32)> {
+    let rgba = painter::paint_stat_card(input)?;
+    let (w, h) = (rgba.width(), rgba.height());
+    let bytes = encode::encode_jpeg(&rgba, 90)?;
+    Ok((bytes, w, h))
 }
 
 #[cfg(feature = "renderer")]

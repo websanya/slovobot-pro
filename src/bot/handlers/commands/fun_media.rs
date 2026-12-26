@@ -264,6 +264,43 @@ pub(in crate::bot::handlers) async fn handle_inline_media_admin_cmd(
         return Ok(true);
     }
 
+    // Trust gate: global inline publication is allowed only for the bot owner
+    // or admins of trusted groups/supergroups. Empty allowlist = fail-closed.
+    let is_bot_owner = state
+        .cfg
+        .telegram
+        .owner_user_id
+        .is_some_and(|owner| user_id == Some(owner));
+    let is_trusted_chat = if is_bot_owner {
+        true
+    } else {
+        let allowlist = &state.cfg.telegram.inline_publish_chat_ids;
+        if allowlist.contains(&chat_id.0) {
+            true
+        } else if !allowlist.is_empty() {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM chat_migrations WHERE new_chat_id = $1 AND old_chat_id = ANY($2))",
+            )
+            .bind(chat_id.0)
+            .bind(allowlist.as_slice())
+            .fetch_one(state.db.pool())
+            .await?
+        } else {
+            false
+        }
+    };
+    if !is_bot_owner && !is_trusted_chat {
+        state.outbound.enqueue_ephemeral_html(
+            bot,
+            state,
+            chat_id,
+            thread_id,
+            Some(msg.id),
+            "Публикация медиа в общий inline-каталог бота разрешена только в доверенных чатах (список <code>inline_publish_chat_ids</code> задает владелец бота).",
+        );
+        return Ok(true);
+    }
+
     let reply = msg
         .reply_to_message()
         .filter(|r| !(msg.is_topic_message && Some(r.id.0) == msg.thread_id.map(|t| t.0.0)));

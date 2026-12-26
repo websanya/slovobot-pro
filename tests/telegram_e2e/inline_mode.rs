@@ -280,6 +280,7 @@ async fn inline_migration_0036_defaults_and_gold_pool_isolation() {
     let mut cfg = (*ctx.state.cfg).clone();
     cfg.storage.gif_pool_scope = "global".to_owned();
     cfg.storage.media_pool_scope = "global".to_owned();
+    cfg.telegram.inline_publish_chat_ids = vec![chat_id];
     ctx.state.cfg = Arc::new(cfg);
 
     seed_user(&ctx, uid).await;
@@ -402,6 +403,7 @@ async fn inline_admin_pub_unpub_formats_dedup_and_fail_closed() {
     mock_defaults(&ctx);
     let mut cfg = (*ctx.state.cfg).clone();
     cfg.telegram.owner_user_id = Some(owner);
+    cfg.telegram.inline_publish_chat_ids = vec![chat_a];
     ctx.state.cfg = Arc::new(cfg);
 
     for u in [admin, member_uid, owner] {
@@ -956,4 +958,280 @@ async fn inline_callback_guest_chosen_and_resilience() {
         err_ids.iter().any(|id| id.starts_with("err_")),
         "expected err_* fallback article on closed pool, got: {err_ids:?}"
     );
+}
+
+#[tokio::test]
+async fn inline_publish_trust_gate_allowlist_owner_and_migration() {
+    let chat_empty = -1009910010_i64;
+    let chat_listed = -1009910011_i64;
+    let chat_unlisted = -1009910012_i64;
+    let old_group = -55100991_i64;
+    let migrated_sgrp = -1009910013_i64;
+    let admin = 991050_i64;
+    let owner = 991051_i64;
+
+    let Some(mut ctx) = TestContext::new(
+        &[
+            chat_empty,
+            chat_listed,
+            chat_unlisted,
+            old_group,
+            migrated_sgrp,
+        ],
+        &[admin, owner],
+    )
+    .await
+    else {
+        return;
+    };
+    mock_defaults(&ctx);
+    seed_user(&ctx, admin).await;
+    seed_user(&ctx, owner).await;
+    for &chat_id in &[
+        chat_empty,
+        chat_listed,
+        chat_unlisted,
+        old_group,
+        migrated_sgrp,
+    ] {
+        seed_chat(&ctx, chat_id, "supergroup", true, true).await;
+    }
+
+    // Кулдауны в ноль, чтобы подряд идущие команды не уперлись в задержки.
+    {
+        let mut cfg = (*ctx.state.cfg).clone();
+        cfg.cooldowns.user_secs = 0;
+        cfg.cooldowns.global_secs = 0;
+        cfg.telegram.inline_publish_chat_ids = Vec::new();
+        cfg.telegram.owner_user_id = Some(owner);
+        ctx.state.cfg = Arc::new(cfg);
+    }
+
+    // Случай 1: пустой allowlist. Обычный админ отклоняется, владелец проходит.
+    // getChatMember ставим в очередь перед каждым групповым publish-вызовом:
+    // админ-проверка свежая и не кэшируется.
+    ctx.mock.take_requests();
+    ctx.mock
+        .enqueue_ok("getChatMember", member(admin, "administrator"));
+    let cmd = reply(
+        message(chat_empty, 991_101, admin, "/gif pub trust_empty_g"),
+        animation_msg(
+            chat_empty,
+            991_001,
+            admin,
+            "inl_tg_e1",
+            "fid_e1",
+            "video/mp4",
+        ),
+    );
+    ctx.send(cmd).await;
+    ctx.drain().await;
+    assert_eq!(public_rows(&ctx, "inl_tg_e1").await, 0);
+    let reqs = ctx.mock.take_requests();
+    assert!(
+        reqs.iter().any(|r| {
+            r.method.eq_ignore_ascii_case("sendMessage")
+                && r.fields["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("inline_publish_chat_ids"))
+        }),
+        "empty allowlist must deny /gif pub for a regular admin"
+    );
+
+    ctx.mock.take_requests();
+    ctx.mock
+        .enqueue_ok("getChatMember", member(admin, "administrator"));
+    let cmd = reply(
+        message(chat_empty, 991_102, admin, "/sticker pub trust_empty_s"),
+        sticker_msg(
+            chat_empty,
+            991_002,
+            admin,
+            "inl_tg_e2",
+            "fid_e2",
+            "😀",
+            Some("e2e_set"),
+        ),
+    );
+    ctx.send(cmd).await;
+    ctx.drain().await;
+    assert_eq!(public_rows(&ctx, "inl_tg_e2").await, 0);
+    let reqs = ctx.mock.take_requests();
+    assert!(
+        reqs.iter().any(|r| {
+            r.method.eq_ignore_ascii_case("sendMessage")
+                && r.fields["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("inline_publish_chat_ids"))
+        }),
+        "empty allowlist must deny /sticker pub for a regular admin"
+    );
+
+    // Владелец проходит даже при пустом allowlist.
+    ctx.mock.take_requests();
+    ctx.mock
+        .enqueue_ok("getChatMember", member(owner, "administrator"));
+    let cmd = reply(
+        message(chat_empty, 991_103, owner, "/gif pub trust_owner_g"),
+        animation_msg(
+            chat_empty,
+            991_003,
+            owner,
+            "inl_tg_o1",
+            "fid_o1",
+            "video/mp4",
+        ),
+    );
+    ctx.send(cmd).await;
+    ctx.drain().await;
+    assert_eq!(public_rows(&ctx, "inl_tg_o1").await, 1);
+    let reqs = ctx.mock.take_requests();
+    assert!(
+        !reqs.iter().any(|r| {
+            r.method.eq_ignore_ascii_case("sendMessage")
+                && r.fields["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("inline_publish_chat_ids"))
+        }),
+        "owner must pass even with an empty allowlist"
+    );
+
+    // Случай 2: чат в allowlist, обычный админ проходит.
+    {
+        let mut cfg = (*ctx.state.cfg).clone();
+        cfg.telegram.inline_publish_chat_ids = vec![chat_listed, old_group];
+        ctx.state.cfg = Arc::new(cfg);
+    }
+
+    ctx.mock.take_requests();
+    ctx.mock
+        .enqueue_ok("getChatMember", member(admin, "administrator"));
+    let cmd = reply(
+        message(chat_listed, 991_104, admin, "/gif pub trust_listed_g"),
+        animation_msg(
+            chat_listed,
+            991_004,
+            admin,
+            "inl_tg_l1",
+            "fid_l1",
+            "video/mp4",
+        ),
+    );
+    ctx.send(cmd).await;
+    ctx.drain().await;
+    assert_eq!(public_rows(&ctx, "inl_tg_l1").await, 1);
+
+    ctx.mock.take_requests();
+    ctx.mock
+        .enqueue_ok("getChatMember", member(admin, "administrator"));
+    let cmd = reply(
+        message(chat_listed, 991_105, admin, "/sticker pub trust_listed_s"),
+        sticker_msg(
+            chat_listed,
+            991_005,
+            admin,
+            "inl_tg_l2",
+            "fid_l2",
+            "🚀",
+            Some("e2e_set"),
+        ),
+    );
+    ctx.send(cmd).await;
+    ctx.drain().await;
+    assert_eq!(public_rows(&ctx, "inl_tg_l2").await, 1);
+
+    // Случай 3: chat_unlisted не в allowlist, обычный админ отклоняется.
+    ctx.mock.take_requests();
+    ctx.mock
+        .enqueue_ok("getChatMember", member(admin, "administrator"));
+    let cmd = reply(
+        message(chat_unlisted, 991_106, admin, "/gif pub trust_unlisted_g"),
+        animation_msg(
+            chat_unlisted,
+            991_006,
+            admin,
+            "inl_tg_u1",
+            "fid_u1",
+            "video/mp4",
+        ),
+    );
+    ctx.send(cmd).await;
+    ctx.drain().await;
+    assert_eq!(public_rows(&ctx, "inl_tg_u1").await, 0);
+    let reqs = ctx.mock.take_requests();
+    assert!(
+        reqs.iter().any(|r| {
+            r.method.eq_ignore_ascii_case("sendMessage")
+                && r.fields["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("inline_publish_chat_ids"))
+        }),
+        "unlisted chat must deny /gif pub for a regular admin"
+    );
+
+    ctx.mock.take_requests();
+    ctx.mock
+        .enqueue_ok("getChatMember", member(admin, "administrator"));
+    let cmd = reply(
+        message(
+            chat_unlisted,
+            991_107,
+            admin,
+            "/sticker pub trust_unlisted_s",
+        ),
+        sticker_msg(
+            chat_unlisted,
+            991_007,
+            admin,
+            "inl_tg_u2",
+            "fid_u2",
+            "🎯",
+            Some("e2e_set"),
+        ),
+    );
+    ctx.send(cmd).await;
+    ctx.drain().await;
+    assert_eq!(public_rows(&ctx, "inl_tg_u2").await, 0);
+    let reqs = ctx.mock.take_requests();
+    assert!(
+        reqs.iter().any(|r| {
+            r.method.eq_ignore_ascii_case("sendMessage")
+                && r.fields["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("inline_publish_chat_ids"))
+        }),
+        "unlisted chat must deny /sticker pub for a regular admin"
+    );
+
+    // Случай 4: мигрированная супергруппа проходит через chat_migrations,
+    // потому что старый id чата есть в allowlist.
+    sqlx::query("DELETE FROM chat_migrations WHERE old_chat_id = $1")
+        .bind(old_group)
+        .execute(ctx.state.db.pool())
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO chat_migrations (old_chat_id, new_chat_id) VALUES ($1, $2)")
+        .bind(old_group)
+        .bind(migrated_sgrp)
+        .execute(ctx.state.db.pool())
+        .await
+        .unwrap();
+
+    ctx.mock.take_requests();
+    ctx.mock
+        .enqueue_ok("getChatMember", member(admin, "administrator"));
+    let cmd = reply(
+        message(migrated_sgrp, 991_108, admin, "/gif pub trust_mig_g"),
+        animation_msg(
+            migrated_sgrp,
+            991_008,
+            admin,
+            "inl_tg_m1",
+            "fid_m1",
+            "video/mp4",
+        ),
+    );
+    ctx.send(cmd).await;
+    ctx.drain().await;
+    assert_eq!(public_rows(&ctx, "inl_tg_m1").await, 1);
 }

@@ -1849,3 +1849,406 @@ async fn admin_status_cache_caches_ok_skips_errors_and_invalidates() {
     assert!(!is_admin().await);
     assert_eq!(ctx.mock.requests("getChatMember").len(), 3);
 }
+
+#[cfg(feature = "miniapp")]
+#[tokio::test]
+async fn v1_14_miniapp_personal_card_share_and_privacy() {
+    use serde_json::{Value, json};
+    use slovobot_pro::webapp::auth::hmac_sha256;
+    use slovobot_pro::webapp::build_router;
+    use slovobot_pro::webapp::middleware::WebAppRuntime;
+    use std::sync::Arc;
+    use tokio::net::TcpListener;
+
+    const GROUP: i64 = -1008880970;
+    const U1: i64 = 880971;
+    const U_ZERO: i64 = 880972;
+    const OUTSIDER: i64 = 880979;
+
+    fn signed_init_data(secret_key: &[u8; 32], user_id: i64) -> String {
+        let auth_date = i64::try_from(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("system clock")
+                .as_secs(),
+        )
+        .expect("auth_date fits i64");
+        let auth_date_s = auth_date.to_string();
+        let user = serde_json::json!({ "id": user_id, "first_name": "Tester" }).to_string();
+        let mut pairs = [("auth_date", auth_date_s.as_str()), ("user", user.as_str())];
+        pairs.sort_unstable();
+        let dcs = pairs
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let hash: String = hmac_sha256(secret_key, dcs.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        format!("auth_date={auth_date_s}&user={user}&hash={hash}")
+    }
+
+    fn embedded(v: &Value) -> Value {
+        match v {
+            Value::String(s) => serde_json::from_str(s).unwrap_or(Value::Null),
+            other => other.clone(),
+        }
+    }
+
+    fn as_bool_loose(v: &Value) -> bool {
+        match v {
+            Value::Bool(b) => *b,
+            Value::String(s) => s == "true",
+            _ => false,
+        }
+    }
+
+    let Some(mut ctx) = TestContext::new(&[GROUP], &[U1, U_ZERO, OUTSIDER]).await else {
+        return;
+    };
+
+    // Слушатели занимаем до правок cfg: public_url и api_url должны быть
+    // заданы до построения WebAppRuntime, иначе resolved_share_photo_base
+    // отклонит loopback-адрес.
+    let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base1 = format!("http://{}", listener1.local_addr().unwrap());
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _base2 = format!("http://{}", listener2.local_addr().unwrap());
+    let base2 = _base2;
+
+    Arc::make_mut(&mut ctx.state.cfg).telegram.token = "123456:E2E_TEST_TOKEN".to_owned();
+    Arc::make_mut(&mut ctx.state.cfg).webapp.enabled = true;
+    Arc::make_mut(&mut ctx.state.cfg).webapp.short_name = "app".to_owned();
+    Arc::make_mut(&mut ctx.state.cfg).webapp.secret = Some("e2e-miniapp-secret".to_owned());
+    Arc::make_mut(&mut ctx.state.cfg).telegram.api_url = Some(ctx.mock.url().to_string());
+    Arc::make_mut(&mut ctx.state.cfg).webapp.public_url = Some(base1.clone());
+    Arc::make_mut(&mut ctx.state.cfg).cooldowns.user_secs = 0;
+    Arc::make_mut(&mut ctx.state.cfg).cooldowns.global_secs = 0;
+
+    let bot_token = "123456:E2E_TEST_TOKEN".to_owned();
+    let secret_key = hmac_sha256(b"WebAppData", bot_token.as_bytes());
+    let signing_secret: Vec<u8> = b"e2e-miniapp-secret".to_vec();
+
+    ctx.enable_all_modules(&[GROUP]).await;
+
+    // Синхрофазотрон встречается 3 раза и становится топ-словом U1.
+    let seed_texts = [
+        "синхрофазотрон синхрофазотрон синхрофазотрон",
+        "обычный текст для статистики чата",
+        "еще одно обычное сообщение",
+        "финальное сообщение перед карточкой",
+    ];
+    for (i, text) in seed_texts.into_iter().enumerate() {
+        ctx.send(message(GROUP, 880_971 + i as i32, U1, text)).await;
+    }
+    ctx.drain().await;
+
+    // Обновляем заголовок чата после приема сообщений, чтобы ingest не перезаписал его.
+    sqlx::query(
+        "UPDATE chats SET title = 'Секретный штаб', archive_texts = TRUE WHERE chat_id = $1",
+    )
+    .bind(GROUP)
+    .execute(ctx.state.db.pool())
+    .await
+    .unwrap();
+
+    sqlx::query("DELETE FROM chat_achievements WHERE chat_id = $1 AND user_id = $2")
+        .bind(GROUP)
+        .bind(U1)
+        .execute(ctx.state.db.pool())
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO chat_achievements (chat_id, user_id, achievement_id, level, unlocked_at, backfilled) VALUES ($1, $2, 'stats_regular', 1, NOW(), FALSE)",
+    )
+    .bind(GROUP)
+    .bind(U1)
+    .execute(ctx.state.db.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO rep_balances (chat_id, user_id, balance) VALUES ($1, $2, 42) \
+         ON CONFLICT (chat_id, user_id) DO UPDATE SET balance = 42",
+    )
+    .bind(GROUP)
+    .bind(U1)
+    .execute(ctx.state.db.pool())
+    .await
+    .unwrap();
+    // stats_comeback (title "Возвращение") намеренно не разблокирован.
+
+    ctx.mock.set_response(
+        "savePreparedInlineMessage",
+        json!({
+            "id": "prep_w2_1",
+            "expiration_date": 1893456000,
+        }),
+    );
+
+    let rt1 = Arc::new(WebAppRuntime::new(
+        ctx.bot.clone(),
+        ctx.state.clone(),
+        bot_token.clone(),
+        signing_secret.clone(),
+    ));
+    let app1 = build_router(rt1);
+    let server1 = tokio::spawn(async move {
+        let _ = axum::serve(listener1, app1).await;
+    });
+
+    // Второй роутер с public_url = None: fallback в article.
+    let mut state2 = ctx.state.clone();
+    {
+        let mut cfg = (*state2.cfg).clone();
+        cfg.webapp.public_url = None;
+        state2.cfg = Arc::new(cfg);
+    }
+    let rt2 = Arc::new(WebAppRuntime::new(
+        ctx.bot.clone(),
+        state2,
+        bot_token,
+        signing_secret,
+    ));
+    let app2 = build_router(rt2);
+    let server2 = tokio::spawn(async move {
+        let _ = axum::serve(listener2, app2).await;
+    });
+
+    let client = reqwest::Client::new();
+    let auth_u1 = format!("tma {}", signed_init_data(&secret_key, U1));
+    let auth_u0 = format!("tma {}", signed_init_data(&secret_key, U_ZERO));
+    let auth_out = format!("tma {}", signed_init_data(&secret_key, OUTSIDER));
+
+    // 1. Чужой пользователь: 403 на карточку и на share. Отказ не кэшируется,
+    // поэтому getChatMember ставим в очередь перед каждым вызовом.
+    ctx.mock
+        .enqueue_ok("getChatMember", member(OUTSIDER, "left"));
+    let resp = client
+        .get(format!("{base1}/api/v1/stats/me/card?chat_id={GROUP}"))
+        .header("Authorization", auth_out.as_str())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+
+    ctx.mock
+        .enqueue_ok("getChatMember", member(OUTSIDER, "left"));
+    let resp = client
+        .post(format!("{base1}/api/v1/stats/me/share"))
+        .header("Authorization", auth_out.as_str())
+        .json(&json!({ "chat_id": GROUP }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 403);
+
+    // 2. Карточка U1: 200 и PNG. Позитивный ответ кэшируется в member_cache.
+    ctx.mock.enqueue_ok("getChatMember", member(U1, "member"));
+    let resp = client
+        .get(format!("{base1}/api/v1/stats/me/card?chat_id={GROUP}"))
+        .header("Authorization", auth_u1.as_str())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let card_png = resp.bytes().await.unwrap();
+    assert!(card_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    // 3. Все поля выключены: 400 no_fields_selected.
+    let resp = client
+        .get(format!(
+            "{base1}/api/v1/stats/me/card?chat_id={GROUP}&show_messages=false&show_lexicon=false&show_reputation=false&show_achievements=false&show_top_words=false"
+        ))
+        .header("Authorization", auth_u1.as_str())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["error"], "no_fields_selected");
+
+    // 4. U_ZERO без сообщений: карточка только с достижениями все равно рендерится.
+    ctx.mock
+        .enqueue_ok("getChatMember", member(U_ZERO, "member"));
+    let resp = client
+        .get(format!(
+            "{base1}/api/v1/stats/me/card?chat_id={GROUP}&show_messages=false&show_lexicon=false&show_reputation=false&show_achievements=true&show_top_words=false"
+        ))
+        .header("Authorization", auth_u0.as_str())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let zero_png = resp.bytes().await.unwrap();
+    assert!(zero_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+    // 5. Share по умолчанию: photo, allow-флаги все true, caption без
+    // заголовка чата и топ-слова, но с разлоченным достижением.
+    let resp = client
+        .post(format!("{base1}/api/v1/stats/me/share"))
+        .header("Authorization", auth_u1.as_str())
+        .json(&json!({ "chat_id": GROUP }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["prepared_message_id"], "prep_w2_1");
+
+    let saves = ctx.mock.requests("savePreparedInlineMessage");
+    let last = saves.last().expect("savePreparedInlineMessage captured");
+    let result = embedded(&last.fields["result"]);
+    assert!(as_bool_loose(&last.fields["allow_group_chats"]));
+    assert!(as_bool_loose(&last.fields["allow_user_chats"]));
+    assert!(as_bool_loose(&last.fields["allow_channel_chats"]));
+    assert_eq!(result["type"], "photo");
+    let card_id = result["id"].as_str().expect("statcard id");
+    assert!(card_id.starts_with("statcard_"));
+    assert!(!card_id.contains(&GROUP.to_string()));
+    assert!(!card_id.contains(&GROUP.abs().to_string()));
+    let caption = result["caption"].as_str().expect("caption");
+    assert!(!caption.contains("Секретный штаб"));
+    assert!(!caption.contains("Синхрофазотрон"));
+    assert!(!caption.contains("синхрофазотрон"));
+    assert!(caption.contains("Свой в чате"));
+    assert!(caption.contains("42"));
+    assert!(!caption.contains("Возвращение"));
+    assert!(result.get("reply_markup").is_none_or(|v| v.is_null()));
+
+    // photo_url отдается без авторизации.
+    let photo_url = result["photo_url"].as_str().expect("photo_url");
+    let resp = client.get(photo_url).send().await.unwrap();
+    assert_eq!(resp.status(), 200);
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    assert!(content_type.starts_with("image/jpeg"));
+    let photo_bytes = resp.bytes().await.unwrap();
+    assert!(photo_bytes.starts_with(&[0xFF, 0xD8]));
+
+    let resp = client
+        .get(format!("{base1}/api/v1/share-cards/not-valid.jpg"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+    let resp = client
+        .get(format!(
+            "{base1}/api/v1/share-cards/00000000000000000000000000000000.jpg"
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 404);
+
+    // 6. Share с show_chat_title: заголовок чата в caption и кнопка startapp.
+    let resp = client
+        .post(format!("{base1}/api/v1/stats/me/share"))
+        .header("Authorization", auth_u1.as_str())
+        .json(&json!({ "chat_id": GROUP, "show_chat_title": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["prepared_message_id"], "prep_w2_1");
+
+    let saves = ctx.mock.requests("savePreparedInlineMessage");
+    let last = saves.last().expect("savePreparedInlineMessage captured");
+    let result = embedded(&last.fields["result"]);
+    let caption = result["caption"].as_str().expect("caption");
+    assert!(caption.contains("Секретный штаб"));
+    let button_url = result["reply_markup"]["inline_keyboard"][0][0]["url"]
+        .as_str()
+        .expect("startapp button url");
+    assert!(button_url.contains("t.me/e2etestbot/app?startapp="));
+
+    // 7. Rate limit: устойчивый цикл (на медленном debug CI бакет может успеть подзарядиться).
+    let mut seen_ok = false;
+    let mut seen_429 = false;
+    for _ in 0..10 {
+        let resp = client
+            .post(format!("{base1}/api/v1/stats/me/share"))
+            .header("Authorization", auth_u1.as_str())
+            .json(&json!({ "chat_id": GROUP }))
+            .send()
+            .await
+            .unwrap();
+        let status = resp.status();
+        if status == 200 {
+            seen_ok = true;
+        } else if status == 429 {
+            let body: Value = resp.json().await.unwrap();
+            assert_eq!(body["error"], "rate_limited");
+            seen_429 = true;
+            break;
+        } else {
+            panic!("unexpected status in rate limit loop: {status}");
+        }
+    }
+    assert!(seen_ok, "expected at least one 200 before rate limit");
+    assert!(seen_429, "expected 429 rate_limited within 10 attempts");
+
+    // 8. Все поля выключены на share: 400 no_fields_selected (на U_ZERO).
+    let resp = client
+        .post(format!("{base1}/api/v1/stats/me/share"))
+        .header("Authorization", auth_u0.as_str())
+        .json(&json!({
+            "chat_id": GROUP,
+            "show_messages": false,
+            "show_lexicon": false,
+            "show_reputation": false,
+            "show_achievements": false,
+            "show_top_words": false,
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["error"], "no_fields_selected");
+
+    // 9. public_url = None + archive_texts = FALSE + show_top_words = true (на U1 на втором роутере):
+    // article fallback без утечки названия чата, chat_id, архивных топ-слов и reply_markup.
+    sqlx::query("UPDATE chats SET archive_texts = FALSE WHERE chat_id = $1")
+        .bind(GROUP)
+        .execute(ctx.state.db.pool())
+        .await
+        .unwrap();
+    ctx.mock.enqueue_ok("getChatMember", member(U1, "member"));
+    let resp = client
+        .post(format!("{base2}/api/v1/stats/me/share"))
+        .header("Authorization", auth_u1.as_str())
+        .json(&json!({ "chat_id": GROUP, "show_top_words": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 200);
+    let body: Value = resp.json().await.unwrap();
+    assert_eq!(body["prepared_message_id"], "prep_w2_1");
+
+    let saves = ctx.mock.requests("savePreparedInlineMessage");
+    let last = saves.last().expect("savePreparedInlineMessage captured");
+    let result = embedded(&last.fields["result"]);
+    assert_eq!(result["type"], "article");
+    let article_text = result["input_message_content"]["message_text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(!article_text.contains("Секретный штаб"));
+    assert!(!article_text.contains(&GROUP.to_string()));
+    assert!(!article_text.contains("синхрофазотрон") && !article_text.contains("Синхрофазотрон"));
+    assert!(result.get("reply_markup").is_none_or(|v| v.is_null()));
+
+    sqlx::query("UPDATE chats SET archive_texts = TRUE WHERE chat_id = $1")
+        .bind(GROUP)
+        .execute(ctx.state.db.pool())
+        .await
+        .unwrap();
+
+    server1.abort();
+    server2.abort();
+}
