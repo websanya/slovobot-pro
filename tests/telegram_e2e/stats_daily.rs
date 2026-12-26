@@ -603,14 +603,18 @@ async fn daily_games_full_lifecycle_e2e() {
     );
 }
 
+static ACH_E2E_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[tokio::test]
 async fn me_achievements_callback_owner_guard_and_summary_notified() {
     use chrono::{Datelike, TimeZone, Utc};
     use slovobot_pro::bot::schedulers::run_daily_summary_tick_for_chat;
     use slovobot_pro::db::achievements::{
-        ACHIEVEMENTS_BACKFILL_TASK, backfill_chat_achievements, sync_user,
+        ACHIEVEMENTS_BACKFILL_FINGERPRINT, ACHIEVEMENTS_BACKFILL_TASK, BackfillChatOutcome,
+        backfill_chat_achievements, sync_user,
     };
-    use slovobot_pro::features::achievements::CATALOG_VERSION;
+
+    let _serial = ACH_E2E_TEST_LOCK.lock().await;
 
     const GROUP: i64 = -100_977_950;
     const OWNER: i64 = 977_950;
@@ -695,11 +699,15 @@ async fn me_achievements_callback_owner_guard_and_summary_notified() {
          ON CONFLICT (task_name) DO UPDATE SET completed = TRUE, fingerprint = EXCLUDED.fingerprint, updated_at = NOW()",
     )
     .bind(ACHIEVEMENTS_BACKFILL_TASK)
-    .bind(CATALOG_VERSION)
+    .bind(ACHIEVEMENTS_BACKFILL_FINGERPRINT)
     .execute(pool)
     .await
     .unwrap();
-    backfill_chat_achievements(pool, GROUP, None).await.unwrap();
+    let outcome = backfill_chat_achievements(pool, GROUP, None).await.unwrap();
+    assert!(
+        matches!(outcome, BackfillChatOutcome::Completed { .. }),
+        "GROUP backfill must complete, got {outcome:?}"
+    );
     sync_user(pool, GROUP, OWNER, false).await.unwrap();
 
     // 1. OWNER calls /me -> sees achievements summary line and me_ach fallback button.
@@ -824,4 +832,171 @@ async fn me_achievements_callback_owner_guard_and_summary_notified() {
     .await
     .unwrap();
     assert!(notified_after_ok.is_some());
+}
+
+#[tokio::test]
+async fn achievements_backfill_restart_completes_without_retro_notifications() {
+    use chrono::{Datelike, Duration, TimeZone, Utc};
+    use slovobot_pro::bot::schedulers::run_daily_summary_tick_for_chat;
+    use slovobot_pro::db::achievements::{
+        ACHIEVEMENTS_BACKFILL_FINGERPRINT, ACHIEVEMENTS_BACKFILL_TASK, BackfillHookPoint,
+        is_backfill_completed, list_pending_rare_chats, run_achievements_backfill_with_hook,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio_util::sync::CancellationToken;
+
+    let _serial = ACH_E2E_TEST_LOCK.lock().await;
+
+    const GROUP_A: i64 = -100_977_961;
+    const GROUP_B: i64 = -100_977_960;
+    const USER_A: i64 = 977_961;
+    const USER_B: i64 = 977_962;
+
+    let Some(ctx) = TestContext::new(&[GROUP_A, GROUP_B], &[USER_A, USER_B]).await else {
+        return;
+    };
+    ctx.enable_all_modules(&[GROUP_A, GROUP_B]).await;
+    let pool = ctx.pool();
+
+    let today = Utc::now().date_naive();
+    let mut seq = 1_i32;
+    for chat_id in [GROUP_A, GROUP_B] {
+        for user_id in [USER_A, USER_B] {
+            for d in 1..=8_i64 {
+                let day = today - Duration::days(d);
+                let ts = Utc.from_utc_datetime(&day.and_hms_opt(12, 0, 0).unwrap());
+                for _ in 0..3 {
+                    sqlx::query(
+                        "INSERT INTO messages (chat_id, message_id, user_id, text, analytics_counted, migrated_history, text_redacted, created_at)
+                         VALUES ($1, $2, $3, $4, TRUE, FALSE, FALSE, $5)",
+                    )
+                    .bind(chat_id)
+                    .bind(seq)
+                    .bind(user_id)
+                    .bind(format!("msg {seq}"))
+                    .bind(ts)
+                    .execute(pool)
+                    .await
+                    .unwrap();
+                    seq += 1;
+                }
+            }
+        }
+    }
+
+    // Start from stale v1.13.0 completed = TRUE row (premature completion from v1.13 bug).
+    sqlx::query(
+        "INSERT INTO backfill_progress (task_name, last_chat_id, last_message_id, processed_rows, fingerprint, completed, updated_at)
+         VALUES ($1, $2, 0, 0, 'v1.13.0-mvp20', TRUE, NOW())
+         ON CONFLICT (task_name) DO UPDATE SET last_chat_id = EXCLUDED.last_chat_id, last_message_id = 0, processed_rows = 0, fingerprint = 'v1.13.0-mvp20', completed = TRUE, updated_at = NOW()",
+    )
+    .bind(ACHIEVEMENTS_BACKFILL_TASK)
+    .bind(i64::MAX)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert!(!is_backfill_completed(pool).await.unwrap());
+
+    // First run cancelled deterministically at BeforePass2User in GROUP_A.
+    let token = CancellationToken::new();
+    let hit = Arc::new(AtomicBool::new(false));
+    let hit_check = Arc::clone(&hit);
+    let _ = run_achievements_backfill_with_hook(pool, Some(token.clone()), move |pt| {
+        let hit = Arc::clone(&hit);
+        let token = token.clone();
+        async move {
+            if let BackfillHookPoint::BeforePass2User { chat_id, .. } = pt
+                && chat_id == GROUP_A
+            {
+                hit.store(true, Ordering::SeqCst);
+                token.cancel();
+            }
+            Ok(())
+        }
+    })
+    .await
+    .unwrap();
+    assert!(hit_check.load(Ordering::SeqCst));
+    assert!(!is_backfill_completed(pool).await.unwrap());
+
+    // Second run resumes and completes both chats without retroactive Telegram sends.
+    let _ = run_achievements_backfill_with_hook(pool, None, |_| async { Ok(()) })
+        .await
+        .unwrap();
+
+    let stats_rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM chat_achievements
+         WHERE chat_id = ANY($1) AND achievement_id = 'stats_regular'
+           AND backfilled AND notified_at IS NULL",
+    )
+    .bind(&[GROUP_A, GROUP_B][..])
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(stats_rows, 4);
+    assert!(is_backfill_completed(pool).await.unwrap());
+    assert!(ctx.mock.requests("sendMessage").is_empty());
+
+    // Configure GROUP_A (summary) and GROUP_B (rare) and verify zero retro announcements fire.
+    sqlx::query(
+        "INSERT INTO daily_game_settings (chat_id, timezone) VALUES ($1, 'UTC')
+         ON CONFLICT (chat_id) DO UPDATE SET timezone = 'UTC'",
+    )
+    .bind(GROUP_A)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE chats SET daily_summary_enabled = TRUE, daily_summary_last_sent_date = CURRENT_DATE - 1, achievement_delivery = 'summary'
+         WHERE chat_id = $1",
+    )
+    .bind(GROUP_A)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE chats SET achievement_delivery = 'rare' WHERE chat_id = $1")
+        .bind(GROUP_B)
+        .execute(pool)
+        .await
+        .unwrap();
+    let today_ts = Utc.from_utc_datetime(&today.and_hms_opt(12, 0, 0).unwrap());
+    for i in 0..5_i32 {
+        sqlx::query(
+            "INSERT INTO messages (chat_id, message_id, user_id, text, analytics_counted, migrated_history, text_redacted, created_at)
+             VALUES ($1, $2, $3, 'today msg', TRUE, FALSE, FALSE, $4)",
+        )
+        .bind(GROUP_A)
+        .bind(900_000 + i)
+        .bind(USER_A)
+        .bind(today_ts)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+    let now_21_55 = Utc
+        .with_ymd_and_hms(today.year(), today.month(), today.day(), 21, 55, 0)
+        .unwrap();
+    ctx.mock.take_requests();
+    let _ = run_daily_summary_tick_for_chat(&ctx.bot, &ctx.state, now_21_55, Some(GROUP_A)).await;
+    for req in ctx.mock.requests("sendMessage") {
+        let text = req.fields["text"].as_str().unwrap_or("");
+        assert!(
+            !text.contains("Свой в чате") && !text.contains("Достижения"),
+            "daily summary must not include backfilled achievements: {text}"
+        );
+    }
+    let pending_rare = list_pending_rare_chats(pool).await.unwrap();
+    assert!(!pending_rare.contains(&GROUP_B));
+
+    sqlx::query(
+        "INSERT INTO backfill_progress (task_name, last_chat_id, last_message_id, processed_rows, fingerprint, completed, updated_at)
+         VALUES ($1, 0, 0, 0, $2, TRUE, NOW())
+         ON CONFLICT (task_name) DO UPDATE SET completed = TRUE, fingerprint = EXCLUDED.fingerprint, updated_at = NOW()",
+    )
+    .bind(ACHIEVEMENTS_BACKFILL_TASK)
+    .bind(ACHIEVEMENTS_BACKFILL_FINGERPRINT)
+    .execute(pool)
+    .await
+    .unwrap();
 }

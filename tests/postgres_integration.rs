@@ -3885,12 +3885,15 @@ async fn profanity_stats_migration_0030_and_backfill_end_to_end() {
 async fn achievements_v1_13_lifecycle_and_privacy() {
     use chrono::TimeZone;
     use slovobot_pro::db::achievements::{
-        ACHIEVEMENTS_BACKFILL_TASK, backfill_chat_achievements, get_achievement_delivery,
-        is_achievement_muted, list_pending_rare_chats, mark_achievements_notified,
-        set_achievement_delivery, set_achievement_muted, sync_user,
+        ACHIEVEMENTS_BACKFILL_FINGERPRINT, ACHIEVEMENTS_BACKFILL_TASK, BackfillChatOutcome,
+        backfill_chat_achievements, get_achievement_delivery, is_achievement_muted,
+        list_pending_rare_chats, mark_achievements_notified, set_achievement_delivery,
+        set_achievement_muted, sync_user,
     };
     use slovobot_pro::db::archive::{migrate_chat_id, redact_user_texts_in_chat};
-    use slovobot_pro::features::achievements::{AchievementDelivery, CATALOG_VERSION};
+    use slovobot_pro::features::achievements::AchievementDelivery;
+
+    let _serial = ACH_BACKFILL_TEST_LOCK.lock().await;
 
     let Some(db) = maybe_test_db().await else {
         return;
@@ -4124,7 +4127,7 @@ async fn achievements_v1_13_lifecycle_and_privacy() {
          ON CONFLICT (task_name) DO UPDATE SET completed = TRUE, fingerprint = EXCLUDED.fingerprint, updated_at = NOW()",
     )
     .bind(ACHIEVEMENTS_BACKFILL_TASK)
-    .bind(CATALOG_VERSION)
+    .bind(ACHIEVEMENTS_BACKFILL_FINGERPRINT)
     .execute(pool)
     .await
     .unwrap();
@@ -4132,7 +4135,10 @@ async fn achievements_v1_13_lifecycle_and_privacy() {
     let first = backfill_chat_achievements(pool, old_chat_id, None)
         .await
         .unwrap();
-    assert!(first > 0);
+    assert!(
+        matches!(first, BackfillChatOutcome::Completed { processed_users } if processed_users > 0),
+        "first backfill of old_chat_id must complete with processed_users > 0, got {first:?}"
+    );
 
     let (backfilled, notified_at): (bool, Option<DateTime<Utc>>) = sqlx::query_as(
         "SELECT backfilled, notified_at FROM chat_achievements
@@ -4721,4 +4727,708 @@ async fn summary_remarks_migration_0035_and_budget_telemetry_roundtrip() {
             .await
             .unwrap();
     }
+}
+
+static ACH_BACKFILL_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+#[tokio::test]
+async fn achievements_v1_14_resumable_backfill_and_fencing() {
+    use chrono::TimeZone;
+    use slovobot_pro::db::achievements::{
+        ACHIEVEMENTS_BACKFILL_FINGERPRINT, ACHIEVEMENTS_BACKFILL_TASK, BackfillChatOutcome,
+        BackfillHookPoint, advance_backfill_cursor_fenced, backfill_chat_achievements_with_hook,
+        complete_backfill_progress_fenced, init_backfill_progress_fenced, is_backfill_completed,
+        run_achievements_backfill, run_achievements_backfill_with_hook,
+    };
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio_util::sync::CancellationToken;
+
+    let _serial = ACH_BACKFILL_TEST_LOCK.lock().await;
+
+    let Some(db) = maybe_test_db().await else {
+        return;
+    };
+    let pool = db.pool();
+
+    const CHAT_A: i64 = -1_009_920_002;
+    const CHAT_B: i64 = -1_009_920_001;
+    const CHAT_DEL: i64 = -1_009_920_003;
+    const OLD_GRP: i64 = -555_920_001;
+    const NEW_SGRP: i64 = -1_009_920_999;
+    const ALICE: i64 = 992_001;
+    const BOB: i64 = 992_002;
+
+    async fn drop_fail_triggers(pool: &sqlx::PgPool) {
+        for sql in [
+            "DROP TRIGGER IF EXISTS trg_ach_v114_fail_p1 ON user_chat_achievement_progress",
+            "DROP TRIGGER IF EXISTS trg_ach_v114_fail_p2 ON chat_achievements",
+            "DROP FUNCTION IF EXISTS ach_v114_fail_chat_a()",
+        ] {
+            let _ = sqlx::query(sql).execute(pool).await;
+        }
+    }
+
+    async fn cleanup(pool: &sqlx::PgPool) {
+        drop_fail_triggers(pool).await;
+        let chats = [CHAT_A, CHAT_B, CHAT_DEL, OLD_GRP, NEW_SGRP];
+        for cid in chats {
+            let _ = sqlx::query(
+                "DELETE FROM chat_migrations WHERE old_chat_id = $1 OR new_chat_id = $1",
+            )
+            .bind(cid)
+            .execute(pool)
+            .await;
+            for sql in [
+                "DELETE FROM sticker_packs WHERE chat_id = $1",
+                "DELETE FROM chat_achievements WHERE chat_id = $1",
+                "DELETE FROM user_chat_achievement_progress WHERE chat_id = $1",
+                "DELETE FROM rep_ledger WHERE chat_id = $1",
+                "DELETE FROM messages WHERE chat_id = $1",
+                "DELETE FROM chats WHERE chat_id = $1",
+            ] {
+                let _ = sqlx::query(sql).bind(cid).execute(pool).await;
+            }
+        }
+        let _ = sqlx::query("DELETE FROM users WHERE user_id BETWEEN 992001 AND 992012")
+            .execute(pool)
+            .await;
+        let _ = sqlx::query(
+            "INSERT INTO backfill_progress (task_name, last_chat_id, last_message_id, processed_rows, fingerprint, completed, updated_at)
+             VALUES ($1, 0, 0, 0, $2, TRUE, NOW())
+             ON CONFLICT (task_name) DO UPDATE SET last_chat_id = 0, last_message_id = 0, processed_rows = 0, fingerprint = EXCLUDED.fingerprint, completed = TRUE, updated_at = NOW()",
+        )
+        .bind(ACHIEVEMENTS_BACKFILL_TASK)
+        .bind(ACHIEVEMENTS_BACKFILL_FINGERPRINT)
+        .execute(pool)
+        .await;
+    }
+
+    async fn set_progress(
+        pool: &sqlx::PgPool,
+        last_chat_id: i64,
+        completed: bool,
+        fingerprint: &str,
+    ) {
+        sqlx::query(
+            "INSERT INTO backfill_progress (task_name, last_chat_id, last_message_id, processed_rows, fingerprint, completed, updated_at)
+             VALUES ($1, $2, 0, 0, $3, $4, NOW())
+             ON CONFLICT (task_name) DO UPDATE SET last_chat_id = EXCLUDED.last_chat_id, last_message_id = 0, processed_rows = 0, fingerprint = EXCLUDED.fingerprint, completed = EXCLUDED.completed, updated_at = NOW()",
+        )
+        .bind(ACHIEVEMENTS_BACKFILL_TASK)
+        .bind(last_chat_id)
+        .bind(fingerprint)
+        .bind(completed)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    async fn seed_day_messages(
+        pool: &sqlx::PgPool,
+        chat_id: i64,
+        user_id: i64,
+        days: i64,
+        per_day: i32,
+        id_base: i32,
+    ) {
+        let today = Utc::now().date_naive();
+        for day in 1..=days {
+            let d = today - chrono::Duration::days(day);
+            let ts = Utc.from_utc_datetime(&d.and_hms_opt(12, 0, 0).unwrap());
+            for m in 0..per_day {
+                let msg_id = id_base + ((day - 1) as i32) * 10 + m;
+                sqlx::query(
+                    "INSERT INTO messages (chat_id, message_id, user_id, text, analytics_counted, migrated_history, text_redacted, created_at)
+                     VALUES ($1, $2, $3, 'ach seed', TRUE, FALSE, FALSE, $4)",
+                )
+                .bind(chat_id)
+                .bind(msg_id)
+                .bind(user_id)
+                .bind(ts)
+                .execute(pool)
+                .await
+                .unwrap();
+            }
+        }
+    }
+
+    cleanup(pool).await;
+
+    archive::upsert_chat(pool, CHAT_A, "group", Some("Group A"), None, false, true)
+        .await
+        .unwrap();
+    archive::upsert_chat(pool, CHAT_B, "group", Some("Group B"), None, false, true)
+        .await
+        .unwrap();
+    for uid in ALICE..=992_012 {
+        archive::upsert_user(pool, uid, Some(&format!("u{uid}")), "First", None, false)
+            .await
+            .unwrap();
+    }
+
+    // ALICE: 8 past UTC days x 3 messages (msg ids 1..=80, includes id=1 for quote item).
+    seed_day_messages(pool, CHAT_A, ALICE, 8, 3, 1).await;
+    // BOB: 8 past UTC days x 3 messages.
+    seed_day_messages(pool, CHAT_A, BOB, 8, 3, 1000).await;
+    // 10 active givers with user_id > ALICE + rep_ledger rows pointing at ALICE.
+    for giver in 992_003_i64..=992_012_i64 {
+        let offset = (giver - 992_003) as i32;
+        seed_day_messages(pool, CHAT_A, giver, 7, 3, 2000 + offset * 100).await;
+        sqlx::query(
+            "INSERT INTO rep_ledger (chat_id, giver_id, target_id, message_id, delta, self_cost, trigger_text, created_at)
+             VALUES ($1, $2, $3, 1, 1, 0, '+', NOW())",
+        )
+        .bind(CHAT_A)
+        .bind(giver)
+        .bind(ALICE)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    // Sticker pack item with author_user_id = NULL pointing to ALICE's message_id=1.
+    let pack = quotes::create_pack_record(pool, CHAT_A, 1, ALICE, "ach_v114_pack", "Title", 0)
+        .await
+        .unwrap();
+    quotes::record_pack_item(
+        pool,
+        pack.id,
+        "fid-v114",
+        "fuid-v114",
+        CHAT_A,
+        Some(1),
+        ALICE,
+        None,
+        Some(1),
+    )
+    .await
+    .unwrap();
+
+    seed_day_messages(pool, CHAT_B, BOB, 8, 3, 1).await;
+
+    // 1. All 5 cancellation points must never advance cursor or set completed = TRUE.
+    for stage in 0..5u8 {
+        set_progress(pool, CHAT_A - 1, false, ACHIEVEMENTS_BACKFILL_FINGERPRINT).await;
+        let hit = Arc::new(AtomicBool::new(false));
+        let hit_check = Arc::clone(&hit);
+        let tok = CancellationToken::new();
+
+        let _ = run_achievements_backfill_with_hook(pool, Some(tok.clone()), move |pt| {
+            let hit = Arc::clone(&hit);
+            let tok = tok.clone();
+            async move {
+                let fire = match pt {
+                    BackfillHookPoint::BeforeQuoteAuthorUpdate { chat_id, .. } => {
+                        stage == 0 && chat_id == CHAT_A
+                    }
+                    BackfillHookPoint::BeforePass1User { chat_id, .. } => {
+                        stage == 1 && chat_id == CHAT_A
+                    }
+                    BackfillHookPoint::BetweenPasses { chat_id } => stage == 2 && chat_id == CHAT_A,
+                    BackfillHookPoint::BeforePass2User { chat_id, .. } => {
+                        stage == 3 && chat_id == CHAT_A
+                    }
+                    BackfillHookPoint::BeforeCursorSave { chat_id, .. } => {
+                        stage == 4 && chat_id == CHAT_A
+                    }
+                };
+                if fire {
+                    hit.store(true, Ordering::SeqCst);
+                    tok.cancel();
+                }
+                Ok(())
+            }
+        })
+        .await
+        .unwrap();
+
+        assert!(
+            hit_check.load(Ordering::SeqCst),
+            "stage {stage}: hook did not fire"
+        );
+        let (last_chat_id, completed): (i64, bool) = sqlx::query_as(
+            "SELECT last_chat_id, completed FROM backfill_progress WHERE task_name = $1",
+        )
+        .bind(ACHIEVEMENTS_BACKFILL_TASK)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(last_chat_id, CHAT_A - 1, "stage {stage}: cursor moved");
+        assert!(!completed, "stage {stage}: marked completed prematurely");
+    }
+
+    // 2. Clear prior CHAT_A/CHAT_B state so resume proof is non-vacuous; cancel mid-Pass 1.
+    let wipe_chats: Vec<i64> = vec![CHAT_A, CHAT_B];
+    for sql in [
+        "DELETE FROM chat_achievements WHERE chat_id = ANY($1)",
+        "DELETE FROM user_chat_achievement_progress WHERE chat_id = ANY($1)",
+    ] {
+        sqlx::query(sql)
+            .bind(&wipe_chats)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    set_progress(pool, CHAT_A - 1, false, ACHIEVEMENTS_BACKFILL_FINGERPRINT).await;
+    let counter = Arc::new(AtomicUsize::new(0));
+    let hit = Arc::new(AtomicBool::new(false));
+    let tok = CancellationToken::new();
+    let hit_check = Arc::clone(&hit);
+    let _ = run_achievements_backfill_with_hook(pool, Some(tok.clone()), move |pt| {
+        let hit = Arc::clone(&hit);
+        let tok = tok.clone();
+        let counter = Arc::clone(&counter);
+        async move {
+            if let BackfillHookPoint::BeforePass1User { chat_id, .. } = pt
+                && chat_id == CHAT_A
+            {
+                let n = counter.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 5 {
+                    hit.store(true, Ordering::SeqCst);
+                    tok.cancel();
+                }
+            }
+            Ok(())
+        }
+    })
+    .await
+    .unwrap();
+    assert!(hit_check.load(Ordering::SeqCst));
+    let pre_resume_rep_fav: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM chat_achievements
+         WHERE chat_id = $1 AND user_id = $2 AND achievement_id = 'rep_favorite'",
+    )
+    .bind(CHAT_A)
+    .bind(ALICE)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        pre_resume_rep_fav, 0,
+        "rep_favorite must not exist before resume run completes"
+    );
+
+    let _ = run_achievements_backfill_with_hook(pool, None, |_| async { Ok(()) })
+        .await
+        .unwrap();
+
+    let (rep_level, rep_bf, rep_notified): (i16, bool, Option<DateTime<Utc>>) = sqlx::query_as(
+        "SELECT level, backfilled, notified_at FROM chat_achievements
+         WHERE chat_id = $1 AND user_id = $2 AND achievement_id = 'rep_favorite'",
+    )
+    .bind(CHAT_A)
+    .bind(ALICE)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(rep_level, 1);
+    assert!(rep_bf);
+    assert!(rep_notified.is_none());
+
+    let capped_total: i32 = sqlx::query_scalar(
+        "SELECT capped_msg_total FROM user_chat_achievement_progress
+         WHERE chat_id = $1 AND user_id = $2",
+    )
+    .bind(CHAT_A)
+    .bind(ALICE)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(capped_total, 24);
+
+    let last_chat_id: i64 =
+        sqlx::query_scalar("SELECT last_chat_id FROM backfill_progress WHERE task_name = $1")
+            .bind(ACHIEVEMENTS_BACKFILL_TASK)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert!(
+        last_chat_id >= CHAT_B,
+        "CHAT_B must be processed after resume"
+    );
+
+    // 3. Chat deleted mid-Pass 1 finishes cleanly with Completed { processed_users: 0 }.
+    archive::upsert_chat(
+        pool,
+        CHAT_DEL,
+        "group",
+        Some("Group Del"),
+        None,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    seed_day_messages(pool, CHAT_DEL, ALICE, 1, 1, 1).await;
+    let p_del = pool.clone();
+    let del_hit = Arc::new(AtomicBool::new(false));
+    let del_hit_check = Arc::clone(&del_hit);
+    let outcome = backfill_chat_achievements_with_hook(pool, CHAT_DEL, None, move |pt| {
+        let del_hit = Arc::clone(&del_hit);
+        let p_del = p_del.clone();
+        async move {
+            if let BackfillHookPoint::BeforePass1User { chat_id, .. } = pt
+                && chat_id == CHAT_DEL
+            {
+                del_hit.store(true, Ordering::SeqCst);
+                sqlx::query("DELETE FROM chats WHERE chat_id = $1")
+                    .bind(CHAT_DEL)
+                    .execute(&p_del)
+                    .await
+                    .unwrap();
+            }
+            Ok(())
+        }
+    })
+    .await
+    .unwrap();
+    assert!(del_hit_check.load(Ordering::SeqCst));
+    assert_eq!(
+        outcome,
+        BackfillChatOutcome::Completed { processed_users: 0 }
+    );
+
+    // 4. Idempotent upgrade repair from v1.13.0 (premature completed = TRUE).
+    set_progress(pool, i64::MAX, true, "v1.13.0-mvp20").await;
+    assert!(!is_backfill_completed(pool).await.unwrap());
+
+    sqlx::query("DELETE FROM chat_achievements WHERE chat_id = $1 AND user_id = $2")
+        .bind(CHAT_A)
+        .bind(ALICE)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    let fixed_unlocked = Utc.with_ymd_and_hms(2026, 12, 1, 10, 0, 0).unwrap();
+    sqlx::query(
+        "INSERT INTO chat_achievements (chat_id, user_id, achievement_id, level, unlocked_at, backfilled, notified_at)
+         VALUES ($1, $2, 'stats_regular', 1, $3, FALSE, $3),
+                ($1, $2, 'rep_favorite', 1, $3, FALSE, NULL)
+         ON CONFLICT (chat_id, user_id, achievement_id, level) DO UPDATE SET
+            unlocked_at = EXCLUDED.unlocked_at, backfilled = FALSE, notified_at = EXCLUDED.notified_at",
+    )
+    .bind(CHAT_A)
+    .bind(BOB)
+    .bind(fixed_unlocked)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let _ = run_achievements_backfill_with_hook(pool, None, |_| async { Ok(()) })
+        .await
+        .unwrap();
+
+    let (done, fp, repaired_cursor): (bool, String, i64) = sqlx::query_as(
+        "SELECT completed, fingerprint, last_chat_id FROM backfill_progress WHERE task_name = $1",
+    )
+    .bind(ACHIEVEMENTS_BACKFILL_TASK)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(done);
+    assert_eq!(fp, ACHIEVEMENTS_BACKFILL_FINGERPRINT);
+    assert!(repaired_cursor >= CHAT_B);
+
+    let (alice_sr_bf, alice_sr_notified): (bool, Option<DateTime<Utc>>) = sqlx::query_as(
+        "SELECT backfilled, notified_at FROM chat_achievements
+         WHERE chat_id = $1 AND user_id = $2 AND achievement_id = 'stats_regular' AND level = 1",
+    )
+    .bind(CHAT_A)
+    .bind(ALICE)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(alice_sr_bf);
+    assert!(alice_sr_notified.is_none());
+
+    let (alice_rf_bf, alice_rf_notified): (bool, Option<DateTime<Utc>>) = sqlx::query_as(
+        "SELECT backfilled, notified_at FROM chat_achievements
+         WHERE chat_id = $1 AND user_id = $2 AND achievement_id = 'rep_favorite' AND level = 1",
+    )
+    .bind(CHAT_A)
+    .bind(ALICE)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(alice_rf_bf);
+    assert!(alice_rf_notified.is_none());
+
+    type AchStateRow = (String, DateTime<Utc>, bool, Option<DateTime<Utc>>);
+    let bob_rows: Vec<AchStateRow> = sqlx::query_as(
+        "SELECT achievement_id, unlocked_at, backfilled, notified_at
+         FROM chat_achievements
+         WHERE chat_id = $1 AND user_id = $2 AND achievement_id IN ('stats_regular', 'rep_favorite')
+         ORDER BY achievement_id",
+    )
+    .bind(CHAT_A)
+    .bind(BOB)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(bob_rows.len(), 2);
+    assert_eq!(
+        bob_rows[0],
+        ("rep_favorite".to_owned(), fixed_unlocked, false, None)
+    );
+    assert_eq!(
+        bob_rows[1],
+        (
+            "stats_regular".to_owned(),
+            fixed_unlocked,
+            false,
+            Some(fixed_unlocked)
+        )
+    );
+
+    // 5. Advisory-lock fencing rejects writes when connection does not hold the lock.
+    let before: (i64, String, bool) = sqlx::query_as(
+        "SELECT last_chat_id, fingerprint, completed FROM backfill_progress WHERE task_name = $1",
+    )
+    .bind(ACHIEVEMENTS_BACKFILL_TASK)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    assert!(
+        init_backfill_progress_fenced(&mut conn, CHAT_A, ACHIEVEMENTS_BACKFILL_FINGERPRINT)
+            .await
+            .is_err()
+    );
+    assert!(
+        advance_backfill_cursor_fenced(&mut conn, CHAT_A, 7)
+            .await
+            .is_err()
+    );
+    assert!(complete_backfill_progress_fenced(&mut conn).await.is_err());
+    drop(conn);
+    let after: (i64, String, bool) = sqlx::query_as(
+        "SELECT last_chat_id, fingerprint, completed FROM backfill_progress WHERE task_name = $1",
+    )
+    .bind(ACHIEVEMENTS_BACKFILL_TASK)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(before, after);
+
+    // 6. Real SQL errors via triggers in Pass 1 and Pass 2 must fail without advancing cursor, then recover.
+    sqlx::query(
+        "CREATE OR REPLACE FUNCTION ach_v114_fail_chat_a() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'ach_v114_forced_failure'; END; $$;",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+
+    // Pass 1 SQL error trigger on user_chat_achievement_progress for CHAT_A.
+    sqlx::query(
+        "CREATE TRIGGER trg_ach_v114_fail_p1 BEFORE INSERT OR UPDATE ON user_chat_achievement_progress
+         FOR EACH ROW WHEN (NEW.chat_id = -1009920002) EXECUTE FUNCTION ach_v114_fail_chat_a();",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM user_chat_achievement_progress WHERE chat_id = $1")
+        .bind(CHAT_A)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM chat_achievements WHERE chat_id = $1")
+        .bind(CHAT_A)
+        .execute(pool)
+        .await
+        .unwrap();
+    set_progress(pool, CHAT_A - 1, false, ACHIEVEMENTS_BACKFILL_FINGERPRINT).await;
+    let p1_res = run_achievements_backfill_with_hook(pool, None, |_| async { Ok(()) }).await;
+    sqlx::query("DROP TRIGGER IF EXISTS trg_ach_v114_fail_p1 ON user_chat_achievement_progress")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert!(p1_res.is_err(), "Pass 1 SQL trigger error must propagate");
+    let (p1_cursor, p1_completed): (i64, bool) = sqlx::query_as(
+        "SELECT last_chat_id, completed FROM backfill_progress WHERE task_name = $1",
+    )
+    .bind(ACHIEVEMENTS_BACKFILL_TASK)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(p1_cursor, CHAT_A - 1);
+    assert!(!p1_completed);
+
+    // Pass 2 SQL error trigger on chat_achievements for CHAT_A.
+    sqlx::query(
+        "CREATE TRIGGER trg_ach_v114_fail_p2 BEFORE INSERT OR UPDATE ON chat_achievements
+         FOR EACH ROW WHEN (NEW.chat_id = -1009920002) EXECUTE FUNCTION ach_v114_fail_chat_a();",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query("DELETE FROM chat_achievements WHERE chat_id = $1")
+        .bind(CHAT_A)
+        .execute(pool)
+        .await
+        .unwrap();
+    set_progress(pool, CHAT_A - 1, false, ACHIEVEMENTS_BACKFILL_FINGERPRINT).await;
+    let p2_res = run_achievements_backfill_with_hook(pool, None, |_| async { Ok(()) }).await;
+    drop_fail_triggers(pool).await;
+    assert!(p2_res.is_err(), "Pass 2 SQL trigger error must propagate");
+    let (p2_cursor, p2_completed): (i64, bool) = sqlx::query_as(
+        "SELECT last_chat_id, completed FROM backfill_progress WHERE task_name = $1",
+    )
+    .bind(ACHIEVEMENTS_BACKFILL_TASK)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(p2_cursor, CHAT_A - 1);
+    assert!(!p2_completed);
+
+    run_achievements_backfill_with_hook(pool, None, |_| async { Ok(()) })
+        .await
+        .expect("rerun after dropping SQL triggers must succeed");
+    let (rec_cursor, rec_completed): (i64, bool) = sqlx::query_as(
+        "SELECT last_chat_id, completed FROM backfill_progress WHERE task_name = $1",
+    )
+    .bind(ACHIEVEMENTS_BACKFILL_TASK)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(rec_cursor >= CHAT_B);
+    assert!(rec_completed);
+
+    // 7. Busy advisory lock returns Ok(0) without modifying backfill_progress.
+    {
+        let mut lock_conn = pool.acquire().await.unwrap();
+        let locked: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(0x51A0_B070_0013_0034_i64)
+            .fetch_one(&mut *lock_conn)
+            .await
+            .unwrap();
+        assert!(locked);
+        set_progress(pool, CHAT_A - 1, false, ACHIEVEMENTS_BACKFILL_FINGERPRINT).await;
+        let busy = run_achievements_backfill(pool, None).await.unwrap();
+        assert_eq!(busy, 0);
+        let (busy_cursor, busy_done): (i64, bool) = sqlx::query_as(
+            "SELECT last_chat_id, completed FROM backfill_progress WHERE task_name = $1",
+        )
+        .bind(ACHIEVEMENTS_BACKFILL_TASK)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!((busy_cursor, busy_done), (CHAT_A - 1, false));
+        let unlocked: bool = sqlx::query_scalar("SELECT pg_advisory_unlock($1)")
+            .bind(0x51A0_B070_0013_0034_i64)
+            .fetch_one(&mut *lock_conn)
+            .await
+            .unwrap();
+        assert!(unlocked);
+    }
+
+    // 8. Deleted chat encountered during run_achievements_backfill_with_hook does not stall cursor.
+    sqlx::query("DELETE FROM messages WHERE chat_id = $1")
+        .bind(CHAT_DEL)
+        .execute(pool)
+        .await
+        .unwrap();
+    archive::upsert_chat(
+        pool,
+        CHAT_DEL,
+        "group",
+        Some("Group Del Run"),
+        None,
+        false,
+        true,
+    )
+    .await
+    .unwrap();
+    seed_day_messages(pool, CHAT_DEL, ALICE, 1, 1, 10).await;
+    set_progress(pool, CHAT_DEL - 1, false, ACHIEVEMENTS_BACKFILL_FINGERPRINT).await;
+    let p_del_run = pool.clone();
+    let del_run_hit = Arc::new(AtomicBool::new(false));
+    run_achievements_backfill_with_hook(pool, None, move |pt| {
+        let p_del_run = p_del_run.clone();
+        let del_run_hit = Arc::clone(&del_run_hit);
+        async move {
+            if let BackfillHookPoint::BeforePass1User { chat_id, .. } = pt
+                && chat_id == CHAT_DEL
+                && !del_run_hit.swap(true, Ordering::SeqCst)
+            {
+                sqlx::query("DELETE FROM chats WHERE chat_id = $1")
+                    .bind(CHAT_DEL)
+                    .execute(&p_del_run)
+                    .await
+                    .unwrap();
+            }
+            Ok(())
+        }
+    })
+    .await
+    .expect("deleted chat during run_achievements_backfill_with_hook must not stall");
+    let (after_del_cursor, after_del_done): (i64, bool) = sqlx::query_as(
+        "SELECT last_chat_id, completed FROM backfill_progress WHERE task_name = $1",
+    )
+    .bind(ACHIEVEMENTS_BACKFILL_TASK)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(after_del_cursor >= CHAT_B);
+    assert!(after_del_done);
+
+    // 9. Mid-run group -> supergroup migration behind cursor is caught up before completed = TRUE.
+    archive::upsert_chat(pool, OLD_GRP, "group", Some("Old Grp"), None, false, true)
+        .await
+        .unwrap();
+    seed_day_messages(pool, OLD_GRP, ALICE, 8, 3, 1).await;
+    // Fold pre-migration daily activity (migrate_chat_id marks copied messages as migrated_history = TRUE)
+    // and seed a rep_ledger row (independent of messages) before migrating.
+    slovobot_pro::db::achievements::sync_user_progress_only(pool, OLD_GRP, ALICE)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO rep_ledger (chat_id, giver_id, target_id, message_id, delta, self_cost, trigger_text, created_at)
+         VALUES ($1, $2, $3, 1, 1, 0, '+', NOW())",
+    )
+    .bind(OLD_GRP)
+    .bind(ALICE)
+    .bind(BOB)
+    .execute(pool)
+    .await
+    .unwrap();
+    set_progress(pool, CHAT_A - 1, false, ACHIEVEMENTS_BACKFILL_FINGERPRINT).await;
+    let p_mig = pool.clone();
+    let migrated = Arc::new(AtomicBool::new(false));
+    let migrated_check = Arc::clone(&migrated);
+    run_achievements_backfill_with_hook(pool, None, move |pt| {
+        let p_mig = p_mig.clone();
+        let migrated = Arc::clone(&migrated);
+        async move {
+            if let BackfillHookPoint::BeforeCursorSave { chat_id, .. } = pt
+                && chat_id == CHAT_A
+                && !migrated.swap(true, Ordering::SeqCst)
+            {
+                archive::migrate_chat_id(&p_mig, OLD_GRP, NEW_SGRP, 1)
+                    .await
+                    .unwrap();
+            }
+            Ok(())
+        }
+    })
+    .await
+    .expect("mid-run migration catch-up must succeed");
+    assert!(migrated_check.load(Ordering::SeqCst));
+    for ach_id in ["stats_regular", "rep_first_plus"] {
+        let (mig_bf, mig_notified): (bool, Option<DateTime<Utc>>) = sqlx::query_as(
+            "SELECT backfilled, notified_at FROM chat_achievements
+             WHERE chat_id = $1 AND user_id = $2 AND achievement_id = $3 AND level = 1",
+        )
+        .bind(NEW_SGRP)
+        .bind(ALICE)
+        .bind(ach_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert!(mig_bf, "{ach_id} in NEW_SGRP must be backfilled = TRUE");
+        assert!(mig_notified.is_none(), "{ach_id} must not be notified");
+    }
+    assert!(is_backfill_completed(pool).await.unwrap());
+
+    cleanup(pool).await;
 }
