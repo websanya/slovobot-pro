@@ -1931,13 +1931,6 @@ async fn v1_14_miniapp_personal_card_share_and_privacy() {
     let signing_secret: Vec<u8> = b"e2e-miniapp-secret".to_vec();
 
     ctx.enable_all_modules(&[GROUP]).await;
-    sqlx::query(
-        "UPDATE chats SET title = 'Секретный штаб', archive_texts = TRUE WHERE chat_id = $1",
-    )
-    .bind(GROUP)
-    .execute(ctx.state.db.pool())
-    .await
-    .unwrap();
 
     // Синхрофазотрон встречается 3 раза и становится топ-словом U1.
     let seed_texts = [
@@ -1950,6 +1943,15 @@ async fn v1_14_miniapp_personal_card_share_and_privacy() {
         ctx.send(message(GROUP, 880_971 + i as i32, U1, text)).await;
     }
     ctx.drain().await;
+
+    // Обновляем заголовок чата после приема сообщений, чтобы ingest не перезаписал его.
+    sqlx::query(
+        "UPDATE chats SET title = 'Секретный штаб', archive_texts = TRUE WHERE chat_id = $1",
+    )
+    .bind(GROUP)
+    .execute(ctx.state.db.pool())
+    .await
+    .unwrap();
 
     sqlx::query("DELETE FROM chat_achievements WHERE chat_id = $1 AND user_id = $2")
         .bind(GROUP)
