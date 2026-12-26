@@ -1336,11 +1336,39 @@ async fn mat_send_rich_message_fallback_and_guest_query_e2e() {
     let mut global_cfg = (*ctx.state.cfg).clone();
     global_cfg.storage.gif_pool_scope = "global".to_owned();
     ctx.state.cfg = Arc::new(global_cfg);
+    // Even with `gif_pool_scope = "global"`, `inline_public = FALSE` rows must NOT leak to guest mode.
     ctx.mock.take_requests();
-    let gif_guest_global = teloxide::types::Update {
+    let gif_guest_global_blocked = teloxide::types::Update {
         id: teloxide::types::UpdateId(993_303),
         kind: teloxide::types::UpdateKind::Error(json!({
             "update_id": 993_303,
+            "guest_message": {
+                "guest_query_id": "gq_test_gif_global_blocked",
+                "from": user(USER),
+                "text": "@e2etestbot gif"
+            }
+        })),
+    };
+    handle_guest_or_unknown_update(ctx.bot.clone(), gif_guest_global_blocked, ctx.state.clone())
+        .await
+        .unwrap();
+    let gif_blocked_reqs = ctx.mock.requests("answerGuestQuery");
+    assert_eq!(gif_blocked_reqs.len(), 1);
+    assert_eq!(gif_blocked_reqs[0].fields["result"]["type"], "article");
+
+    // Once explicitly approved for external inline publication, guest `gif` returns the cached GIF.
+    sqlx::query(
+        "UPDATE media_pool SET inline_public = TRUE, media_format = 'gif' WHERE file_unique_id = 'guest_priv_gif_uid'",
+    )
+    .execute(ctx.state.db.pool())
+    .await
+    .unwrap();
+    ctx.state.inline_state.invalidate_public_cache();
+    ctx.mock.take_requests();
+    let gif_guest_global = teloxide::types::Update {
+        id: teloxide::types::UpdateId(993_304),
+        kind: teloxide::types::UpdateKind::Error(json!({
+            "update_id": 993_304,
             "guest_message": {
                 "guest_query_id": "gq_test_gif_global",
                 "from": user(USER),

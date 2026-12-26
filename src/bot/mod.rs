@@ -173,6 +173,7 @@ pub struct AppState {
     pub aggregated_slots: Arc<DashMap<(i64, i32, &'static str), telegram::AggregatedSlotState>>,
     pub achievement_dirty: Arc<DashSet<(i64, i64)>>,
     pub achievement_sync_debounce: SyncCache<(i64, i64), ()>,
+    pub inline_state: Arc<inline::InlineRuntimeState>,
     pub openai_oauth: Option<Arc<crate::features::ai_summary::OpenAiOAuthStore>>,
 }
 

@@ -335,6 +335,7 @@ fn allowed_string(key: &str, value: &str) -> bool {
                 | "callback_query"
                 | "message_reaction"
                 | "inline_query"
+                | "chosen_inline_result"
         ),
         "http.method" => matches!(value, "GET" | "POST" | "PATCH" | "DELETE" | "HEAD"),
         "http.route" => matches!(
@@ -354,7 +355,10 @@ fn allowed_string(key: &str, value: &str) -> bool {
                 | "webhook"
                 | "other"
         ),
-        "inline.mode" => matches!(value, "gif" | "anek" | "quote" | "default"),
+        "inline.mode" => matches!(
+            value,
+            "empty" | "gif" | "sticker" | "anek" | "quote" | "quote_sticker" | "default"
+        ),
         "telegram.chat_type" => matches!(
             value,
             "private" | "group" | "supergroup" | "channel" | "unknown"

@@ -1270,23 +1270,43 @@ async fn persist_message(
             && let Some(uid) = non_bot_user_id
         {
             if let Some(anim) = msg.animation() {
-                let _ = media_pool::index_media(
+                let media_format = if anim
+                    .mime_type
+                    .as_ref()
+                    .is_some_and(|m| m.as_ref().eq_ignore_ascii_case("image/gif"))
+                {
+                    "gif"
+                } else {
+                    "mpeg4_gif"
+                };
+                let _ = media_pool::index_media_with_meta(
                     pool,
                     "gif",
                     &anim.file.unique_id.0,
                     &anim.file.id.0,
                     chat_id,
                     Some(uid),
+                    Some(media_format),
+                    None,
                 )
                 .await;
             } else if let Some(st) = msg.sticker() {
-                let _ = media_pool::index_media(
+                let media_format = if st.is_animated() {
+                    "sticker_animated"
+                } else if st.is_video() {
+                    "sticker_video"
+                } else {
+                    "sticker_static"
+                };
+                let _ = media_pool::index_media_with_meta(
                     pool,
                     "sticker",
                     &st.file.unique_id.0,
                     &st.file.id.0,
                     chat_id,
                     Some(uid),
+                    Some(media_format),
+                    st.emoji.as_deref(),
                 )
                 .await;
             }

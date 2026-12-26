@@ -1,5 +1,7 @@
 use sha2::{Digest, Sha256};
-use sqlx::{FromRow, PgPool};
+use sqlx::{FromRow, PgPool, QueryBuilder};
+use std::time::Duration;
+use tokio::time::timeout;
 
 use crate::error::AppResult;
 
@@ -175,4 +177,76 @@ pub async fn count_category_buffer(
     .fetch_one(pool)
     .await?;
     Ok(stats)
+}
+
+/// Search cached anekdots by body text. Read-only transaction with a 1500 ms
+/// statement timeout guarded by a 1600 ms tokio timeout. Bodies are deduplicated
+/// by content_hash (newest row wins) and matched caselessly against up to six
+/// terms; pagination uses a keyset cursor on id.
+pub async fn search_inline_aneks(
+    pool: &PgPool,
+    terms: &[String],
+    cursor_id: Option<i64>,
+    limit: i64,
+) -> AppResult<Vec<(i64, String)>> {
+    let terms: Vec<String> = terms
+        .iter()
+        .take(6)
+        .map(|t| t.trim())
+        .filter(|t| !t.is_empty())
+        .map(str::to_owned)
+        .collect();
+
+    let fut = async {
+        let mut tx = pool.begin().await?;
+        sqlx::query("SET TRANSACTION READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SET LOCAL statement_timeout = '1500ms'")
+            .execute(&mut *tx)
+            .await?;
+
+        let mut qb = QueryBuilder::new(
+            r#"
+            SELECT MAX(id) AS id, (ARRAY_AGG(body ORDER BY id DESC))[1] AS body
+            FROM anek_cache
+            WHERE 1 = 1
+            "#,
+        );
+
+        if !terms.is_empty() {
+            for term in &terms {
+                qb.push(" AND body ILIKE ");
+                qb.push_bind(format!(
+                    "%{}%",
+                    crate::db::media_pool::escape_like_term(term)
+                ));
+                qb.push(" ESCAPE '\\'");
+            }
+        }
+
+        qb.push(" GROUP BY content_hash");
+
+        if let Some(cursor_id) = cursor_id {
+            qb.push(" HAVING MAX(id) < ");
+            qb.push_bind(cursor_id);
+        }
+
+        qb.push(" ORDER BY id DESC LIMIT ");
+        qb.push_bind(limit);
+
+        let rows = qb
+            .build_query_as::<(i64, String)>()
+            .fetch_all(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok::<Vec<(i64, String)>, sqlx::Error>(rows)
+    };
+
+    match timeout(Duration::from_millis(1600), fut).await {
+        Ok(res) => res.map_err(Into::into),
+        Err(_elapsed) => Err(crate::error::AppError::Other(anyhow::anyhow!(
+            "inline anek search timed out"
+        ))),
+    }
 }

@@ -142,6 +142,269 @@ pub(super) async fn dispatch_sticker_fetch(
     Ok(())
 }
 
+/// Subcommand of the inline media admin flow.
+#[cfg(feature = "fun")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum InlineMediaSubcmd {
+    Publish { tags: Option<String> },
+    Unpublish { file_unique_id: Option<String> },
+}
+
+/// Parse "pub/publish [tags]" and "unpub/unpublish [file_unique_id]" from the
+/// first token, case-insensitively.
+#[cfg(feature = "fun")]
+pub(super) fn parse_inline_media_subcmd(args: &str) -> Option<InlineMediaSubcmd> {
+    let trimmed = args.trim_start();
+    let (first, rest) = match trimmed.split_once(char::is_whitespace) {
+        Some((tok, tail)) => (tok, tail.trim()),
+        None => (trimmed, ""),
+    };
+    if first.is_empty() {
+        return None;
+    }
+    let lower = first.to_ascii_lowercase();
+    match lower.as_str() {
+        "pub" | "publish" => {
+            let tags = if rest.is_empty() {
+                None
+            } else {
+                Some(rest.to_owned())
+            };
+            Some(InlineMediaSubcmd::Publish { tags })
+        }
+        "unpub" | "unpublish" => {
+            let file_unique_id = rest.split_whitespace().next().map(str::to_owned);
+            Some(InlineMediaSubcmd::Unpublish { file_unique_id })
+        }
+        _ => None,
+    }
+}
+
+/// Handle an inline publish/unpublish admin command. Returns `false` only when
+/// this is a private chat from a non-owner user, so the caller can reply with
+/// the legacy text instead.
+#[cfg(feature = "fun")]
+pub(in crate::bot::handlers) async fn handle_inline_media_admin_cmd(
+    bot: &AppBot,
+    state: &AppState,
+    msg: &teloxide::types::Message,
+    expected_kind: &str,
+    subcmd: InlineMediaSubcmd,
+) -> AppResult<bool> {
+    let chat = &msg.chat;
+    let is_group = is_group_chat(chat);
+    let chat_id = chat.id;
+    let thread_id = msg.thread_id;
+    let user_id = msg.from.as_ref().map(|u| u.id.0 as i64);
+
+    if !is_group {
+        let is_owner = state
+            .cfg
+            .telegram
+            .owner_user_id
+            .is_some_and(|owner| user_id == Some(owner));
+        if !is_owner {
+            return Ok(false);
+        }
+        let InlineMediaSubcmd::Unpublish {
+            file_unique_id: Some(fuid),
+        } = subcmd
+        else {
+            state.outbound.enqueue_ephemeral_html(
+                bot,
+                state,
+                chat_id,
+                thread_id,
+                Some(msg.id),
+                "В личке доступен только отзыв: <code>/gif unpub &lt;file_unique_id&gt;</code> или <code>/sticker unpub &lt;file_unique_id&gt;</code>.",
+            );
+            return Ok(true);
+        };
+        let outcome = media_pool::set_media_inline_public(
+            state.db.pool(),
+            media_pool::InlinePublishTarget::ByFileUniqueId {
+                file_unique_id: fuid,
+            },
+            expected_kind,
+            false,
+            None,
+            user_id,
+        )
+        .await?;
+        let text = match outcome {
+            media_pool::InlinePublishOutcome::Updated { .. } => {
+                state.inline_state.invalidate_public_cache();
+                "Разрешение на внешнюю inline-выдачу отозвано."
+            }
+            media_pool::InlinePublishOutcome::NotFound => "Медиа с таким ID не найдено в пуле.",
+            media_pool::InlinePublishOutcome::WrongKind => {
+                "Указанный файл относится к другому типу медиа."
+            }
+            media_pool::InlinePublishOutcome::BlockedGoldPool
+            | media_pool::InlinePublishOutcome::BlockedBanned => {
+                "Это медиа не участвует во внешней inline-выдаче."
+            }
+        };
+        state
+            .outbound
+            .enqueue_ephemeral_html(bot, state, chat_id, thread_id, Some(msg.id), text);
+        return Ok(true);
+    }
+
+    // Group chat: fresh uncached admin check (fail-closed).
+    if !crate::bot::telegram::is_message_from_chat_admin(bot, &state.metrics, msg).await {
+        state.outbound.enqueue_ephemeral_html(
+            bot,
+            state,
+            chat_id,
+            thread_id,
+            Some(msg.id),
+            "Только для администраторов чата.",
+        );
+        return Ok(true);
+    }
+
+    let reply = msg
+        .reply_to_message()
+        .filter(|r| !(msg.is_topic_message && Some(r.id.0) == msg.thread_id.map(|t| t.0.0)));
+    let Some(reply) = reply else {
+        let hint = if expected_kind == "sticker" {
+            "Ответьте этой командой на стикер (или на стикер от бота)."
+        } else {
+            "Ответьте этой командой на GIF (или на GIF от бота)."
+        };
+        state
+            .outbound
+            .enqueue_ephemeral_html(bot, state, chat_id, thread_id, Some(msg.id), hint);
+        return Ok(true);
+    };
+
+    let replied_is_bot = reply
+        .from
+        .as_ref()
+        .is_some_and(|u| i64::try_from(u.id.0).ok() == Some(state.bot_user_id));
+
+    let target = if replied_is_bot {
+        // Never allow Direct publishing of bot-authored stickers (e.g. /q renders that may
+        // later live in private Gold Pool packs); require an explicit bot_sent_media row.
+        media_pool::InlinePublishTarget::SentMessage {
+            chat_id: chat_id.0,
+            message_id: reply.id.0,
+        }
+    } else if expected_kind == "gif" {
+        if let Some(anim) = reply.animation() {
+            let media_format = if anim
+                .mime_type
+                .as_ref()
+                .is_some_and(|m| m.as_ref().eq_ignore_ascii_case("image/gif"))
+            {
+                "gif"
+            } else {
+                "mpeg4_gif"
+            };
+            media_pool::InlinePublishTarget::Direct {
+                chat_id: chat_id.0,
+                pool_kind: "gif".to_owned(),
+                file_unique_id: anim.file.unique_id.0.clone(),
+                file_id: anim.file.id.0.clone(),
+                media_format: Some(media_format.to_owned()),
+                emoji: None,
+                sticker_set_name: None,
+            }
+        } else {
+            media_pool::InlinePublishTarget::SentMessage {
+                chat_id: chat_id.0,
+                message_id: reply.id.0,
+            }
+        }
+    } else if let Some(st) = reply.sticker() {
+        let media_format = if st.is_animated() {
+            "sticker_animated"
+        } else if st.is_video() {
+            "sticker_video"
+        } else {
+            "sticker_static"
+        };
+        media_pool::InlinePublishTarget::Direct {
+            chat_id: chat_id.0,
+            pool_kind: "sticker".to_owned(),
+            file_unique_id: st.file.unique_id.0.clone(),
+            file_id: st.file.id.0.clone(),
+            media_format: Some(media_format.to_owned()),
+            emoji: st.emoji.clone(),
+            sticker_set_name: st.set_name.clone(),
+        }
+    } else {
+        media_pool::InlinePublishTarget::SentMessage {
+            chat_id: chat_id.0,
+            message_id: reply.id.0,
+        }
+    };
+
+    let (inline_public, tags) = match &subcmd {
+        InlineMediaSubcmd::Publish { tags } => (true, tags.as_deref()),
+        InlineMediaSubcmd::Unpublish { .. } => (false, None),
+    };
+
+    let outcome = media_pool::set_media_inline_public(
+        state.db.pool(),
+        target,
+        expected_kind,
+        inline_public,
+        tags,
+        user_id,
+    )
+    .await?;
+
+    let kind_label = if expected_kind == "sticker" {
+        "Стикер"
+    } else {
+        "GIF"
+    };
+    let reply_text = match outcome {
+        media_pool::InlinePublishOutcome::Updated {
+            file_unique_id,
+            inline_public,
+            tags,
+        } => {
+            state.inline_state.invalidate_public_cache();
+            if inline_public {
+                if let Some(t) = tags.as_deref() {
+                    format!(
+                        "{kind_label} разрешен для внешней inline-выдачи. Теги: <code>{}</code>. ID для отзыва: <code>{}</code>.",
+                        escape_html(t),
+                        escape_html(&file_unique_id)
+                    )
+                } else {
+                    format!(
+                        "{kind_label} разрешен для внешней inline-выдачи. ID для отзыва: <code>{}</code>.",
+                        escape_html(&file_unique_id)
+                    )
+                }
+            } else {
+                "Разрешение на внешнюю inline-выдачу отозвано.".to_owned()
+            }
+        }
+        media_pool::InlinePublishOutcome::BlockedGoldPool => {
+            "Стикер из стикерпака чата нельзя публиковать в глобальный inline.".to_owned()
+        }
+        media_pool::InlinePublishOutcome::BlockedBanned => {
+            "Это медиа скрыто модерацией и не может быть опубликовано.".to_owned()
+        }
+        media_pool::InlinePublishOutcome::NotFound => {
+            "Не удалось найти медиа в пуле по этому сообщению.".to_owned()
+        }
+        media_pool::InlinePublishOutcome::WrongKind => {
+            "В ответе указан другой тип медиа.".to_owned()
+        }
+    };
+
+    state
+        .outbound
+        .enqueue_ephemeral_html(bot, state, chat_id, thread_id, Some(msg.id), reply_text);
+    Ok(true)
+}
+
 #[cfg(feature = "fun")]
 pub(in crate::bot::handlers) async fn handle_media_callback(
     bot: &AppBot,
@@ -189,6 +452,9 @@ pub(in crate::bot::handlers) async fn handle_media_callback(
             )
             .await?
             {
+                if outcome.new_status == "banned" {
+                    state.inline_state.invalidate_public_cache();
+                }
                 if vote > 0 {
                     state.gif_cleanup.keep(chat_id, msg.id);
                 }

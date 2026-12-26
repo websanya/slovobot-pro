@@ -46,6 +46,18 @@ pub async fn handle_callback_query(
     state.metrics.record_update(UpdateKind::CallbackQuery);
     let span = update_span("callback_query", q.regular_message().map(|msg| &msg.chat));
     async {
+        if q.regular_message().is_none() && q.inline_message_id.is_some() {
+            if let Err(err) =
+                crate::bot::inline::handle_inline_callback_query(&bot, &state, &q).await
+            {
+                record_span_error(&err);
+                state
+                    .metrics
+                    .record_handler_error(HandlerKind::CallbackQuery, &err);
+                warn!(error = %err, "error handling inline callback query");
+            }
+            return Ok(());
+        }
         let data = q.data.as_deref().unwrap_or("");
         let prefix = data.split(':').next().unwrap_or_default();
         // Interactive panels extend their cleanup TTL on button clicks instead of cancelling forever;

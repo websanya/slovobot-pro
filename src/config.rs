@@ -130,6 +130,10 @@ pub struct TelegramConfig {
     /// Falls back automatically to HTML on API errors.
     #[serde(default)]
     pub rich_messages: bool,
+    /// Opt-in `chosen_inline_result` update subscription in webhook mode.
+    /// Does not call `setMySettings` or modify BotFather automatically on startup.
+    #[serde(default)]
+    pub inline_feedback_enabled: bool,
 }
 
 const fn default_auto_cleanup_secs() -> u64 {
@@ -156,6 +160,7 @@ impl Default for TelegramConfig {
             collapse_max_lines: default_collapse_max_lines(),
             buttons: tg_raw::ButtonTheme::default(),
             rich_messages: false,
+            inline_feedback_enabled: false,
         }
     }
 }
@@ -180,6 +185,7 @@ impl fmt::Debug for TelegramConfig {
             .field("admin_cache_ttl_secs", &self.admin_cache_ttl_secs)
             .field("collapse_max_chars", &self.collapse_max_chars)
             .field("collapse_max_lines", &self.collapse_max_lines)
+            .field("inline_feedback_enabled", &self.inline_feedback_enabled)
             .finish()
     }
 }
@@ -1166,6 +1172,9 @@ impl AppConfig {
         }
         if let Some(v) = parse_bool_env("TELEGRAM_RICH_MESSAGES")? {
             self.telegram.rich_messages = v;
+        }
+        if let Some(v) = parse_bool_env("TELEGRAM_INLINE_FEEDBACK_ENABLED")? {
+            self.telegram.inline_feedback_enabled = v;
         }
         if let Some(v) = parse_env::<u64>("TELEGRAM_ADMIN_CACHE_TTL_SECS")? {
             self.telegram.admin_cache_ttl_secs = v;

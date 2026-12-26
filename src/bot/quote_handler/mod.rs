@@ -19,7 +19,7 @@ pub use pack_stickers::{handle_quote_delete, handle_quote_position, handle_quote
 pub(crate) use packs::try_handle_pending_pack_rename;
 pub use packs::{PendingPackCreation, handle_qpack_callback, handle_quote_pack_command};
 pub use qtop::{handle_qtop_callback, handle_sticker_top_command};
-pub use render::{handle_quote_command, message_to_archived};
+pub use render::{handle_personal_inline_quote_sticker, handle_quote_command, message_to_archived};
 pub use settings::{handle_qsettings_callback, handle_qsettings_command};
 
 use teloxide::payloads::SendMessageSetters;

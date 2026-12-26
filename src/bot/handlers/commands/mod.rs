@@ -344,6 +344,93 @@ async fn run_command(
                     );
                     return Ok(());
                 }
+                if args.trim() == "inline_help" {
+                    let help_text = format!(
+                        "<b>Inline-режим @{bot}</b>\n\n\
+                         <code>gif [теги]</code> ищет разрешенные GIF\n\
+                         <code>sticker [эмодзи/теги]</code> ищет разрешенные стикеры\n\
+                         <code>anek [тема]</code> ищет по кешу анекдотов\n\
+                         <code>q &lt;текст&gt;</code> отправляет HTML-цитату от вашего имени\n\
+                         <code>qst &lt;текст&gt;</code> готовит стикер QuotLy через личку\n\n\
+                         Также можно отправить <code>/q ваш текст</code> прямо сюда в личку.",
+                        bot = escape_html(&state.bot_username)
+                    );
+                    let markup = teloxide::types::InlineKeyboardMarkup::new(vec![vec![
+                        teloxide::types::InlineKeyboardButton::switch_inline_query(
+                            "🔎 Открыть inline в чате",
+                            "",
+                        ),
+                    ]]);
+                    state.outbound.enqueue_ephemeral_markup_html(
+                        bot,
+                        state,
+                        chat_id,
+                        thread_id,
+                        Some(msg.id),
+                        help_text,
+                        markup,
+                    );
+                    return Ok(());
+                }
+                #[cfg(feature = "quotes")]
+                if let Some(token) = args.trim().strip_prefix("qinline_") {
+                    if !acquire_command_cooldown(bot, state, msg, BotCommand::Quote).await? {
+                        return Ok(());
+                    }
+                    let caller_uid = msg.from.as_ref().map(|u| u.id.0).unwrap_or(0);
+                    let Some(draft_text) = state.inline_state.take_quote_draft(token, caller_uid)
+                    else {
+                        state.outbound.enqueue_html(
+                            bot,
+                            state,
+                            chat_id,
+                            thread_id,
+                            Some(msg.id),
+                            "Черновик цитаты истек или не найден. Отправьте <code>/q ваш текст</code> прямо сюда в личку, чтобы собрать стикер.",
+                        );
+                        return Ok(());
+                    };
+                    let token_owned = token.to_owned();
+                    let bot_c = bot.clone();
+                    let state_c = state.clone();
+                    let msg_c = msg.clone();
+                    spawn_heavy_command(state, cmd, chat_id.0, msg.id.0, started, async move {
+                        spawn_chat_action(
+                            &bot_c,
+                            &state_c,
+                            chat_id,
+                            thread_id,
+                            ChatAction::UploadPhoto,
+                        );
+                        match crate::bot::quote_handler::handle_personal_inline_quote_sticker(
+                            &bot_c,
+                            &state_c,
+                            &msg_c,
+                            &draft_text,
+                        )
+                        .await
+                        {
+                            Ok(true) => Ok(()),
+                            Ok(false) => {
+                                state_c.inline_state.restore_quote_draft(
+                                    token_owned,
+                                    caller_uid,
+                                    draft_text,
+                                );
+                                Ok(())
+                            }
+                            Err(err) => {
+                                state_c.inline_state.restore_quote_draft(
+                                    token_owned,
+                                    caller_uid,
+                                    draft_text,
+                                );
+                                Err(err)
+                            }
+                        }
+                    });
+                    return Ok(());
+                }
                 if let Some((target_chat, section)) =
                     dm_settings::parse_settings_deep_link(args.trim())
                 {
@@ -1594,6 +1681,11 @@ async fn run_command(
         }
         #[cfg(feature = "fun")]
         BotCommand::Gif => {
+            if let Some(subcmd) = parse_inline_media_subcmd(args)
+                && handle_inline_media_admin_cmd(bot, state, msg, "gif", subcmd).await?
+            {
+                return Ok(());
+            }
             if !is_group {
                 state.outbound.enqueue_html(
                     bot,
@@ -1678,6 +1770,11 @@ async fn run_command(
         }
         #[cfg(feature = "fun")]
         BotCommand::Sticker => {
+            if let Some(subcmd) = parse_inline_media_subcmd(args)
+                && handle_inline_media_admin_cmd(bot, state, msg, "sticker", subcmd).await?
+            {
+                return Ok(());
+            }
             if !is_group {
                 state.outbound.enqueue_html(
                     bot,
@@ -1715,7 +1812,8 @@ async fn run_command(
                 .reply_to_message()
                 .filter(|r| !(msg.is_topic_message && Some(r.id.0) == msg.thread_id.map(|t| t.0.0)))
                 .is_some();
-            if has_real_reply && !acquire_command_cooldown(bot, state, msg, cmd).await? {
+            let will_render = has_real_reply || (msg.chat.is_private() && !args.trim().is_empty());
+            if will_render && !acquire_command_cooldown(bot, state, msg, cmd).await? {
                 return Ok(());
             }
             let bot_c = bot.clone();
@@ -1723,7 +1821,7 @@ async fn run_command(
             let msg_c = msg.clone();
             let args_c = args.to_owned();
             spawn_heavy_command(state, cmd, chat_id.0, msg.id.0, started, async move {
-                if has_real_reply {
+                if will_render {
                     spawn_chat_action(
                         &bot_c,
                         &state_c,
