@@ -148,6 +148,12 @@
 
 При создании нового пака она не используется. Владельцем всегда становится администратор, вызвавший команду или нажавший кнопку создания. Тихого перехода на владельца группы или `BOT_OWNER_USER_ID` нет.
 
+#### Модерация публичного inline-каталога
+
+Публикация в общий inline-каталог работает по принципу fail-closed. Доверенные чаты задаются списком `inline_publish_chat_ids` (`TELEGRAM_INLINE_PUBLISH_CHAT_IDS`); пустой список оставляет доступ только владельцу бота, а если не заданы ни `BOT_OWNER_USER_ID`, ни список чатов, публикация закрыта для всех. Супергруппы наследуют допуск по `chat_migrations`. Владелец отзывает публикации из лички командами `/gif unpub <file_unique_id>` и `/sticker unpub <file_unique_id>`, включая медиа из чатов, которые позже убрали из `inline_publish_chat_ids`.
+
+Inline-режим и передача `chosen_inline_result` настраиваются вручную в `@BotFather` или через метод Bot API 10.5 `setMySettings`. Бот не меняет эти настройки при запуске автоматически.
+
 ---
 
 ## Часть 2. Развертывание и эксплуатация сервера
@@ -167,7 +173,9 @@
 | `TELOXIDE_TOKEN` (или `SLOVOBOT_TELEGRAM_TOKEN`) | `telegram.token` | пусто (обязательно) | Токен бота от `@BotFather` |
 | `TELEGRAM_API_URL` | `telegram.api_url` | не задан | Базовый URL кастомного Telegram Bot API сервера или локальной тестовой заглушки |
 | `TELEGRAM_PROXY` | `telegram.proxy_url` | не задан | Прокси `http://`, `https://`, `socks5://` или `socks5h://` строго для Telegram Bot API (для Twemoji/anekdot/LLM действуют стандартные `HTTPS_PROXY`/`NO_PROXY`) |
-| `BOT_OWNER_USER_ID` | `telegram.owner_user_id` | не задан | Резервный владелец паков `/qs` (только для админов чата и владельца) |
+| `BOT_OWNER_USER_ID` | `telegram.owner_user_id` | не задан | Резервный владелец паков `/qs` (только для админов чата и владельца), а также владелец бота с правом публикации и отзыва inline-медиа из лички. Если не заданы ни `BOT_OWNER_USER_ID`, ни `inline_publish_chat_ids`, публикация в общий каталог закрыта для всех |
+| `TELEGRAM_INLINE_PUBLISH_CHAT_IDS` | `telegram.inline_publish_chat_ids` | `[]` | Список доверенных `chat_id` групп и супергрупп (отрицательные числа через запятую или пробел), которым разрешено запускать `/gif pub`, `/gif unpub`, `/sticker pub` и `/sticker unpub`. Пустой список в конфиге ограничивает публикацию владельцем бота (fail-closed). Пустая переменная окружения сохраняет значение из TOML, значение `none` сбрасывает список в пользу владельца. Супергруппы наследуют допуск по `chat_migrations` |
+| `TELEGRAM_INLINE_FEEDBACK_ENABLED` | `telegram.inline_feedback_enabled` | `false` | Включает обработку и учет opt-in `chosen_inline_result` (настройки `@BotFather` на старте не меняются автоматически) |
 | нет | `telegram.gif_batch_cleanup_secs` | `0` | Через сколько секунд после серии GIF удалять сообщения бота без ответов и реакций. Ноль отключает очистку. Например, `60` задает минуту ожидания. Срок должен быть меньше 48 часов |
 | нет | `telegram.auto_cleanup_secs` | `45` | Через сколько секунд удалять временные ответы в группе. Интерактивные меню ждут не меньше 120 секунд с последнего нажатия. `0` отключает этот таймер. Админ может задать срок в чате через `/cleanup` |
 | нет | `telegram.collapse_max_chars` | `800` | `/anek` и `/ia` сворачивают анекдот в `<blockquote expandable>` при превышении этого числа символов. `0` отключает порог по символам |
@@ -202,7 +210,7 @@
 | `SUMMARY_BUSY_MIN_MESSAGES` | `summary.busy_min_messages` | `200` | Порог общего числа сообщений за день (`daily_msgs`) для переключения на `SUMMARY_BUSY_MODEL` (`1..=100000`) |
 | `SUMMARY_BUSY_EFFORT` | `summary.busy_effort` | наследует `SUMMARY_EFFORT` | Переопределение `reasoning_effort` для шумных чатов |
 | `SUMMARY_MAX_INPUT_CHARS` | `summary.max_input_chars` | `120000` | Лимит символов входного транскрипта саммари (`2000..=200000`) |
-| `SUMMARY_TIMEOUT_SECS` | `summary.timeout_secs` | `120` | Таймаут HTTP-запроса Stage 1 саммари в секундах (`10..=300`) |
+| `SUMMARY_TIMEOUT_SECS` | `summary.timeout_secs` | `120` | Таймаут HTTP-запроса Stage 1 саммари в секундах (`10..=300`). Ремарки к историям включаются отдельно для каждого чата флагом `daily_summary_remarks_enabled` в `/settings` и Mini App (по умолчанию выключены) |
 | `WEBAPP_ENABLED` | `webapp.enabled` | `false` | Включает встроенный HTTP-сервер Telegram Mini App (`/app`, `/quiz_off`) и webhook-эндпоинт `/telegram/webhook` |
 | `TELEGRAM_WEBHOOK_URL` | `telegram.webhook_url` | пусто | Опциональный HTTPS-адрес webhook. Если `TELEGRAM_WEBHOOK_SECRET` не задан, секрет вычисляется автоматически через HMAC-SHA256 от токена бота |
 | `TELEGRAM_WEBHOOK_SECRET` | `telegram.webhook_secret` | авто | Опциональный явный секрет webhook (`1..=256` символов `[A-Za-z0-9_-]`) |
@@ -225,7 +233,7 @@
 
 - Имена переменных из `.env` и ключей из `config.toml` сохраняются в пределах мажорной версии. Переменные окружения имеют приоритет над файлом. Ключи перечислены в таблице выше, шаблонах [.env.example](../.env.example) и [config.example.toml](../config.example.toml), параметры контейнеров в [compose.prod.yml](../compose.prod.yml).
 - Канонические имена команд из [Руководства пользователя](USER_GUIDE.md) (включая `/start`, `/help`, `/settings`, `/q`, `/nomat`, `/mat`, `/summary`, `/app`, `/quiz_off`) стабильны в пределах мажорной версии.
-- При запуске PostgreSQL 19 получает миграции `0001..0031` по порядку (только вперед по принципу expand/contract). Мигратор работает с `ignore_missing = true`, поэтому автоматический откат в `deploy.yml` возвращает только предыдущий образ и проверяет `/readyz`, не удаляя строки из `_sqlx_migrations`. Подробности переходов между версиями собраны в [UPGRADING.md](../UPGRADING.md) и каталоге [migrations](../migrations).
+- При запуске PostgreSQL 19 получает миграции `0001..0036` по порядку (только вперед по принципу expand/contract). Мигратор работает с `ignore_missing = true`, поэтому автоматический откат в `deploy.yml` возвращает только предыдущий образ и проверяет `/readyz`, не удаляя строки из `_sqlx_migrations`. Фоновый бэкфилл достижений возобновляется после перезапусков (отпечаток `v1.14.0-mvp20-resumable`, защита прогресса через `pg_locks` и догон по `chat_migrations`, без пропуска чатов при отмене). Подробности переходов между версиями собраны в [UPGRADING.md](../UPGRADING.md) и каталоге [migrations](../migrations).
 - Для тихого перепрогона вечерних сводок за конкретную дату в базу без отправки сообщений в чаты запустите `docker compose -f compose.prod.yml exec -T bot /usr/local/bin/slovobot-pro --regenerate-summaries=YYYY-MM-DD` (опционально `--chat-id=-100...`). При ошибке ИИ уже сохраненная сводка не затирается.
 - Для публикации Mini App (`WEBAPP_ENABLED=true`) проксируйте публичный HTTPS-домен через Nginx или Caddy на `http://127.0.0.1:${WEBAPP_HOST_PORT}` с перезаписью `X-Forwarded-For $remote_addr` и без добавления дублирующих `Content-Security-Policy` или `X-Frame-Options` (заголовки безопасности, включая `frame-ancestors https://web.telegram.org https://*.telegram.org` и `Cache-Control: no-store` для `/api/`, выставляет сам сервис).
 

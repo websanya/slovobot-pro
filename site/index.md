@@ -93,7 +93,7 @@ Try it · Fetch a Russian joke with `/anek` (or `/anek best`), pull a GIF with `
 - `/anek` supports `fresh`, `best`, `old`, `month`, `year`, specific years like `2004`, and keyword search, with a Next button on every post.
 - `/ia` generates a joke on your topic when an OpenAI-compatible API key is configured. Everything else works without external AI keys.
 - `/gif` (and `/gif new` for rating) shares a server-wide GIF pool by default (`GIF_POOL_SCOPE=global`), while `/sticker` and `/sticker top` stay isolated per chat.
-- Inline mode (`@slovobot_pro_bot gif`, `anek`, or `q <text>`) lets you drop approved GIFs, jokes, or instant formatted quotes from any chat input box.
+- Inline mode (`@slovobot_pro_bot gif`, `sticker`, `anek`, or `q <text>`) works in any chat input and renders personal QuotLy stickers only in DM (`/q <text>`). Group `/gif pub|unpub` and `/sticker pub|unpub` stay behind `inline_publish_chat_ids`, and the bot owner always has access including DM revocation.
 - Admins can turn group GIF commands off or back on with `/gif_off`, or disable the whole module in private `/settings`.
 
 ### Mini App & Quiz (`#miniapp`)
@@ -104,6 +104,7 @@ Try it · Run `/app` in any group to open the 5-tab Mini App (Home, Stats, Play,
 
 - Five tabs (Home, Stats, Play, Quotes, More) bring stats, reputation, daily games, `/nomat`, quote search, `/privacy`, and the admin settings section into one native HUD.
 - The Achievements subtab shows chat achievements and lets each member turn off announcements of their own achievements.
+- A customizable `/me` and achievements share dialog uses `savePreparedInlineMessage` and `Telegram.WebApp.shareMessage` (`8.0+`), with privacy defaults that hide the chat title, top words, and the Direct Link.
 - Daily 5-quote rounds use the same deterministic seed for every member, with speed bonus, streaks, 50/50 hints, and anti-copy QuotLy glass cards.
 - Party mode adds unlimited 3-life runs with Gold Pool (stickerpack quotes, available even with `archive_texts = FALSE`), Fresh, and Archaeology filters.
 - Privacy stays fail-closed: `initData` HMAC verification, live `getChatMember` checks, `/quiz_off` opt-out, and `/forget_me` scrubbing after a two-step confirmation (including quote sticker contexts).

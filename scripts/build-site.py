@@ -146,7 +146,7 @@ MODULE_DETAILS = {
                 "`/anek` supports `fresh`, `best`, `old`, `month`, `year`, specific years like `2004`, and keyword search, with a Next button on every post.",
                 "`/ia` generates a joke on your topic when an OpenAI-compatible API key is configured. Everything else works without external AI keys.",
                 "`/gif` (and `/gif new` for rating) shares a server-wide GIF pool by default (`GIF_POOL_SCOPE=global`), while `/sticker` and `/sticker top` stay isolated per chat.",
-                "Inline mode (`@slovobot_pro_bot gif`, `anek`, or `q <text>`) lets you drop approved GIFs, jokes, or instant formatted quotes from any chat input box.",
+                "Inline mode (`@slovobot_pro_bot gif`, `sticker`, `anek`, or `q <text>`) works in any chat input and renders personal QuotLy stickers only in DM (`/q <text>`). Group `/gif pub|unpub` and `/sticker pub|unpub` stay behind `inline_publish_chat_ids`, and the bot owner always has access including DM revocation.",
             ],
             "admin_note": "Admins can turn group GIF commands off or back on with `/gif_off`, or disable the whole module in private `/settings`.",
         },
@@ -159,6 +159,7 @@ MODULE_DETAILS = {
             "items": [
                 "Five tabs (Home, Stats, Play, Quotes, More) bring stats, reputation, daily games, `/nomat`, quote search, `/privacy`, and the admin settings section into one native HUD.",
                 "The Achievements subtab shows chat achievements and lets each member turn off announcements of their own achievements.",
+                "A customizable `/me` and achievements share dialog uses `savePreparedInlineMessage` and `Telegram.WebApp.shareMessage` (`8.0+`), with privacy defaults that hide the chat title, top words, and the Direct Link.",
                 "Daily 5-quote rounds use the same deterministic seed for every member, with speed bonus, streaks, 50/50 hints, and anti-copy QuotLy glass cards.",
                 "Party mode adds unlimited 3-life runs with Gold Pool (stickerpack quotes, available even with `archive_texts = FALSE`), Fresh, and Archaeology filters.",
                 "Privacy stays fail-closed: `initData` HMAC verification, live `getChatMember` checks, `/quiz_off` opt-out, and `/forget_me` scrubbing after a two-step confirmation (including quote sticker contexts).",
@@ -264,7 +265,7 @@ MODULE_DETAILS = {
                 "`/anek` понимает категории `fresh`, `best`, `old`, `month`, `year`, конкретный год вроде `2004` и поиск по теме.",
                 "`/ia` придумывает анекдот по теме, если задан ключ OpenAI-совместимого API. Все остальное работает без внешних нейросетей.",
                 "`/gif` и `/gif new` берут гифки из общего пула сервера (`GIF_POOL_SCOPE=global`), а `/sticker` и `/sticker top` остаются отдельными для каждого чата.",
-                "Inline-режим (`@slovobot_pro_bot gif`, `anek` или `q <текст>`) позволяет отправлять одобренные гифки, анекдоты и мгновенные цитаты из любого чата.",
+                "Inline-режим (`@slovobot_pro_bot gif`, `sticker`, `anek` или `q <текст>`) работает в поле ввода любого чата и рендерит личные стикеры QuotLy только в личке (`/q <текст>`). Групповые команды `/gif pub|unpub` и `/sticker pub|unpub` ограничены списком `inline_publish_chat_ids`, а владелец бота сохраняет доступ, включая отзыв из лички.",
             ],
             "admin_note": "Админы отключают гифки командой `/gif_off` или выключают весь модуль целиком в приватной панели `/settings`.",
         },
@@ -277,6 +278,7 @@ MODULE_DETAILS = {
             "items": [
                 "Пять вкладок («Сегодня», «Статистика», «Игры», «Цитаты», «Еще») собирают статистику, репутацию, `/nomat`, игры дня, цитаты, `/privacy` и раздел настроек администратора в одном нативном HUD.",
                 "Подвкладка «Достижения» показывает чатовые достижения и позволяет каждому отключить объявления о своих достижениях.",
+                "Настраиваемая карточка `/me` и достижений отправляется через `savePreparedInlineMessage` и `Telegram.WebApp.shareMessage` (`8.0+`). По умолчанию скрыты название чата, частые слова и кнопка прямой ссылки.",
                 "«Цитата дня» дает 5 общих вопросов на весь чат, бонусы за скорость и серии, подсказку 50/50 и карточки QuotLy без имени автора.",
                 "Режим Пати работает на 3 жизни с фильтрами «Золотой фонд» (стикерпаки работают даже при выключенном архиве текстов), «Свежак» и «Археология».",
                 "Доступ fail-closed: проверка `initData` по HMAC-SHA256, живой `getChatMember`, личный отказ `/quiz_off` и очистка по `/forget_me` после подтверждения в два шага (включая контекст цитат).",

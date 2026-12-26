@@ -46,7 +46,7 @@
       "label": "Zabbix",
       "description": "Реалтайм-счетчики и гейджи",
       "type": "datasource",
-      "pluginId": "alexanderzobnin-zabbix-app",
+      "pluginId": "alexanderzobnin-zabbix-datasource",
       "pluginName": "Zabbix"
     },
     {
@@ -793,7 +793,7 @@
         {
           "refId": "A",
           "format": "table",
-          "rawSql": "SELECT summary_date, chat_title, provider, model, effort, status, messages_considered, tokens_in, tokens_out, latency_ms, error_class, created_at FROM analytics.ai_summary_runs_v ORDER BY created_at DESC LIMIT 50"
+          "rawSql": "SELECT summary_date, chat_title, provider, model, effort, status, messages_considered, tokens_in, tokens_out, latency_ms, error_class, created_at, cached_tokens, reasoning_tokens, visible_output_tokens, billed_tokens_in, billed_tokens_out, attempts_count, ROUND(shadow_cost_musd::NUMERIC / 1000000.0, 4) AS shadow_usd, ROUND(cash_cost_musd::NUMERIC / 1000000.0, 4) AS cash_usd FROM analytics.ai_summary_runs_v ORDER BY created_at DESC LIMIT 50"
         }
       ],
       "options": {
@@ -818,12 +818,12 @@
       "id": 20,
       "title": "Realtime: updates/s и commands/s (Zabbix)",
       "datasource": {
-        "type": "alexanderzobnin-zabbix-app",
+        "type": "alexanderzobnin-zabbix-datasource",
         "uid": "${DS_ZABBIX}"
       },
       "gridPos": {
         "h": 7,
-        "w": 24,
+        "w": 12,
         "x": 0,
         "y": 64
       },
@@ -831,13 +831,19 @@
         {
           "refId": "A",
           "datasource": {
-            "type": "alexanderzobnin-zabbix-app",
+            "type": "alexanderzobnin-zabbix-datasource",
             "uid": "${DS_ZABBIX}"
           },
-          "group": "/.*/",
-          "host": "/.*/",
-          "item": "/slovobot_updates_total|slovobot_commands_total/",
-          "units": "short"
+          "queryType": "0",
+          "group": {
+            "filter": "/.*/"
+          },
+          "host": {
+            "filter": "/.*/"
+          },
+          "item": {
+            "filter": "/slovobot_updates_total|slovobot_commands_total/"
+          }
         }
       ],
       "fieldConfig": {
@@ -961,6 +967,85 @@
       },
       "fieldConfig": {
         "defaults": {},
+        "overrides": []
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 25,
+      "title": "Realtime inline и guest запросы/s (Zabbix)",
+      "datasource": {
+        "type": "alexanderzobnin-zabbix-datasource",
+        "uid": "${DS_ZABBIX}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 64
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "datasource": {
+            "type": "alexanderzobnin-zabbix-datasource",
+            "uid": "${DS_ZABBIX}"
+          },
+          "queryType": "0",
+          "group": {
+            "filter": "/.*/"
+          },
+          "host": {
+            "filter": "/.*/"
+          },
+          "item": {
+            "filter": "/slovobot_inline_queries_total|slovobot_inline_chosen_total|slovobot_guest_queries_total/"
+          }
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 2,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      }
+    },
+    {
+      "type": "timeseries",
+      "id": 26,
+      "title": "Токены ИИ-саммари по дням (input, cache, visible, reasoning)",
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "${DS_POSTGRES}"
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 24,
+        "x": 0,
+        "y": 87
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "format": "time_series",
+          "rawSql": "SELECT (date_trunc('day', created_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') AS time, COALESCE(SUM(tokens_in), 0)::BIGINT AS tokens_in, COALESCE(SUM(cached_tokens), 0)::BIGINT AS cached_tokens, COALESCE(SUM(visible_output_tokens), 0)::BIGINT AS visible_output_tokens, COALESCE(SUM(reasoning_tokens), 0)::BIGINT AS reasoning_tokens FROM analytics.ai_summary_runs_v WHERE $__timeFilter(created_at) GROUP BY 1 ORDER BY 1"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 50,
+            "lineWidth": 1
+          }
+        },
         "overrides": []
       }
     }
