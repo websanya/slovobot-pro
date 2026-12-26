@@ -2,6 +2,24 @@
 
 Изменения разложены по версиям. Формат опирается на [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), номера версий следуют [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [1.13.0] - 2026-12-26
+
+### Для пользователей
+
+- Появились 20 чатовых достижений, включая секретные. Сводка видна в /me, а в Mini App есть витрина и личное отключение объявлений о своих достижениях.
+- О новых достижениях бот пишет в вечерней сводке (summary), отдельным постом для редких открытий (rare) или молчит (off).
+- В Mini App есть настройки для админов, в ЛС /settings блок прав бота и пресеты автоочистки. В /qsettings добавлены предпросмотр, сброс и смена эмодзи, в /day_settings кнопки.
+- Стикерпак группы создается в один клик из голосования и /qs с автосохранением цитаты, владельцем становится админ. Переименование работает ответом на сообщение.
+- «Табу» на форумах привязан к топику, /words_dict принимает список слов. Для /forget_me есть два шага подтверждения, для возврата после /unreg нужно подтверждение.
+- При выключенном архиве текстов новые слова не попадают в статистику слов.
+
+### Технические изменения
+
+- В [#66](https://github.com/websanya/slovobot-pro/pull/66) вошли expand-миграция `0034_chat_achievements.sql` (`lock_timeout = '5s'`, таблицы `chat_achievements`, `chat_achievement_mutes`, `user_chat_achievement_progress`, колонка `sticker_pack_items.author_user_id`, настройка `chats.achievement_delivery`), каталог из 20 достижений, двухпроходный фоновый бэкфилл, воркер `achievement_dirty`, вывод в `/me` и эндпоинты Mini App `GET /api/v1/chats/{chat_id}/achievements` и `POST /api/v1/chats/{chat_id}/privacy/achievement-mute`.
+- В [#64](https://github.com/websanya/slovobot-pro/pull/64) вошли изоляция ошибок по чатам в `run_tag_votes_expiry_tick`, отказ от записи токенов слов при `archive_texts = FALSE`, фильтрация неявных ответов на корень топика форума в `is_reply`, проверка до 16 кандидатов в играх дня с повтором на транзиентных ошибках и `ScheduledRollOutcome`, проверки `require_module` и `resolve_chat_timezone` в Mini App, двухшаговое подтверждение `/forget_me`, диплинки `?start=cfg_<chat_id>_<section>` и уведомления об отключенных модулях с троттлингом 45 секунд.
+- В [#67](https://github.com/websanya/slovobot-pro/pull/67) вошли `LaunchTab::Admin`, некэшируемая `verify_chat_admin_fresh` на всех изменяющих `/admin/*` эндпоинтах (с выполнением критичных записей, аудита и очистки архива внутри `tokio::spawn`) и `confirm_admin_fresh` на всех изменяющих коллбэках ЛС `/settings`, атомарный `quotes::patch_settings` (сброс сохраняет `active_pack_id` и `scale`), `resolve_new_pack_owners` без тихого фолбэка на `BOT_OWNER_USER_ID`, обработка `CantInitiateConversation`, переименование через `ForceReply` (фильтр `is_topic_message` и TTL 300 секунд), защита от гонки двойного сохранения цитаты и спама приглашениями, привязка `/taboo` к `is_topic_message` с откатом строки при ошибке отправки анонса, фильтрация анонимных админов и каналов из участников «Табу», пакетный `/words_dict` с `FOR NO KEY UPDATE`, защита возврата после `/unreg` (30 секунд для `dg:reg` и `409 opted_out_confirm_required` в `POST /games/reg`) и единая проверка одиночной эмодзи-графемы `is_single_emoji_grapheme`.
+- В [#65](https://github.com/websanya/slovobot-pro/pull/65) в футере EN и RU лендингов зафиксирована атрибуция идеи Константину (`LuckyCoders, DevStorm`).
+
 ## [1.12.2] - 2026-12-25
 
 ### Для пользователей

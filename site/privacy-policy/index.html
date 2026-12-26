@@ -57,18 +57,18 @@
   <main id="main">
     <article class="wrap policy-article">
       <h1>Privacy Policy</h1>
-      <p class="sub-cta">Last updated 2026-12-17 (Slovobot v1.12.2)</p>
+      <p class="sub-cta">Last updated 2026-12-26 (Slovobot v1.13.0)</p>
       <h2>1. Scope and operator</h2>
       <p>This policy covers the hosted Telegram bot <code>@slovobot_pro_bot</code> operated by Alexander Goncharov (<code>websanya</code>). If you run your own self-hosted copy from GitHub, your server operator controls that database.</p>
       <p>Contact the operator directly via <a href="https://t.me/websanya">Telegram</a> for privacy or full data-deletion requests. Use <a href="https://github.com/websanya/slovobot-pro/security">GitHub Security Advisories</a> only for security vulnerability reports.</p>
       <h2>2. What the bot stores</h2>
-      <p>To compute group statistics, word counts, reputation, daily games, and multi-message <code>/q</code> quotes, the bot stores Telegram chat IDs, user IDs, display names/usernames, message metadata, message texts (when archiving is enabled for the group), and Telegram <code>file_id</code> references.</p>
+      <p>To compute group statistics, word counts, reputation, daily games, and multi-message <code>/q</code> quotes, the bot stores Telegram chat IDs, user IDs, display names/usernames, message metadata, message texts (when archiving is enabled for the group), and Telegram <code>file_id</code> references. For chat achievements it stores unlocked achievements, per-chat progress counters, your personal opt-out flag for announcements of your own achievements, and the quote author link in stickerpacks. With text archiving off, new words aren&#x27;t counted in word statistics.</p>
       <p>Media files are not bulk-mirrored to disk. Assets for quote stickers are fetched from Telegram on demand and kept only briefly in bounded cache. GIFs shared in groups feed the server-wide GIF pool (<code>GIF_POOL_SCOPE=global</code>), while stickers stay scoped per chat.</p>
       <h2>3. Third-party processors and what is never stored</h2>
       <p>Phone numbers from shared Telegram contacts and exact GPS coordinates from shared locations are stripped and never written to PostgreSQL. Plain-text messages remain subject to group archiving unless stats-only mode is enabled.</p>
       <p>All bot traffic passes through Telegram Bot API. Daily 21:55 chat summaries and weekly digests are computed strictly locally in PostgreSQL from aggregate counters and top words, without sending chat messages to any external AI or LLM. If the optional <code>/ia</code> command is configured with an OpenAI-compatible API key, only the prompt topic sent to <code>/ia</code> is forwarded to that configured model provider. The bot does not sell data or run ad trackers.</p>
       <h2>4. Your controls inside Telegram</h2>
-      <p>Any chat member can run <code>/forget_me</code> in a group to immediately erase all of their archived message texts in that chat while preserving aggregate counters. User ID and display name records for counters can be removed by contacting the operator.</p>
+      <p>Any chat member can run <code>/forget_me</code> in a group or in a DM with the bot and, after a two-step confirmation, erase all of their archived message texts in that chat. This also resets the quote author link while keeping aggregate counters, already unlocked achievements, progress, and your personal opt-out flag for achievement announcements. User ID and display name records for counters can be removed by contacting the operator.</p>
       <p>Group administrators can run <code>/privacy</code> to switch the chat to stats-only mode (stopping text archiving), wipe archived message texts for the chat on demand, or enable automatic archive redaction if the bot is removed from the group.</p>
       <p>Admins can also control how quickly noisy bot replies disappear via <code>/cleanup</code>.</p>
       <h2>5. Retention, backups, and logs</h2>

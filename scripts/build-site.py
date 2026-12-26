@@ -18,9 +18,9 @@ CARGO_PATH = ROOT / "Cargo.toml"
 CHANGELOG_PATH = ROOT / "CHANGELOG.md"
 MODULES_PATH = SITE_DIR / "modules.json"
 
-VERSION = "1.12.2"
-RELEASE_DATE = "2026-12-25"
-PRIVACY_UPDATED = "2026-12-17"
+VERSION = "1.13.0"
+RELEASE_DATE = "2026-12-26"
+PRIVACY_UPDATED = "2026-12-26"
 FIRST_PUBLISHED = "2026-12-06"
 
 REPO_URL = "https://github.com/websanya/slovobot-pro"
@@ -74,6 +74,7 @@ MODULE_DETAILS = {
                 "Switch `/stat` between overview and Top Members across four time windows.",
                 "Tap the Card button under `/me` to render a dark-glass PNG summary card on demand.",
                 "In a DM with the bot, `/me` aggregates your stats across shared groups.",
+                "`/me` includes an achievements summary. There are 20 chat achievements, secret ones included, announced in `summary` mode (at 21:55) or `rare` mode (epic and legendary only, with a 24-hour pause per chat), and `off` silences them.",
                 "Word counts skip commands, links, and short filler words so `/top` stays readable.",
             ],
             "admin_note": "Admins toggle the Stats module, daily 21:55 chat summaries, and Sunday weekly digests (20:00 chat time) in private `/settings`.",
@@ -100,11 +101,13 @@ MODULE_DETAILS = {
             ),
             "items": [
                 "Five unique member votes (or one admin tap) save any `/q` quote straight into the group's sticker pack.",
+                "Create a pack in one click from the quote vote or `/qs`. If your DM with the bot is not open yet, the bot sends a link so you can tap `/start`, then tap Create, and the pending quote is saved into the pack. The admin who ran the command or tapped Create always owns the new pack.",
+                "Rename a pack with a button and a reply to the bot's message within 300 seconds.",
                 "Supports glass and classic bubbles, Telegram partial quotes in an accent frame, admin badges, and Forum topic pills.",
                 "Renders polls, voice waveforms, video notes, documents, audio tracks, albums, custom emoji, and Twemoji. Shows sticker and GIF previews, available public profile photos when the main avatar is hidden, active Telegram Premium status emoji next to sender names, and color-coded role or member tag badges.",
                 "Switch output with `/q i` (backdrop image), `/q t` (text only), or `/q nr` (no reply header), and check `/qtop` for most-used stickers.",
             ],
-            "admin_note": "Admins preview and switch styles in private `/settings` (or `/qsettings`) and manage group packs with `/qs`, `/qd`, `/qpos`, and `/qpack`.",
+            "admin_note": "Admins preview and switch styles in private `/settings` (or `/qsettings`) and manage group packs with `/qs`, `/qd`, `/qpos`, and `/qpack`. Resetting the quote style keeps the active pack and scale.",
         },
         "daily": {
             "try_now": "Join the chat pool with `/reg` (or tap the Join button), then roll `/human` once a day.",
@@ -114,10 +117,10 @@ MODULE_DETAILS = {
             "items": [
                 "Automatic daily draw runs at 12:00 chat time when enabled and skips groups with fewer than two active players.",
                 "Tracks doubles, hat-tricks, and streaks. Repeat calls on the same day answer quietly without pinging again.",
-                "Browse group leaderboards and records in `/day_stats` by month, year, or all time, and opt out permanently with `/unreg`.",
+                "Browse group leaderboards and records in `/day_stats` by month, year, or all time, and leave with `/unreg`. After that, `/reg` puts you back in the pool right away, while the chat button (a second tap within 30 seconds) and the Mini App ask for confirmation.",
                 "Russian-language groups can also enable the second ironic daily title in `/day_settings`.",
             ],
-            "admin_note": "Admins configure timezone, pool mode, auto-draw hour, stickers, and enabled games in `/day_settings` or private `/settings`.",
+            "admin_note": "Admins configure timezone, pool mode, auto-draw hour, stickers, and enabled games in `/day_settings` or private `/settings`. `/day_settings` has inline buttons, and they will not accidentally overwrite a custom timezone.",
         },
         "challenges": {
             "try_now": "Check who holds the crown with `/toxic`, or start a profanity-free streak with `/nomat`.",
@@ -130,6 +133,7 @@ MODULE_DETAILS = {
                 "`/nomat` separates active streaks from chat records and includes one-tap Start and Leave buttons.",
                 "`/words_top` ranks slang, profanity, toxic, and chat top-word usage (with admin-editable `/words_dict`), while `/taboo` runs timed no-banned-words rounds without resetting `/nomat`.",
                 "The profanity filter checks new messages and edits against Russian morphology, transliteration, masks, and split words; admins can undo false resets within 48 hours via `/pardon`.",
+                "On forums a `/taboo` round stays in its own topic, and anonymous admins or channels are not added as players. Admins can add or remove a whole list of words at once with `/words_dict`.",
             ],
             "admin_note": "Admins toggle hardcore checking with `/nofuck_hardcore` and pardon false hits with `/pardon`.",
         },
@@ -149,16 +153,17 @@ MODULE_DETAILS = {
         "miniapp": {
             "try_now": "Run `/app` in any group to open the 5-tab Mini App (Home, Stats, Play, Quotes, More) directly over the chat.",
             "body": (
-                "A Telegram Mini App embedded inside the same Rust binary: daily Guess the Quote and group games, period stats, reputation, "
-                "Gold Pool quote search, privacy controls, and admin settings in one interface."
+                "A Telegram Mini App embedded inside the same Rust binary. It brings daily Guess the Quote and group games, period stats, reputation, "
+                "Gold Pool quote search, privacy controls, and admin settings into one interface."
             ),
             "items": [
-                "Five tabs (Home, Stats, Play, Quotes, More) bring stats, reputation, daily games, `/nomat`, quote search, `/privacy`, and `/admin/settings` into one native HUD.",
+                "Five tabs (Home, Stats, Play, Quotes, More) bring stats, reputation, daily games, `/nomat`, quote search, `/privacy`, and the admin settings section into one native HUD.",
+                "The Achievements subtab shows chat achievements and lets each member turn off announcements of their own achievements.",
                 "Daily 5-quote rounds use the same deterministic seed for every member, with speed bonus, streaks, 50/50 hints, and anti-copy QuotLy glass cards.",
                 "Party mode adds unlimited 3-life runs with Gold Pool (stickerpack quotes, available even with `archive_texts = FALSE`), Fresh, and Archaeology filters.",
-                "Privacy stays fail-closed: `initData` HMAC verification, live `getChatMember` checks, `/quiz_off` opt-out, and instant `/forget_me` scrubbing (including quote sticker contexts).",
+                "Privacy stays fail-closed: `initData` HMAC verification, live `getChatMember` checks, `/quiz_off` opt-out, and `/forget_me` scrubbing after a two-step confirmation (including quote sticker contexts).",
             ],
-            "admin_note": "`/app` lives in the Core module and respects per-module toggles; admins can manage chat settings directly inside the Mini App or in private `/settings`.",
+            "admin_note": "`/app` lives in the Core module and respects per-module toggles. The admin section covers bot rights, modules, auto-cleanup, privacy, daily games, quote style, custom reputation words and emoji, slang and toxic dictionaries, and a confirmed archive purge. Admin rights are rechecked on every change.",
         },
         "core": {
             "try_now": "Open `/help` for the module menu with quick-launch buttons, `/app` for the Mini App, `/settings` for private admin controls, or `/privacy` for data rules.",
@@ -170,9 +175,9 @@ MODULE_DETAILS = {
                 "Universal DB-backed auto-cleanup removes untouched group bot replies after 7 minutes and their trigger commands 20 seconds later. Any reaction, reply, or content button tap cancels deletion.",
                 "Private `/settings` and `/app` use Bot API 10.2 user-only ephemeral replies (with safe fallback) and a one-shot Share-to-Chat button for private responses.",
                 "Daily 21:55 chat summaries (computed locally from PostgreSQL without external LLMs) and Sunday 20:00 weekly digests keep active groups recapped without noise.",
-                "Any member can wipe all of their archived message texts in a chat (or pick a chat in DM) with `/forget_me` while keeping aggregate counters intact.",
+                "Any member can wipe all of their archived message texts in a chat (or pick a chat in DM) with `/forget_me` after a two-step confirmation, keeping aggregate counters intact. With text archiving off, new words are not counted in word statistics.",
             ],
-            "admin_note": "Admins configure modules, privacy, auto-cleanup, daily summaries, home topic, digests, and cooldowns from private `/settings` or the Mini App.",
+            "admin_note": "Admins configure modules, privacy, auto-cleanup, daily summaries, home topic, digests, and cooldowns from private `/settings` or the Mini App. Settings show the bot's rights and cleanup presets.",
         },
     },
     "ru": {
@@ -186,6 +191,7 @@ MODULE_DETAILS = {
                 "В `/stat` одним нажатием переключаются периоды и вкладка «Топ участников».",
                 "Кнопка «Карточка» под `/me` рисует компактную PNG-карточку вашей статистики с аватаркой.",
                 "В личке с ботом команда `/me` собирает сводку по всем общим чатам.",
+                "`/me` показывает сводку по достижениям. Всего их 20, включая секретные, объявления идут в режиме `summary` (в 21:55) или `rare` (только эпические и легендарные, пауза 24 часа на чат), а `off` их отключает.",
                 "Словарь пропускает команды, ссылки и служебные слова, поэтому `/top` остается живым.",
             ],
             "admin_note": "Админы включают или выключают модуль, ежедневные итоги дня в 21:55 и воскресный дайджест чата (20:00) в приватной панели `/settings`.",
@@ -212,11 +218,13 @@ MODULE_DETAILS = {
             ),
             "items": [
                 "Пять голосов участников (или один клик админа) добавляют цитату прямо в стикерпак группы.",
+                "Пак создается в один клик из голосования за цитату или из `/qs`. Если ЛС с ботом еще закрыты, бот пришлет ссылку, нажмите `/start`, затем кнопку создания, и ожидающая цитата сохранится в пак. Владельцем нового пака всегда становится админ, вызвавший команду или нажавший кнопку создания.",
+                "Пак переименовывается по кнопке и ответу на сообщение бота в течение 300 секунд.",
                 "Поддерживает стили glass и classic, частичное цитирование Telegram в акцентной рамке, роли админов и темы форумов.",
                 "Рисует опросы, голосовые с волной, видеокружки, документы, аудио, альбомы, кастомные эмодзи и Twemoji. Показывает превью стикеров и GIF, доступные публичные фото профиля при скрытой аватарке, эмодзи-статусы Telegram Premium рядом с именем и цветные плашки ролей и тегов.",
                 "Флаги `/q i` (фон), `/q t` (только текст) и `/q nr` (без ответа), а `/qtop` показывает топ стикеров и паков по названиям.",
             ],
-            "admin_note": "Админы меняют стиль с живым превью в `/settings` (или `/qsettings`) и ведут паки через `/qs`, `/qd`, `/qpos` и `/qpack`.",
+            "admin_note": "Админы меняют стиль с живым превью в `/settings` (или `/qsettings`) и ведут паки через `/qs`, `/qd`, `/qpos` и `/qpack`. Сброс оформления цитат сохраняет активный пак и масштаб.",
         },
         "daily": {
             "try_now": "Вступите в пул кнопкой «Участвовать» (или `/reg`) и запускайте `/human` или `/pidor` раз в сутки.",
@@ -228,9 +236,9 @@ MODULE_DETAILS = {
                 "Авторозыгрыш сам запускается в 12:00 по времени чата и тихо пропускает чаты, где меньше двух участников.",
                 "Повторный вызов в тот же день отвечает спокойно без лишнего пинга, а дубли, серии и «Комбо дня» отмечаются отдельными стикерами.",
                 "Единая команда `/day_stats` переключает игры, периоды (Месяц, Год, Все время, Рекорды) и дает кнопки «Участвовать» и «Выйти».",
-                "Выйти из списка можно в любой момент кнопкой или через `/unreg`.",
+                "Выйти из списка можно в любой момент кнопкой или через `/unreg`. После `/unreg` команда `/reg` возвращает в пул сразу, а кнопка в чате (второе нажатие за 30 секунд) и Mini App просят подтверждение.",
             ],
-            "admin_note": "Админы настраивают часовой пояс, режим пула, час авторозыгрыша, стикеры и состав игр в `/day_settings` или в `/settings`.",
+            "admin_note": "Админы настраивают часовой пояс, режим пула, час авторозыгрыша, стикеры и состав игр в `/day_settings` или в `/settings`. В `/day_settings` есть inline-кнопки, нестандартный пояс они случайно не перезапишут.",
         },
         "challenges": {
             "try_now": "Проверьте обладателя короны через `/toxic` или начните серию «Без мата» командой `/nomat`.",
@@ -243,6 +251,7 @@ MODULE_DETAILS = {
                 "`/nomat` разделяет текущие активные серии и рекорды чата и дает кнопки «Начать серию» и «Выйти».",
                 "`/words_top` строит рейтинги по сленгу, мату, токсику и топ-словам (словари дополняются через `/words_dict`), а `/taboo` запускает раунд на время без запрещенных слов.",
                 "Антимат проверяет новые посты и правки по русской морфологии, транслиту, маскам и словам через пробел, а ошибочный сброс админ снимает через `/pardon` за 48 часов.",
+                "На форуме раунд `/taboo` привязан к своему топику, а анонимные админы и каналы не попадают в участники. Админы могут добавлять и удалять слова списком через `/words_dict`.",
             ],
             "admin_note": "Админы включают хардкор-режим через `/nofuck_hardcore` и отменяют ложный сброс через `/pardon`.",
         },
@@ -262,16 +271,17 @@ MODULE_DETAILS = {
         "miniapp": {
             "try_now": "Отправьте `/app` в группе, чтобы открыть 5-вкладочный Mini App (Сегодня, Статистика, Игры, Цитаты, Еще) прямо поверх чата.",
             "body": (
-                "Telegram Mini App внутри того же Rust-бинаря: сводка дня, статистика и репутация, викторина «Угадай цитату» и ежедневные игры, "
+                "Telegram Mini App внутри того же Rust-бинаря объединяет сводку дня, статистику и репутацию, викторину «Угадай цитату» и ежедневные игры, "
                 "поиск по Золотому фонду цитат, приватность и настройки админа в одном интерфейсе."
             ),
             "items": [
-                "Пять вкладок («Сегодня», «Статистика», «Игры», «Цитаты», «Еще») собирают статистику, репутацию, `/nomat`, игры дня, цитаты, `/privacy` и `/admin/settings` в одном нативном HUD.",
+                "Пять вкладок («Сегодня», «Статистика», «Игры», «Цитаты», «Еще») собирают статистику, репутацию, `/nomat`, игры дня, цитаты, `/privacy` и раздел настроек администратора в одном нативном HUD.",
+                "Подвкладка «Достижения» показывает чатовые достижения и позволяет каждому отключить объявления о своих достижениях.",
                 "«Цитата дня» дает 5 общих вопросов на весь чат, бонусы за скорость и серии, подсказку 50/50 и карточки QuotLy без имени автора.",
                 "Режим Пати работает на 3 жизни с фильтрами «Золотой фонд» (стикерпаки работают даже при выключенном архиве текстов), «Свежак» и «Археология».",
-                "Доступ fail-closed: проверка `initData` по HMAC-SHA256, живой `getChatMember`, личный отказ `/quiz_off` и мгновенная очистка по `/forget_me` (включая контекст цитат).",
+                "Доступ fail-closed: проверка `initData` по HMAC-SHA256, живой `getChatMember`, личный отказ `/quiz_off` и очистка по `/forget_me` после подтверждения в два шага (включая контекст цитат).",
             ],
-            "admin_note": "Команда `/app` перенесена в базовый модуль и учитывает включенные модули чата; админы могут менять настройки прямо в Mini App или в `/settings`.",
+            "admin_note": "Команда `/app` входит в базовый модуль и учитывает включенные модули чата. В админ-разделе есть права бота, модули, автоочистка, приватность, игры дня, оформление цитат, свои слова и эмодзи репутации, словари сленга и токсика и очистка архива с подтверждением. Права администратора проверяются заново при каждом изменении.",
         },
         "core": {
             "try_now": "Откройте `/help` для выбора модуля с кнопками запуска, `/app` для Mini App, `/settings` для настроек в личке или `/privacy` для проверки архива.",
@@ -283,9 +293,9 @@ MODULE_DETAILS = {
                 "Универсальное автоудаление убирает любые сообщения бота в группе через 7 минут без взаимодействия, а вызвавшую их команду через 20 секунд после этого. Реакция, ответ или нажатие кнопки контента отменяют удаление.",
                 "Приватные ответы (`/app`, `/settings`) используют Bot API 10.2 ephemeral-сообщения (с безопасным фолбэком) и одноразовую кнопку «Поделиться в чат».",
                 "Ежедневное саммари чата в 21:55 (считается локально по PostgreSQL без внешних LLM) и воскресный дайджест в 20:00 подводят итоги только по активным чатам.",
-                "Любой участник стирает тексты своих сообщений командой `/forget_me` в группе или через выбор чата в личке, не ломая общую статистику.",
+                "Любой участник стирает тексты своих сообщений командой `/forget_me` в группе или через выбор чата в личке после подтверждения в два шага, не ломая общую статистику. При выключенном архиве текстов новые слова не попадают в статистику слов.",
             ],
-            "admin_note": "Админы управляют модулями, приватностью, автоочисткой, саммари в 21:55, темой форума, дайджестом и кулдаунами через `/settings` или Mini App.",
+            "admin_note": "Админы управляют модулями, приватностью, автоочисткой, саммари в 21:55, темой форума, дайджестом и кулдаунами через `/settings` или Mini App. В настройках видны права бота и пресеты очистки.",
         },
     },
 }
@@ -293,7 +303,7 @@ MODULE_DETAILS = {
 COMMAND_DESCRIPTIONS = {
     "en": {
         "stat": "Group activity summary with period tabs (Today, 7d, 30d, All time) and Top Members.",
-        "me": "Your personal stats in this group (with a PNG card button), or across shared groups in DM.",
+        "me": "Your personal stats in this group (with a PNG card button) or across shared groups in DM, plus an achievements summary.",
         "top": "Top 20 frequent words in the group with period tabs (or your personal lexicon in DM).",
         "mat": "Group profanity leaderboard by share, count, or cleanest speaker (`/mat me`, `/mat quiz`).",
         "rating": "Group reputation leaderboard.",
@@ -303,24 +313,24 @@ COMMAND_DESCRIPTIONS = {
         "untag": "Remove a member tag (instant for admins, or vote for members).",
         "q": "Render a quote WebP sticker with a Save-to-Pack voting button.",
         "qtop": "Most-sent stickers and packs in the chat over 7 days, 30 days, or all time.",
-        "qsettings": "Configure quote bubble style, backdrop, partial quote, reply, and media options.",
+        "qsettings": "Configure quote style, backdrop, partial quote, reply, and media, with preview, emoji, and reset buttons.",
         "qs": "Save a sticker, photo, or quote into the group sticker pack.",
         "qd": "Remove a sticker from the group sticker pack.",
         "qpos": "Move a sticker to a specific position inside the pack.",
-        "qpack": "List, create, rename, switch, link, or import group sticker packs.",
+        "qpack": "List, create, rename (by button and reply), switch, link, or import group sticker packs.",
         "pidor": "Optional Russian-language daily draw (disabled in English reference).",
         "human": "Run the daily Human of the Day draw (once per chat calendar day).",
         "reg": "Join the chat's daily games participant pool.",
-        "unreg": "Opt out permanently from the chat's daily games pool.",
+        "unreg": "Leave the chat's daily games pool (`/reg` brings you back right away, buttons ask for confirmation).",
         "day_stats": "Unified daily games leaderboard, records, game switcher, and Join/Leave buttons.",
-        "day_settings": "Configure daily games timezone, pool mode, auto-draw hour, and stickers.",
+        "day_settings": "View daily games settings; admins can change timezone, pool mode, auto-draw hour, and stickers with inline buttons.",
         "toxic": "Show who holds the Toxic crown, how long they have held it, and the Hall of Fame.",
         "nomat": "Start or check your profanity-free streak, active list, and chat records.",
         "nofuck_hardcore": "Toggle hardcore checking for edits of older messages.",
         "pardon": "Undo a false profanity reset within 48 hours.",
         "words_top": "View chat rankings by word category (slang, profanity, toxic, top words).",
-        "words_dict": "View or edit custom slang and toxic word lists for the chat.",
-        "taboo": "Start a timed no-banned-words challenge round for the chat.",
+        "words_dict": "View slang and toxic word lists; admins can add or remove words, including in batches.",
+        "taboo": "Start a timed no-banned-words round (bound to its own topic on forums).",
         "anek": "Fetch a Russian joke from anekdot.ru by category, year, or search.",
         "ia": "Generate a joke with an optional OpenAI-compatible API.",
         "gif": "Send an approved GIF from the shared server pool (`/gif new` for unrated voting).",
@@ -330,7 +340,7 @@ COMMAND_DESCRIPTIONS = {
         "help": "Open the interactive module menu with quick-launch buttons.",
         "settings": "Open the private DM admin settings panel for this group.",
         "privacy": "Inspect or change text archiving, stats-only mode, and wipe-on-leave.",
-        "forget_me": "Erase all of your archived message texts in the current chat (or pick a chat in DM).",
+        "forget_me": "Erase your archived message texts in the current chat (or pick a chat in DM) after a two-step confirmation.",
         "cooldown": "Inspect or configure per-chat, per-command, and per-user rate limits.",
         "cleanup": "Inspect or configure the auto-delete timer for noisy bot replies.",
         "del": "Delete a bot reply in the chat (reply to it or remove your latest bot reply).",
@@ -343,7 +353,7 @@ COMMAND_DESCRIPTIONS = {
     },
     "ru": {
         "stat": "Сводка активности группы с вкладками периодов и «Топом участников».",
-        "me": "Ваш личный вклад в группе с кнопкой PNG-карточки (или общая сводка в личке).",
+        "me": "Ваш личный вклад в группе с кнопкой PNG-карточки (или общая сводка в личке) и сводка по достижениям.",
         "top": "20 частых слов группы с вкладками периодов (или ваш личный словарь в личке).",
         "mat": "Рейтинг матершинников группы по доле, количеству и чистоте речи (`/mat me`, `/mat quiz`).",
         "rating": "Таблица лидеров репутации группы.",
@@ -353,24 +363,24 @@ COMMAND_DESCRIPTIONS = {
         "untag": "Снять тег участника (сразу для админа или голосованием для участников).",
         "q": "Стикер из цитаты с кнопкой голосования «В пак».",
         "qtop": "Самые частые стикеры и паки группы за 7 дней, 30 дней или все время.",
-        "qsettings": "Настройки стиля цитат, фона, частичной цитаты, ответа и медиа.",
+        "qsettings": "Настройки стиля цитат, фона, частичной цитаты, ответа и медиа с кнопками предпросмотра, эмодзи и сброса.",
         "qs": "Сохранить стикер, фото или цитату в стикерпак группы.",
         "qd": "Удалить стикер из стикерпака группы.",
         "qpos": "Переместить стикер на выбранную позицию в паке.",
-        "qpack": "Список, создание, переименование, привязка и импорт паков чата.",
+        "qpack": "Список, создание, переименование (кнопкой и ответом), переключение, привязка и импорт паков чата.",
         "pidor": "Ежедневный розыгрыш «Пидор дня» (раз в сутки по поясу чата).",
         "human": "Ежедневный розыгрыш «Человек дня» (раз в сутки по поясу чата).",
         "reg": "Вступить в пул участников ежедневных розыгрышей.",
-        "unreg": "Выйти из пула ежедневных розыгрышей.",
+        "unreg": "Выйти из пула ежедневных розыгрышей (`/reg` возвращает сразу, кнопки просят подтверждение).",
         "day_stats": "Единая статистика игр дня, рекорды, переключатель игр и кнопки входа/выхода.",
-        "day_settings": "Посмотреть или настроить пояс, режим пула, авторозыгрыш и стикеры.",
+        "day_settings": "Посмотреть настройки игр дня; админы могут менять пояс, режим пула, авторозыгрыш и стикеры кнопками.",
         "toxic": "Показать текущего «Токсика», время удержания короны и Зал славы.",
         "nomat": "Запустить или проверить серию «Без мата», активных участников и рекорды.",
         "nofuck_hardcore": "Переключить хардкор-проверку правок старых сообщений.",
         "pardon": "Отменить ошибочный сброс серии «Без мата» в течение 48 часов.",
         "words_top": "Рейтинги участников по категориям слов (сленг, мат, токсик, топ чата).",
-        "words_dict": "Просмотр и редактирование словарей сленга и токсика для чата.",
-        "taboo": "Запустить игру на время «Табу» (продержаться без выбранных слов).",
+        "words_dict": "Посмотреть словари сленга и токсика; админы могут добавлять и удалять слова, в том числе списком.",
+        "taboo": "Запустить игру на время «Табу» без выбранных слов (на форуме в своем топике).",
         "anek": "Случайный анекдот с anekdot.ru по категории, году или поиску.",
         "ia": "Анекдот от нейросети (если настроен OpenAI-совместимый API).",
         "gif": "Отправить гифку из общего пула сервера (`/gif new` для оценки новых).",
@@ -380,7 +390,7 @@ COMMAND_DESCRIPTIONS = {
         "help": "Открыть интерактивное меню модулей с кнопками быстрого запуска.",
         "settings": "Открыть приватную панель настроек группы в личке с ботом.",
         "privacy": "Посмотреть или изменить режим архива, только статистику и очистку при выходе.",
-        "forget_me": "Стереть все ваши сохраненные тексты в текущем чате (или выбрать чат в личке).",
+        "forget_me": "Стереть свои сохраненные тексты в текущем чате (или выбрать чат в личке) с подтверждением в два шага.",
         "cooldown": "Посмотреть или задать кулдауны на чат, команду или участника.",
         "cleanup": "Посмотреть или задать таймер автоудаления шумных сообщений бота.",
         "del": "Удалить ответ бота в чате (в ответ на сообщение бота или последний ваш ответ).",
@@ -560,11 +570,11 @@ CONTENT = {
             ),
             (
                 "Can a member erase their own archived messages?",
-                "Yes. Running `/forget_me` inside a group immediately wipes that member's archived message texts in that chat while keeping overall counters intact. Admins can also enable stats-only mode in `/privacy`.",
+                "Yes. Running `/forget_me` in a group or in a DM with the bot erases that member's archived message texts in that chat after a two-step confirmation, while keeping overall counters intact. Admins can also enable stats-only mode in `/privacy`.",
             ),
             (
                 "How do daily draws avoid spam and spoilers?",
-                "Each game rolls at most once per calendar day in the group's timezone, animates suspense inside a single edited message, replies quietly without pinging on repeat calls, and respects permanent `/unreg` opt-outs.",
+                "Each game rolls at most once per calendar day in the group's timezone, animates suspense inside a single edited message, replies quietly without pinging on repeat calls, and respects persistent `/unreg` opt-outs.",
             ),
             (
                 "Can I run Slovobot on my own server?",
@@ -750,7 +760,7 @@ CONTENT = {
             ),
             (
                 "Может ли участник стереть свои сохраненные тексты?",
-                "Да. Команда `/forget_me` в группе сразу стирает все сохраненные тексты этого участника в текущем чате, не ломая общие счетчики. Админ также может включить режим только статистики в `/privacy`.",
+                "Да. Команда `/forget_me` в группе или в ЛС с ботом после подтверждения в два шага стирает все сохраненные тексты этого участника в нужном чате, не ломая общие счетчики. Админ также может включить режим только статистики в `/privacy`.",
             ),
             (
                 "Как `/pidor` и `/human` защищены от спама и спойлеров?",
@@ -808,7 +818,7 @@ PRIVACY_CONTENT = {
             (
                 "2. What the bot stores",
                 [
-                    "To compute group statistics, word counts, reputation, daily games, and multi-message `/q` quotes, the bot stores Telegram chat IDs, user IDs, display names/usernames, message metadata, message texts (when archiving is enabled for the group), and Telegram `file_id` references.",
+                    "To compute group statistics, word counts, reputation, daily games, and multi-message `/q` quotes, the bot stores Telegram chat IDs, user IDs, display names/usernames, message metadata, message texts (when archiving is enabled for the group), and Telegram `file_id` references. For chat achievements it stores unlocked achievements, per-chat progress counters, your personal opt-out flag for announcements of your own achievements, and the quote author link in stickerpacks. With text archiving off, new words aren't counted in word statistics.",
                     "Media files are not bulk-mirrored to disk. Assets for quote stickers are fetched from Telegram on demand and kept only briefly in bounded cache. GIFs shared in groups feed the server-wide GIF pool (`GIF_POOL_SCOPE=global`), while stickers stay scoped per chat.",
                 ],
             ),
@@ -822,7 +832,7 @@ PRIVACY_CONTENT = {
             (
                 "4. Your controls inside Telegram",
                 [
-                    "Any chat member can run `/forget_me` in a group to immediately erase all of their archived message texts in that chat while preserving aggregate counters. User ID and display name records for counters can be removed by contacting the operator.",
+                    "Any chat member can run `/forget_me` in a group or in a DM with the bot and, after a two-step confirmation, erase all of their archived message texts in that chat. This also resets the quote author link while keeping aggregate counters, already unlocked achievements, progress, and your personal opt-out flag for achievement announcements. User ID and display name records for counters can be removed by contacting the operator.",
                     "Group administrators can run `/privacy` to switch the chat to stats-only mode (stopping text archiving), wipe archived message texts for the chat on demand, or enable automatic archive redaction if the bot is removed from the group.",
                     "Admins can also control how quickly noisy bot replies disappear via `/cleanup`.",
                 ],
@@ -867,7 +877,7 @@ PRIVACY_CONTENT = {
             (
                 "2. Какие данные бот хранит",
                 [
-                    "Для работы статистики, топа слов, репутации, игр дня и цитат `/q` бот сохраняет идентификаторы чата и пользователей Telegram, отображаемые имена и юзернеймы, метаданные сообщений, тексты сообщений (если в группе включен архив) и идентификаторы `file_id` в Telegram.",
+                    "Для работы статистики, топа слов, репутации, игр дня и цитат `/q` бот сохраняет идентификаторы чата и пользователей Telegram, отображаемые имена и юзернеймы, метаданные сообщений, тексты сообщений (если в группе включен архив) и идентификаторы `file_id` в Telegram. Для чатовых достижений бот хранит открытые достижения, счетчики прогресса по чату, личный флаг отключения объявлений о своих достижениях и привязку автора цитаты в стикерпаке. При выключенном архиве текстов новые слова не попадают в статистику слов.",
                     "Медиафайлы целиком на диск не скачиваются. Картинки для цитат подтягиваются из Telegram по запросу и лежат только в ограниченном кэше. Гифки из групп пополняют общий серверный пул (`GIF_POOL_SCOPE=global`), а стикеры остаются привязанными к конкретному чату.",
                 ],
             ),
@@ -881,7 +891,7 @@ PRIVACY_CONTENT = {
             (
                 "4. Управление данными прямо в Telegram",
                 [
-                    "Любой участник может выполнить `/forget_me` в группе и сразу стереть все свои сохраненные тексты в этом чате, сохранив общие счетчики. Полное удаление записи `user_id` и отображаемого имени выполняется по запросу оператору.",
+                    "Любой участник может выполнить `/forget_me` в группе или в ЛС с ботом и после подтверждения в два шага стереть все свои сохраненные тексты в этом чате. При этом сбрасывается привязка автора цитаты, но сохраняются общие счетчики, уже открытые достижения, прогресс и личный флаг отключения объявлений о достижениях. Полное удаление записи `user_id` и отображаемого имени выполняется по запросу оператору.",
                     "Администратор чата может через `/privacy` перевести группу в режим только статистики (без сохранения текстов), очистить архив текстов по запросу или включить автоматическую очистку архива при удалении бота из группы.",
                     "Время жизни шумных служебных сообщений бота в чате регулируется командой `/cleanup`.",
                 ],
@@ -1645,6 +1655,8 @@ Slovobot (`websanya/slovobot-pro`, Telegram handle `@slovobot_pro_bot`) is an in
 - Group statistics and multi-message `/q N` quotes require Group Privacy disabled in BotFather or administrator rights in the group.
 - Contact phone numbers and exact GPS coordinates are never stored; `/forget_me` erases a member's archived texts per chat, `/privacy` controls archiving, and `/cleanup` sets the auto-delete timer for noisy bot replies (45 seconds by default).
 - In-chat replies and profanity morphology of the hosted bot are in Russian; no web dashboard, no cross-chat tracking, and no paid tiers.
+- There are 20 chat achievements, visible in `/me` and in the Mini App showcase. Announcement modes are `summary`, `rare`, and `off`.
+- The native Mini App interface includes a quote quiz, stats, Gold Pool quote search, privacy controls, and admin settings.
 
 ## Documentation and pages
 
