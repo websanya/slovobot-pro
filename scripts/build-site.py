@@ -18,8 +18,8 @@ CARGO_PATH = ROOT / "Cargo.toml"
 CHANGELOG_PATH = ROOT / "CHANGELOG.md"
 MODULES_PATH = SITE_DIR / "modules.json"
 
-VERSION = "1.13.0"
-RELEASE_DATE = "2026-12-26"
+VERSION = "1.14.0"
+RELEASE_DATE = "2026-12-27"
 PRIVACY_UPDATED = "2026-12-26"
 FIRST_PUBLISHED = "2026-12-06"
 
@@ -808,7 +808,7 @@ PRIVACY_CONTENT = {
         "theme_label_light": "Switch to light theme",
         "back_home": "Back to Slovobot",
         "h1": "Privacy Policy",
-        "updated": f"Last updated {PRIVACY_UPDATED} (Slovobot v{VERSION})",
+        "updated": f"Last updated {PRIVACY_UPDATED}",
         "sections": [
             (
                 "1. Scope and operator",
@@ -867,7 +867,7 @@ PRIVACY_CONTENT = {
         "theme_label_light": "Включить светлую тему",
         "back_home": "На главную Словобот",
         "h1": "Политика приватности",
-        "updated": f"Обновлено {PRIVACY_UPDATED} (Словобот v{VERSION})",
+        "updated": f"Обновлено {PRIVACY_UPDATED}",
         "sections": [
             (
                 "1. Область действия и оператор",

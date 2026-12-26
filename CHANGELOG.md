@@ -2,6 +2,24 @@
 
 Изменения разложены по версиям. Формат опирается на [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), номера версий следуют [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [1.14.0] - 2026-12-27
+
+### Для пользователей
+
+- Расширенный inline-режим для любых чатов (поиск опубликованных гифок, стикеров и анекдотов, быстрые цитаты и личные стикеры QuotLy через личку с ботом).
+- Модерация общего inline-каталога через список доверенных чатов (по умолчанию публикация открыта только владельцу бота, владелец может отозвать медиа из лички).
+- Настраиваемая отправка личной карточки статистики и достижений из Mini App (по умолчанию без названия чата, частых слов и ссылки на чат).
+- Опциональные короткие ремарки Словобота к историям вечернего ИИ-саммари (включаются администратором отдельно для чата).
+- Возобновляемый фоновый пересчет достижений после перезапусков и миграций групп без пропуска чатов.
+
+### Технические изменения
+
+- В [#69](https://github.com/websanya/slovobot-pro/pull/69) (часть [#62](https://github.com/websanya/slovobot-pro/issues/62)) вошли expand-миграция `0035_summary_remarks_and_tokens.sql`, флаг `chats.daily_summary_remarks_enabled`, двухфазный UTF-16 бюджет ремарок к историям вечернего саммари и учет `cached_tokens`, `reasoning_tokens`, `visible_output_tokens`, `billed_tokens_in`, `billed_tokens_out`, `attempts_count`, `shadow_cost_musd`, `cash_cost_musd` в `analytics.ai_summary_runs_v`.
+- В [#70](https://github.com/websanya/slovobot-pro/pull/70) (часть [#61](https://github.com/websanya/slovobot-pro/issues/61)) вошли expand-миграция `0036_inline_public_media.sql`, явная публикация и отзыв `/gif pub|unpub` и `/sticker pub|unpub` с изоляцией Золотого фонда, выдача `CachedGif`, `CachedMpeg4Gif` и `CachedSticker`, HMAC-пагинация `next_offset`, лимитер на пользователя, сборка личных QuotLy-стикеров в ЛС, маршрут callback по `inline_message_id` и доставка `guest_message` и opt-in `chosen_inline_result` через webhook.
+- В [#71](https://github.com/websanya/slovobot-pro/pull/71) (закрывает [#68](https://github.com/websanya/slovobot-pro/issues/68)) сделан возобновляемый бэкфилл достижений `v1.14.0-mvp20-resumable` с фенсингом прогресса через `pg_locks`, проверкой удаления чата, догоном по `chat_migrations` и подавлением ретро-уведомлений.
+- В [#72](https://github.com/websanya/slovobot-pro/pull/72) (часть [#61](https://github.com/websanya/slovobot-pro/issues/61)) добавлены fail-closed список `telegram.inline_publish_chat_ids` (`TELEGRAM_INLINE_PUBLISH_CHAT_IDS`, сброс через `none`, наследование по `chat_migrations`), нативный `<dialog>` отправки карточки `/me` и достижений в Mini App через `savePreparedInlineMessage` и `Telegram.WebApp.shareMessage` (`8.0+`), JPEG-рендер от 0 до 4 плиток с LRU-кешем на 64 МиБ (`axum::body::Bytes`), откат в `InlineQueryResultArticle` и лимит 6 запросов в минуту на пользователя.
+- В [#73](https://github.com/websanya/slovobot-pro/pull/73) обновлены продуктовый дашборд Grafana (`grafana-slovobot-product-dashboard.json`, панели 19, 20, 25, 26 и `DS_ZABBIX`), документация мониторинга, руководства пользователя и администратора, `README.md` и лендинг.
+
 ## [1.13.0] - 2026-12-26
 
 ### Для пользователей

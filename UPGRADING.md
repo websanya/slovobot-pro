@@ -5,8 +5,16 @@
 ## Общий порядок обновления
 
 1. Перед любым обновлением снимите логический дамп PostgreSQL (`./deploy/backup-postgres.sh`). В штатном пайплайне `deploy.yml` это делается автоматически до запуска нового контейнера.
-2. Миграции БД (`migrations/0001..0034`) применяются автоматически при старте бота и идут только вперед по принципу expand/contract.
+2. Миграции БД (`migrations/0001..0036`) применяются автоматически при старте бота и идут только вперед по принципу expand/contract.
 3. Откат выполняется только на уровне бинарного образа и `compose.prod.yml` с проверкой `/readyz` (для целей `>= v1.10.0`, после миграции `0029`). Вручную удалять строки из `_sqlx_migrations` не нужно (мигратор запускается с `ignore_missing = true`).
+
+## Обновление до `v1.14.0`
+
+- Аддитивные expand-миграции `0035_summary_remarks_and_tokens.sql` и `0036_inline_public_media.sql` (`lock_timeout = '5s'`). Откат бинарного образа на `v1.13.0` совместим (`ignore_missing = true`, удалять строки из `_sqlx_migrations` не нужно). Поскольку в `config.toml` включен `deny_unknown_fields`, перед откатом на `v1.13.0` уберите новые ключи `inline_publish_chat_ids` и `inline_feedback_enabled` из файла (переменные окружения `v1.13.0` проигнорирует сам). Существующие записи `media_pool` остаются `inline_public = FALSE`; чтобы они появились в общем inline-каталоге, опубликуйте их через `/gif pub` или `/sticker pub`.
+- Возобновляемый фоновый бэкфилл достижений (`v1.14.0-mvp20-resumable`) запускается автоматически без ретро-уведомлений.
+- Fail-closed список `inline_publish_chat_ids` (`TELEGRAM_INLINE_PUBLISH_CHAT_IDS`, пустая переменная среды сохраняет TOML, `none` сбрасывает список в пользу владельца). `BOT_OWNER_USER_ID` сохраняет право публикации и отзыва из лички; если оба параметра не заданы, публикация в общий inline-каталог закрыта для всех.
+- Для отправки JPEG-карточек `/me` из Mini App нужен публичный HTTPS-адрес `WEBAPP_PUBLIC_URL` (если он не задан, отправка автоматически откатывается в `InlineQueryResultArticle`).
+- Пользователям Grafana переимпортировать `deploy/monitoring/grafana-slovobot-product-dashboard.json` (выбрать датасорс `DS_ZABBIX`, обновлены панели 19, 20, 25 и 26). Пользователям Zabbix дополнительно добавить dependent items для `slovobot_inline_queries_total`, `slovobot_inline_chosen_total`, `slovobot_guest_queries_total` и `slovobot_bot_capabilities_info`. Чтобы `slovobot_inline_chosen_total` не оставался на нуле, включите `telegram.inline_feedback_enabled` (`TELEGRAM_INLINE_FEEDBACK_ENABLED=true`) и активируйте `/setinlinefeedback` в `@BotFather` (или через метод Bot API 10.5 `setMySettings`).
 
 ## Обновление до `v1.13.0`
 
