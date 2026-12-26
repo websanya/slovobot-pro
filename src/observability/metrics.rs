@@ -304,6 +304,12 @@ impl Metrics {
         self.bot_capabilities_recorded
             .store(true, Ordering::Relaxed);
     }
+    /// `None`, пока `getMe` не записал возможности бота.
+    pub fn bot_can_read_all_group_messages(&self) -> Option<bool> {
+        self.bot_capabilities_recorded
+            .load(Ordering::Relaxed)
+            .then(|| self.bot_can_read_all_group_messages.load(Ordering::Relaxed))
+    }
     pub fn record_handler_error(&self, handler: HandlerKind, error: &AppError) {
         let kind = ERROR_KINDS
             .iter()

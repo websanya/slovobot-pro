@@ -152,6 +152,92 @@ pub async fn upsert_settings(pool: &PgPool, settings: &QuoteSettings) -> AppResu
     Ok(())
 }
 
+/// Частичное изменение настроек: `None` не трогает колонку.
+/// Сбросить `active_pack_id` в NULL этим путем нельзя, для этого есть `upsert_settings`.
+#[derive(Debug, Default, Clone)]
+pub struct QuoteSettingsPatch {
+    pub output_format: Option<String>,
+    pub scale: Option<f32>,
+    pub include_reply: Option<bool>,
+    pub include_media: Option<bool>,
+    pub smart_crop: Option<bool>,
+    pub show_role_badge: Option<bool>,
+    pub sticker_emoji: Option<String>,
+    pub active_pack_id: Option<i64>,
+    pub bubble_style: Option<String>,
+    pub backdrop_style: Option<String>,
+    pub partial_quote_mode: Option<String>,
+    pub show_topic_badge: Option<bool>,
+}
+
+pub async fn patch_settings(
+    pool: &PgPool,
+    scope_id: i64,
+    default_scale: f32,
+    patch: &QuoteSettingsPatch,
+) -> AppResult<QuoteSettings> {
+    let defaults = QuoteSettings::default_for(scope_id, default_scale);
+    let row = sqlx::query_as::<_, QuoteSettings>(
+        r#"
+        INSERT INTO quote_settings (
+            scope_id, output_format, scale, include_reply, include_media,
+            smart_crop, show_role_badge, sticker_emoji, active_pack_id,
+            bubble_style, backdrop_style, partial_quote_mode, show_topic_badge, updated_at
+        )
+        VALUES (
+            $1, COALESCE($2, $14), COALESCE($3, $15), COALESCE($4, $16), COALESCE($5, $17),
+            COALESCE($6, $18), COALESCE($7, $19), COALESCE($8, $20), COALESCE($9, $21),
+            COALESCE($10, $22), COALESCE($11, $23), COALESCE($12, $24), COALESCE($13, $25), NOW()
+        )
+        ON CONFLICT (scope_id) DO UPDATE SET
+            output_format = COALESCE($2, quote_settings.output_format),
+            scale = COALESCE($3, quote_settings.scale),
+            include_reply = COALESCE($4, quote_settings.include_reply),
+            include_media = COALESCE($5, quote_settings.include_media),
+            smart_crop = COALESCE($6, quote_settings.smart_crop),
+            show_role_badge = COALESCE($7, quote_settings.show_role_badge),
+            sticker_emoji = COALESCE($8, quote_settings.sticker_emoji),
+            active_pack_id = COALESCE($9, quote_settings.active_pack_id),
+            bubble_style = COALESCE($10, quote_settings.bubble_style),
+            backdrop_style = COALESCE($11, quote_settings.backdrop_style),
+            partial_quote_mode = COALESCE($12, quote_settings.partial_quote_mode),
+            show_topic_badge = COALESCE($13, quote_settings.show_topic_badge),
+            updated_at = NOW()
+        RETURNING scope_id, output_format, scale, include_reply, include_media,
+                  smart_crop, show_role_badge, sticker_emoji, active_pack_id,
+                  bubble_style, backdrop_style, partial_quote_mode, show_topic_badge
+        "#,
+    )
+    .bind(scope_id)
+    .bind(patch.output_format.as_deref())
+    .bind(patch.scale.map(|scale| scale.clamp(1.0, 4.0)))
+    .bind(patch.include_reply)
+    .bind(patch.include_media)
+    .bind(patch.smart_crop)
+    .bind(patch.show_role_badge)
+    .bind(patch.sticker_emoji.as_deref())
+    .bind(patch.active_pack_id)
+    .bind(patch.bubble_style.as_deref())
+    .bind(patch.backdrop_style.as_deref())
+    .bind(patch.partial_quote_mode.as_deref())
+    .bind(patch.show_topic_badge)
+    .bind(&defaults.output_format)
+    .bind(defaults.scale)
+    .bind(defaults.include_reply)
+    .bind(defaults.include_media)
+    .bind(defaults.smart_crop)
+    .bind(defaults.show_role_badge)
+    .bind(&defaults.sticker_emoji)
+    .bind(defaults.active_pack_id)
+    .bind(&defaults.bubble_style)
+    .bind(&defaults.backdrop_style)
+    .bind(&defaults.partial_quote_mode)
+    .bind(defaults.show_topic_badge)
+    .fetch_one(pool)
+    .await?;
+    Ok(row)
+}
+
 pub async fn get_active_pack(pool: &PgPool, chat_id: i64) -> AppResult<Option<StickerPackRow>> {
     let row = sqlx::query_as::<_, StickerPackRow>(
         r#"

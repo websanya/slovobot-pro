@@ -20,6 +20,42 @@ use super::render::{HydrateOptions, collect_twemoji_texts, hydrate_bubbles, mess
 const MAX_STICKER_EMOJIS: usize = 20;
 pub(super) const MAX_PACK_TITLE_CHARS: usize = 64;
 
+pub(super) const PACK_OWNER_NOTICE: &str = "Владельцем стикерпака в Telegram станет администратор, который нажмет кнопку создания (у него должен быть открыт диалог с ботом).";
+
+pub(super) fn private_start_html(bot_username: &str, anonymous: bool) -> String {
+    let name = escape_html(bot_username);
+    let lead = if anonymous {
+        format!(
+            "Telegram не позволяет назначить анонимного администратора владельцем стикерпака.\n\
+             Откройте ЛС с @{name}, нажмите /start и подтвердите создание кнопкой ниже."
+        )
+    } else {
+        format!(
+            "Чтобы создать стикерпак группы, сначала откройте ЛС с @{name} и нажмите /start (требование Telegram), затем нажмите кнопку создания ниже."
+        )
+    };
+    format!("{lead}\n\n{PACK_OWNER_NOTICE}")
+}
+
+pub(super) fn private_start_pack_keyboard(
+    bot_username: &str,
+    create_label: String,
+    token: &str,
+) -> InlineKeyboardMarkup {
+    let mut rows = Vec::new();
+    if let Ok(url) = format!("https://t.me/{bot_username}?start=qpack_init").parse() {
+        rows.push(vec![InlineKeyboardButton::url(
+            "💬 Открыть ЛС с ботом",
+            url,
+        )]);
+    }
+    rows.push(vec![InlineKeyboardButton::callback(
+        create_label,
+        format!("qpack:new:{token}"),
+    )]);
+    InlineKeyboardMarkup::new(rows)
+}
+
 /// Resolves a single human quote author for `/qs` and `/qpack new` uniformly:
 /// returns `None` when `archive_texts = FALSE`, for multi-author quote contexts,
 /// for arbitrary Telegram stickers, for forwards/channel posts, and for bots/service UIDs.
@@ -289,6 +325,7 @@ pub(super) async fn send_pack_full_prompt(
         escape_html(&pack.pack_name),
         escape_html(&pack.pack_title),
     );
+    let html = format!("{html}\n\n{PACK_OWNER_NOTICE}");
     let kb = InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::callback(
         format!("➕ Создать стикерпак #{next_idx}"),
         format!("qpack:new:{token}"),
@@ -316,6 +353,7 @@ pub(super) async fn send_deleted_pack_prompt(
         pack.pack_index,
         escape_html(&pack.pack_title),
     );
+    let html = format!("{html}\n\n{PACK_OWNER_NOTICE}");
     let kb = InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::callback(
         format!("➕ Создать стикерпак #{next_idx}"),
         format!("qpack:new:{token}"),
@@ -344,6 +382,7 @@ pub(super) async fn send_owner_unreachable_prompt(
         escape_html(&pack.pack_name),
         escape_html(&pack.pack_title),
     );
+    let html = format!("{html}\n\n{PACK_OWNER_NOTICE}");
     let kb = InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::callback(
         format!("➕ Создать стикерпак #{next_idx}"),
         format!("qpack:new:{token}"),
@@ -379,6 +418,7 @@ pub(super) fn is_owner_unavailable(err_text: &str) -> bool {
         || u.contains("BOT WAS BLOCKED")
         || u.contains("HAVE NO ACCESS TO THE USER")
         || u.contains("USER NOT FOUND")
+        || u.contains("CAN'T INITIATE CONVERSATION")
 }
 
 pub(super) fn is_title_invalid(err_text: &str) -> bool {
@@ -515,40 +555,7 @@ pub(super) fn parse_rename_args(rest: &str) -> (Option<i32>, &str) {
     (None, trimmed)
 }
 
-fn is_emoji_grapheme(g: &str) -> bool {
-    if g.is_ascii() {
-        return false;
-    }
-    g.chars().any(|c| {
-        let cp = c as u32;
-        matches!(
-            cp,
-            0x203C
-                | 0x2049
-                | 0x20E3
-                | 0x2122
-                | 0x2139
-                | 0x2194..=0x21AA
-                | 0x2300..=0x23FF
-                | 0x24C2
-                | 0x25AA..=0x25AB
-                | 0x25B6
-                | 0x25C0
-                | 0x25FB..=0x25FE
-                | 0x2600..=0x27BF
-                | 0x2934..=0x2935
-                | 0x2B05..=0x2B07
-                | 0x2B1B..=0x2B1C
-                | 0x2B50
-                | 0x2B55
-                | 0x3030
-                | 0x303D
-                | 0x3297
-                | 0x3299
-                | 0x1F000..=0x1FAFF
-        )
-    })
-}
+use crate::features::text::is_emoji_grapheme;
 
 pub(super) fn is_caption_empty_or_emoji_only(caption: Option<&str>) -> bool {
     let Some(text) = caption else {

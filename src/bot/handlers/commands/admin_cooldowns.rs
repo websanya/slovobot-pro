@@ -224,13 +224,7 @@ pub(super) async fn handle_cooldown_command(
                 chat_id,
                 thread_id,
                 Some(msg.id),
-                "Использование:\n\
-                 <code>/cooldown</code> показать текущие кулдауны\n\
-                 <code>/cooldown user 15</code> личный кулдаун (0 = выкл, можно 2m / 1h)\n\
-                 <code>/cooldown global 5</code> общий кулдаун в чате\n\
-                 <code>/cooldown gif 30 10</code> личный и общий для команды (0 0 = выкл)\n\
-                 <code>/cooldown @ник 60</code> или <code>/cooldown @ник gif 120</code> персонально для участника (либо ответом <code>/cooldown 60</code>)\n\
-                 <code>/cooldown reset [команда|@ник]</code> сбросить к умолчанию",
+                "Использование: <code>/cooldown user 15</code>\nТекущие кулдауны: /cooldown",
             );
         }
         edit_action => {

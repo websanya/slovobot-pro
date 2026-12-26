@@ -124,6 +124,9 @@ pub(in crate::bot::handlers) use stats_app::{
 
 pub(in crate::bot::handlers) use privacy::handle_group_forget_me_callback;
 
+#[cfg(feature = "reputation")]
+const RATING_COMMANDS_EXAMPLE_ARGS: &str = "+ add спс";
+
 pub(in crate::bot::handlers) async fn dispatch_command(
     bot: &AppBot,
     state: &AppState,
@@ -330,6 +333,17 @@ async fn run_command(
                     markup,
                 );
             } else {
+                if args.trim() == "qpack_init" {
+                    state.outbound.enqueue_html(
+                        bot,
+                        state,
+                        chat_id,
+                        thread_id,
+                        Some(msg.id),
+                        "Диалог с ботом открыт. Вернитесь в группу и нажмите кнопку создания стикерпака.",
+                    );
+                    return Ok(());
+                }
                 if let Some((target_chat, section)) =
                     dm_settings::parse_settings_deep_link(args.trim())
                 {
@@ -438,11 +452,15 @@ async fn run_command(
                             }
                         }
                     }
-                    let (text, markup) = dm_settings::group_settings_bridge(
+                    let (text, mut markup) = dm_settings::group_settings_bridge(
                         chat_id.0,
                         thread_id,
                         &state.bot_username,
                     );
+                    if let Some(app_button) = dm_settings::miniapp_settings_button(state, chat_id.0)
+                    {
+                        markup.inline_keyboard.push(vec![app_button]);
+                    }
                     state.outbound.enqueue_ephemeral_markup_html(
                         bot,
                         state,
@@ -1029,7 +1047,6 @@ async fn run_command(
                     );
                 }
                 RatingCommandsAction::InvalidUsage => {
-                    let triggers = get_cached_rep_triggers(state, chat_id.0).await?;
                     state.outbound.enqueue_ephemeral_html(
                         bot,
                         state,
@@ -1037,8 +1054,7 @@ async fn run_command(
                         thread_id,
                         Some(msg.id),
                         format!(
-                            "Неверный формат команды.\n\n{}",
-                            format_triggers_message(&triggers, false)
+                            "Неверный формат команды. Пример: <code>/rating_commands {RATING_COMMANDS_EXAMPLE_ARGS}</code>\nВсе варианты: /rating_commands"
                         ),
                     );
                 }
@@ -1933,4 +1949,17 @@ pub(in crate::bot::handlers) async fn handle_help_launcher_callback(
     };
     let _ = bot.answer_callback_query(q.id.clone()).await;
     dispatch_command(bot, state, &synthetic, cmd, "", modules, Instant::now()).await
+}
+
+#[cfg(all(test, feature = "reputation"))]
+mod tests {
+    use super::{RATING_COMMANDS_EXAMPLE_ARGS, RatingCommandsAction, parse_rating_commands_args};
+
+    #[test]
+    fn rating_commands_usage_example_parses_as_edit() {
+        assert!(matches!(
+            parse_rating_commands_args(RATING_COMMANDS_EXAMPLE_ARGS),
+            RatingCommandsAction::Edit { .. }
+        ));
+    }
 }

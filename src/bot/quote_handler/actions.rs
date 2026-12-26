@@ -39,6 +39,8 @@ use crate::features::text::escape_html;
 use crate::observability::{StickerPackOp, StickerPackOutcome};
 use crate::render::{QuoteBubbleStyle, QuoteOutputFormat, QuoteRenderJob, QuoteStatusEmoji};
 
+use super::pack_helpers::{PACK_OWNER_NOTICE, private_start_pack_keyboard};
+use super::packs::{PendingPackCreation, store_pending_pack};
 use super::render::{
     HydrateOptions, collect_twemoji_texts, fetch_custom_emojis_batch, hydrate_bubbles,
 };
@@ -518,6 +520,24 @@ pub async fn handle_quote_action_callback(
                 return Ok(());
             }
 
+            if has_live_pack_offer(state, chat_id.0, sticker_msg_id) {
+                let has_room = quotes::get_active_pack(state.db.pool(), chat_id.0)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|p| p.sticker_count < MAX_REGULAR_STICKERS_PER_PACK);
+                if has_room {
+                    active_quote_pack_offers().invalidate(&(chat_id.0, sticker_msg_id));
+                } else {
+                    let _ = bot
+                        .answer_callback_query(q.id.clone())
+                        .text("Приглашение создать стикерпак для этой цитаты уже отправлено в чат.")
+                        .show_alert(true)
+                        .await;
+                    return Ok(());
+                }
+            }
+
             if !quotes::claim_quote_pack_save(state.db.pool(), chat_id.0, sticker_msg_id).await? {
                 let _ = bot
                     .answer_callback_query(q.id.clone())
@@ -547,6 +567,7 @@ pub async fn handle_quote_action_callback(
                     pack_name,
                     count,
                 }) => {
+                    active_quote_pack_offers().invalidate(&(chat_id.0, sticker_msg_id));
                     let _ = bot
                         .edit_message_reply_markup(chat_id, msg.id)
                         .reply_markup(quote_keyboard_for(
@@ -575,7 +596,7 @@ pub async fn handle_quote_action_callback(
                     )
                     .await?;
                 }
-                Ok(SaveVoteOutcome::NoActivePack) => {
+                Ok(SaveVoteOutcome::NoActivePack { quote }) => {
                     let _ =
                         quotes::unclaim_quote_pack_save(state.db.pool(), chat_id.0, sticker_msg_id)
                             .await;
@@ -592,17 +613,19 @@ pub async fn handle_quote_action_callback(
                             false,
                         ))
                         .await;
-                    send_ephemeral_html_keep_parent(
+                    offer_pack_for_voted_quote(
                         bot,
                         state,
-                        chat_id,
-                        thread_id,
-                        Some(msg.id),
-                        "У чата пока нет стикерпака. Админ может создать его командой /qs.",
+                        msg,
+                        sticker_msg_id,
+                        legacy,
+                        quote,
+                        row.source_message_id,
+                        "У чата пока нет стикерпака.",
                     )
                     .await?;
                 }
-                Ok(SaveVoteOutcome::PackFull { pack_title }) => {
+                Ok(SaveVoteOutcome::PackFull { pack_title, quote }) => {
                     let _ =
                         quotes::unclaim_quote_pack_save(state.db.pool(), chat_id.0, sticker_msg_id)
                             .await;
@@ -619,17 +642,16 @@ pub async fn handle_quote_action_callback(
                             false,
                         ))
                         .await;
-                    let html = format!(
-                        "Пак «{}» заполнен (120/120). Админ может создать новый через /qpack.",
-                        escape_html(&pack_title)
-                    );
-                    send_ephemeral_html_keep_parent(
+                    let intro = format!("Пак «{}» заполнен (120/120).", escape_html(&pack_title));
+                    offer_pack_for_voted_quote(
                         bot,
                         state,
-                        chat_id,
-                        thread_id,
-                        Some(msg.id),
-                        &html,
+                        msg,
+                        sticker_msg_id,
+                        legacy,
+                        quote,
+                        row.source_message_id,
+                        &intro,
                     )
                     .await?;
                 }
@@ -670,49 +692,41 @@ pub async fn handle_quote_action_callback(
     Ok(())
 }
 
+struct RenderedVoteQuote {
+    webp_bytes: Vec<u8>,
+    emoji: String,
+    author_user_id: Option<i64>,
+}
+
 enum SaveVoteOutcome {
     Added {
         pack_title: String,
         pack_name: String,
         count: i32,
     },
-    NoActivePack,
+    NoActivePack {
+        quote: RenderedVoteQuote,
+    },
     PackFull {
         pack_title: String,
+        quote: RenderedVoteQuote,
     },
 }
 
-async fn save_voted_quote_to_pack(
+async fn render_voted_quote(
     bot: &AppBot,
     state: &AppState,
     chat_id: ChatId,
     source_message_id: Option<i32>,
-    added_by_user_id: i64,
     stored: &StoredQuoteContext,
-) -> AppResult<SaveVoteOutcome> {
-    let chat_lock = state
-        .pack_locks
-        .entry(chat_id.0)
-        .or_insert_with(|| Arc::new(Mutex::new(())))
-        .clone();
-    let _pack_guard = chat_lock.lock().await;
-
-    let Some(mut pack) = quotes::get_active_pack(state.db.pool(), chat_id.0).await? else {
-        return Ok(SaveVoteOutcome::NoActivePack);
-    };
-    if pack.sticker_count >= MAX_REGULAR_STICKERS_PER_PACK {
-        return Ok(SaveVoteOutcome::PackFull {
-            pack_title: pack.pack_title,
-        });
-    }
-
+) -> AppResult<RenderedVoteQuote> {
     let bubbles = rebuild_bubbles(bot, state, chat_id.0, stored).await?;
     if bubbles.is_empty() {
         return Err(crate::error::AppError::Other(anyhow::anyhow!(
             "quote source message unavailable for pack save"
         )));
     }
-    let quote_author_uid = if bubbles.len() == 1 {
+    let author_user_id = if bubbles.len() == 1 {
         quotes::resolve_single_quote_author_from_db(state.db.pool(), chat_id.0, source_message_id)
             .await
     } else {
@@ -741,10 +755,159 @@ async fn save_voted_quote_to_pack(
     } else {
         stored.sticker_emoji.clone()
     };
+    Ok(RenderedVoteQuote {
+        webp_bytes: rendered.bytes,
+        emoji,
+        author_user_id,
+    })
+}
+
+/// (chat_id, sticker_msg_id) -> токен отправленного приглашения создать пак.
+pub(super) fn active_quote_pack_offers() -> &'static SyncCache<(i64, i32), String> {
+    static CACHE: OnceLock<SyncCache<(i64, i32), String>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        SyncCache::builder()
+            .max_capacity(2_048)
+            .time_to_live(Duration::from_secs(10 * 60))
+            .build()
+    })
+}
+
+fn has_live_pack_offer(state: &AppState, chat_id: i64, sticker_msg_id: i32) -> bool {
+    active_quote_pack_offers()
+        .get(&(chat_id, sticker_msg_id))
+        .is_some_and(|token| state.pending_pack_creations.contains_key(&token))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn offer_pack_for_voted_quote(
+    bot: &AppBot,
+    state: &AppState,
+    msg: &Message,
+    sticker_msg_id: i32,
+    legacy: bool,
+    quote: RenderedVoteQuote,
+    source_message_id: Option<i32>,
+    intro: &str,
+) -> AppResult<()> {
+    let chat_id = msg.chat.id;
+    let next_idx = quotes::next_pack_index(state.db.pool(), chat_id.0).await?;
+    // Повторная проверка: параллельный клик мог уже отправить приглашение.
+    if has_live_pack_offer(state, chat_id.0, sticker_msg_id) {
+        return Ok(());
+    }
+    // Запоминаем владельца кнопки удаления, чтобы восстановить ее после создания пака.
+    let owner = extract_delete_owner(msg);
+    if owner.is_some() {
+        record_bot_message_owner(state, chat_id, msg.id, owner);
+    }
+    let token = store_pending_pack(
+        state,
+        PendingPackCreation {
+            chat_id: chat_id.0,
+            chat_title: msg.chat.title().unwrap_or("Цитаты чата").to_owned(),
+            webp_bytes: quote.webp_bytes,
+            emoji_list: vec![quote.emoji],
+            source_message_id,
+            author_user_id: quote.author_user_id,
+            custom_title: None,
+            quote_vote_target: Some((sticker_msg_id, msg.id.0)),
+            legacy_panel: legacy,
+        },
+    );
+    active_quote_pack_offers().insert((chat_id.0, sticker_msg_id), token.clone());
+    let html = format!(
+        "{intro} Цитата подготовлена и ждет нового пака.\n\
+         Откройте ЛС с @{}, нажмите /start и вернитесь к кнопке ниже.\n\n\
+         {PACK_OWNER_NOTICE}",
+        escape_html(&state.bot_username),
+    );
+    let keyboard = private_start_pack_keyboard(
+        &state.bot_username,
+        format!("➕ Создать стикерпак #{next_idx} и сохранить цитату"),
+        &token,
+    );
+    // Без reply_to: уборка приглашения не должна удалить панель цитаты.
+    state.outbound.enqueue_ephemeral_markup_html(
+        bot,
+        state,
+        chat_id,
+        msg.thread_id,
+        None,
+        html,
+        keyboard,
+    );
+    Ok(())
+}
+
+pub(super) async fn mark_quote_panel_saved(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: ChatId,
+    sticker_msg_id: i32,
+    panel_msg_id: MessageId,
+    legacy: bool,
+) {
+    let keyboard = if legacy {
+        group_quote_keyboard(PACK_VOTE_THRESHOLD, true)
+    } else {
+        let owner_uid = state
+            .bot_message_owners
+            .get(&(chat_id.0, panel_msg_id.0))
+            .or_else(|| state.bot_message_owners.get(&(chat_id.0, sticker_msg_id)))
+            .unwrap_or(0);
+        append_delete_button(
+            quote_controls_keyboard(sticker_msg_id, PACK_VOTE_THRESHOLD, true, true),
+            owner_uid,
+            Some(sticker_msg_id),
+        )
+    };
+    if let Err(err) = bot
+        .edit_message_reply_markup(chat_id, panel_msg_id)
+        .reply_markup(keyboard)
+        .await
+    {
+        state.metrics.record_telegram_error(&err);
+        warn!(chat_id = chat_id.0, error = %err, "failed marking quote panel as saved");
+    }
+}
+
+async fn save_voted_quote_to_pack(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: ChatId,
+    source_message_id: Option<i32>,
+    added_by_user_id: i64,
+    stored: &StoredQuoteContext,
+) -> AppResult<SaveVoteOutcome> {
+    let chat_lock = state
+        .pack_locks
+        .entry(chat_id.0)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone();
+    let _pack_guard = chat_lock.lock().await;
+
+    let active = quotes::get_active_pack(state.db.pool(), chat_id.0).await?;
+    let quote = render_voted_quote(bot, state, chat_id, source_message_id, stored).await?;
+    let mut pack = match active {
+        None => return Ok(SaveVoteOutcome::NoActivePack { quote }),
+        Some(p) if p.sticker_count >= MAX_REGULAR_STICKERS_PER_PACK => {
+            return Ok(SaveVoteOutcome::PackFull {
+                pack_title: p.pack_title,
+                quote,
+            });
+        }
+        Some(p) => p,
+    };
+    let RenderedVoteQuote {
+        webp_bytes,
+        emoji,
+        author_user_id: quote_author_uid,
+    } = quote;
     let sticker = InputSticker {
-        sticker: InputFile::memory(rendered.bytes).file_name("quote.webp"),
+        sticker: InputFile::memory(webp_bytes).file_name("quote.webp"),
         format: StickerFormat::Static,
-        emoji_list: vec![emoji.clone()],
+        emoji_list: vec![emoji],
         mask_position: None,
         keywords: vec![],
     };

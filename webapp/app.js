@@ -126,7 +126,10 @@ async function apiJson(path, opts = {}) {
   });
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
-    throw new Error(data.message || 'Ошибка запроса к серверу.');
+    const err = new Error(data.message || 'Ошибка запроса к серверу.');
+    err.code = data.error || null;
+    err.status = resp.status;
+    throw err;
   }
   return data;
 }
@@ -1457,10 +1460,11 @@ function renderDailyJoinBanner() {
                   haptic('impact', 'light');
                   joinBtn.disabled = true;
                   try {
-                    const res = await apiJson(`/api/v1/chats/${state.chatId}/games/reg`, {
-                      method: 'POST',
-                      body: { registered: true },
-                    });
+                    const res = await requestDailyReg(true, false);
+                    if (!res) {
+                      joinBtn.disabled = false;
+                      return;
+                    }
                     showToast(res.daily_registered ? 'Вы добавлены в список!' : 'Вы вышли из списка.');
                     slot.remove();
                   } catch (e) {
@@ -1563,10 +1567,14 @@ async function renderGamesSubTab(gen) {
                 haptic('impact', 'light');
                 regBtn.disabled = true;
                 try {
-                  const res = await apiJson(`/api/v1/chats/${state.chatId}/games/reg`, {
-                    method: 'POST',
-                    body: { registered: !data.daily_registered },
-                  });
+                  const res = await requestDailyReg(
+                    !data.daily_registered,
+                    Boolean(data.daily_opted_out)
+                  );
+                  if (!res) {
+                    regBtn.disabled = false;
+                    return;
+                  }
                   showToast(res.daily_registered ? 'Вы добавлены в список!' : 'Вы вышли из списка.');
                   renderPlayHubTab();
                 } catch (e) {
@@ -1850,27 +1858,396 @@ async function renderPrivacySubTab(gen) {
   }
 }
 
-async function renderAdminSettingsSubTab(gen) {
-  const card = el('div', { class: 'card muted', text: 'Загружаем настройки чата...' });
-  $content.appendChild(card);
-  try {
-    const s = await apiJson(`/api/v1/chats/${state.chatId}/admin/settings`);
-    if (gen !== state.viewGen || !card.isConnected) return;
-    card.remove();
+// ============================================================================
+// ADMIN HUB: shared controls
+// ============================================================================
+const FIELD_STYLE =
+  'width:100%;box-sizing:border-box;padding:8px;border-radius:8px;background:var(--card-bg, rgba(128,128,128,0.12));color:inherit;border:1px solid var(--line, rgba(128,128,128,0.25))';
+const SECTION_STYLE =
+  'padding-top:10px;border-top:1px solid var(--line, rgba(128,128,128,0.18));margin-top:6px';
+const FIELD_LABEL_STYLE = 'font-size:14px;font-weight:500;margin-bottom:6px';
+const WARN_STYLE = 'font-size:12.5px;line-height:1.4;margin-top:6px;color:var(--warn, #e67e22)';
+const CHIP_X_STYLE =
+  'border:0;background:none;color:inherit;cursor:pointer;padding:0 0 0 6px;font-size:12px;opacity:0.7';
+const SAVE_FAILED = 'Не удалось сохранить.';
+const REJOIN_PROMPT = 'Вы ранее вышли из игр дня (/unreg). Вернуться в участие?';
 
-    const savePatch = async (patch, moduleKey = null) => {
-      await apiJson(`/api/v1/chats/${state.chatId}/admin/settings`, {
-        method: 'PATCH',
-        body: patch,
-      });
-      if (moduleKey && patch[`module_${moduleKey}`] !== undefined) {
-        state.modules[moduleKey] = Boolean(patch[`module_${moduleKey}`]);
-      }
+const ADMIN_TIMEZONES = [
+  ['Europe/Kaliningrad', 'Калининград (UTC+2)'],
+  ['Europe/Moscow', 'Москва (UTC+3)'],
+  ['Europe/Minsk', 'Минск (UTC+3)'],
+  ['Europe/Samara', 'Самара (UTC+4)'],
+  ['Asia/Yekaterinburg', 'Екатеринбург (UTC+5)'],
+  ['Asia/Omsk', 'Омск (UTC+6)'],
+  ['Asia/Novosibirsk', 'Новосибирск (UTC+7)'],
+  ['Asia/Krasnoyarsk', 'Красноярск (UTC+7)'],
+  ['Asia/Irkutsk', 'Иркутск (UTC+8)'],
+  ['Asia/Yakutsk', 'Якутск (UTC+9)'],
+  ['Asia/Vladivostok', 'Владивосток (UTC+10)'],
+  ['Asia/Magadan', 'Магадан (UTC+11)'],
+  ['Asia/Kamchatka', 'Камчатка (UTC+12)'],
+  ['Asia/Almaty', 'Алматы'],
+  ['Asia/Tashkent', 'Ташкент'],
+  ['Asia/Tbilisi', 'Тбилиси'],
+  ['Asia/Yerevan', 'Ереван'],
+  ['Asia/Baku', 'Баку'],
+  ['Europe/Berlin', 'Берлин'],
+  ['Europe/London', 'Лондон'],
+  ['UTC', 'UTC'],
+];
+
+const REP_TRIGGER_GROUPS = [
+  { key: 'plus_words', title: 'Слова за плюс', isEmoji: false, delta: 1 },
+  { key: 'minus_words', title: 'Слова за минус', isEmoji: false, delta: -1 },
+  { key: 'plus_emojis', title: 'Эмодзи за плюс', isEmoji: true, delta: 1 },
+  { key: 'minus_emojis', title: 'Эмодзи за минус', isEmoji: true, delta: -1 },
+];
+
+// Telegram's showConfirm is callback-based and throws on old clients or when a popup is open.
+function confirmAction(message) {
+  return new Promise((resolve) => {
+    if (typeof tg?.showConfirm === 'function') {
+      try {
+        tg.showConfirm(message, (ok) => resolve(Boolean(ok)));
+        return;
+      } catch (_) {}
+    }
+    resolve(window.confirm(message));
+  });
+}
+
+function cancelledError() {
+  const err = new Error('cancelled');
+  err.cancelled = true;
+  return err;
+}
+
+// REG-1: rejoining after /unreg needs explicit consent. Returns null when the user declines.
+async function requestDailyReg(registered, knownOptedOut) {
+  const url = `/api/v1/chats/${state.chatId}/games/reg`;
+  const rejoin = async () => {
+    if (!(await confirmAction(REJOIN_PROMPT))) return null;
+    return apiJson(url, { method: 'POST', body: { registered: true, confirm_rejoin: true } });
+  };
+  if (registered && knownOptedOut) return rejoin();
+  try {
+    return await apiJson(url, { method: 'POST', body: { registered } });
+  } catch (err) {
+    if (err.code !== 'opted_out_confirm_required') throw err;
+    return rejoin();
+  }
+}
+
+function splitWords(raw) {
+  return raw
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean);
+}
+
+function splitEmojis(raw) {
+  const parts = raw.split(/[\s,;]+/).filter(Boolean);
+  if (typeof Intl === 'undefined' || typeof Intl.Segmenter !== 'function') return parts;
+  const segmenter = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+  return parts.flatMap((part) => Array.from(segmenter.segment(part), (x) => x.segment));
+}
+
+function fieldBlock(label, control, hint = null) {
+  return el('div', { style: SECTION_STYLE }, [
+    el('div', { style: FIELD_LABEL_STYLE, text: label }),
+    control,
+    hint ? el('div', { class: 'muted', style: 'font-size:12px;margin-top:4px', text: hint }) : null,
+  ]);
+}
+
+// Pills for numeric presets. A current value outside the presets gets its own selected pill.
+function presetPills(options, current, onSave, customLabel) {
+  const row = el('div', { class: 'pills' });
+  const all = options.some(([value]) => value === current)
+    ? options
+    : [...options, [current, customLabel(current)]];
+  let active = current;
+  const buttons = [];
+  const sync = () => {
+    for (const [value, btn] of buttons) btn.classList.toggle('active', value === active);
+  };
+  for (const [value, label] of all) {
+    const btn = el('button', {
+      class: 'pill',
+      type: 'button',
+      text: label,
+      onClick: async () => {
+        if (value === active) return;
+        for (const [, b] of buttons) b.disabled = true;
+        haptic('impact', 'light');
+        try {
+          await onSave(value);
+          active = value;
+          sync();
+        } catch (err) {
+          showToast(err?.message || SAVE_FAILED);
+        } finally {
+          for (const [, b] of buttons) b.disabled = false;
+        }
+      },
+    });
+    buttons.push([value, btn]);
+    row.appendChild(btn);
+  }
+  sync();
+  return row;
+}
+
+// Select that keeps an unknown current value as an extra option and reverts on failure.
+function selectControl(options, current, onSave) {
+  const sel = el('select', { style: FIELD_STYLE });
+  const hasCurrent = current !== null && current !== undefined && current !== '';
+  const known = options.some(([value]) => String(value) === String(current));
+  const all = known || !hasCurrent ? options : [...options, [current, String(current)]];
+  for (const [value, label] of all) {
+    sel.appendChild(el('option', { value: String(value), text: label }));
+  }
+  let prev = hasCurrent ? String(current) : '';
+  sel.value = prev;
+  sel.addEventListener('change', async () => {
+    const next = sel.value;
+    sel.disabled = true;
+    haptic('impact', 'light');
+    try {
+      await onSave(next);
+      prev = next;
+    } catch (err) {
+      sel.value = prev;
+      showToast(err?.message || SAVE_FAILED);
+    } finally {
+      sel.disabled = false;
+    }
+  });
+  return sel;
+}
+
+function numberControl(current, min, max, onSave) {
+  let prev = Number(current);
+  const input = el('input', {
+    type: 'number',
+    inputmode: 'numeric',
+    min,
+    max,
+    step: 1,
+    style: FIELD_STYLE,
+    value: prev,
+  });
+  input.addEventListener('change', async () => {
+    const raw = input.value.trim();
+    const next = Number(raw);
+    if (!raw || !Number.isInteger(next) || next < min || next > max) {
+      input.value = String(prev);
+      showToast(`Допустимо от ${min} до ${max}.`);
+      return;
+    }
+    if (next === prev) return;
+    input.disabled = true;
+    try {
+      await onSave(next);
+      prev = next;
+    } catch (err) {
+      input.value = String(prev);
+      showToast(err?.message || SAVE_FAILED);
+    } finally {
+      input.disabled = false;
+    }
+  });
+  return input;
+}
+
+function textControl(current, maxLength, onSave) {
+  let prev = String(current ?? '');
+  const input = el('input', {
+    type: 'text',
+    maxlength: maxLength,
+    autocomplete: 'off',
+    style: FIELD_STYLE,
+    value: prev,
+  });
+  input.addEventListener('change', async () => {
+    const next = input.value.trim();
+    if (!next || next === prev) {
+      input.value = prev;
+      return;
+    }
+    input.disabled = true;
+    try {
+      await onSave(next);
+      prev = next;
+      input.value = next;
+    } catch (err) {
+      input.value = prev;
+      showToast(err?.message || SAVE_FAILED);
+    } finally {
+      input.disabled = false;
+    }
+  });
+  return input;
+}
+
+// Chips with a remove cross plus a batch input. onAdd/onRemove resolve to the fresh list.
+function chipEditor(title, items, opts) {
+  const chips = el('div', { class: 'chips' });
+  const input = el('input', {
+    type: 'text',
+    placeholder: opts.placeholder,
+    maxlength: 600,
+    autocomplete: 'off',
+    autocapitalize: 'off',
+    style: `${FIELD_STYLE};margin-top:8px`,
+  });
+  const addBtn = el('button', {
+    class: 'btn secondary',
+    type: 'button',
+    style: 'margin-top:6px',
+    text: 'Добавить',
+  });
+  let busy = false;
+  const render = (list) => {
+    clear(chips);
+    if (!list.length) {
+      chips.appendChild(el('span', { class: 'muted', text: 'Пусто' }));
+      return;
+    }
+    for (const item of list) {
+      chips.appendChild(
+        el('span', { class: 'chip' }, [
+          item,
+          el('button', {
+            type: 'button',
+            'aria-label': `Убрать ${item}`,
+            style: CHIP_X_STYLE,
+            text: '✕',
+            onClick: () => run(() => opts.onRemove(item)),
+          }),
+        ])
+      );
+    }
+  };
+  const run = async (fn) => {
+    if (busy) return;
+    busy = true;
+    addBtn.disabled = true;
+    haptic('impact', 'light');
+    try {
+      render(await fn());
+    } catch (err) {
+      showToast(err?.message || SAVE_FAILED);
+    } finally {
+      busy = false;
+      addBtn.disabled = false;
+    }
+  };
+  const submit = () => {
+    const parts = opts.split(input.value);
+    if (!parts.length) return;
+    if (parts.length > opts.limit) {
+      showToast(`Не больше ${opts.limit} за один раз.`);
+      return;
+    }
+    run(async () => {
+      const list = await opts.onAdd(parts);
+      input.value = '';
+      return list;
+    });
+  };
+  addBtn.addEventListener('click', submit);
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      submit();
+    }
+  });
+  render(items);
+  const node = el('div', { style: SECTION_STYLE }, [
+    el('div', { style: FIELD_LABEL_STYLE, text: title }),
+    chips,
+    input,
+    addBtn,
+  ]);
+  return { node, render };
+}
+
+async function renderAdminSettingsSubTab(gen) {
+  const loading = el('div', { class: 'card muted', text: 'Загружаем настройки чата...' });
+  $content.appendChild(loading);
+  let s;
+  try {
+    s = await apiJson(`/api/v1/chats/${state.chatId}/admin/settings`);
+  } catch (err) {
+    if (gen === state.viewGen && loading.isConnected) loading.textContent = err.message;
+    return;
+  }
+  if (gen !== state.viewGen || !loading.isConnected) return;
+  loading.remove();
+
+  const send = async (path, method, body) => {
+    try {
+      const res = await apiJson(`/api/v1/chats/${state.chatId}/admin/${path}`, { method, body });
       haptic('notify', 'success');
       showToast('Сохранено');
-    };
+      return res;
+    } catch (err) {
+      // The server re-checks admin rights on every write: a demoted admin drops to privacy.
+      if (err.code === 'admin_only') {
+        state.isAdmin = false;
+        state.moreSub = 'privacy';
+        $sub.textContent = 'Участник чата';
+        if (gen === state.viewGen && state.activeTab === 'more') renderMoreTab();
+      }
+      throw err;
+    }
+  };
 
-    const modsCard = el('div', { class: 'card' }, [
+  // 1. Bot permissions banner (F04)
+  const permSlot = el('div');
+  const syncPermBanner = () => {
+    clear(permSlot);
+    const p = s.bot_permissions;
+    if (!p || !p.probed) return;
+    const lines = [];
+    if (!p.is_admin && p.can_read_all_messages === false) {
+      lines.push(
+        'Дайте боту права администратора, иначе из-за Group Privacy он не видит обычные сообщения.'
+      );
+    }
+    if (
+      p.can_delete_messages === false &&
+      (Number(s.auto_cleanup_secs) > 0 || s.delete_trigger_commands)
+    ) {
+      lines.push(
+        'У бота нет права удалять сообщения: автоочистка и удаление команд не сработают. Выдайте право «Удаление сообщений».'
+      );
+    }
+    if (!lines.length) return;
+    permSlot.appendChild(
+      el('div', { class: 'card' }, [
+        el('div', { class: 'card-title', text: '⚠️ Права бота' }),
+        ...lines.map((text) => el('div', { style: WARN_STYLE, text })),
+      ])
+    );
+  };
+
+  const savePatch = async (patch, moduleKey = null) => {
+    await send('settings', 'PATCH', patch);
+    for (const [key, value] of Object.entries(patch)) {
+      if (key in s) s[key] = value;
+    }
+    if (moduleKey) state.modules[moduleKey] = Boolean(patch[`module_${moduleKey}`]);
+    syncPermBanner();
+  };
+
+  $content.appendChild(permSlot);
+  syncPermBanner();
+
+  // 2. Modules
+  $content.appendChild(
+    el('div', { class: 'card' }, [
       el('div', { class: 'card-title', text: '🧩 Модули чата' }),
       toggleRow('Статистика', s.module_stats, (v) => savePatch({ module_stats: v }, 'stats')),
       toggleRow('Репутация и теги', s.module_reputation, (v) => savePatch({ module_reputation: v }, 'reputation')),
@@ -1879,77 +2256,366 @@ async function renderAdminSettingsSubTab(gen) {
       toggleRow('Челленджи (Токсик, Без мата, Табу)', s.module_challenges, (v) => savePatch({ module_challenges: v }, 'challenges')),
       toggleRow('Анекдоты и мемы', s.module_fun, (v) => savePatch({ module_fun: v }, 'fun')),
       toggleRow('Викторина «Угадай цитату»', s.module_miniapp, (v) => savePatch({ module_miniapp: v }, 'miniapp')),
-    ]);
-    $content.appendChild(modsCard);
+    ])
+  );
 
-    const behavCard = el('div', { class: 'card' }, [
-      el('div', { class: 'card-title', text: '🧹 Очистка, дайджесты и приватность' }),
-      toggleRow('Архив текстов сообщений', s.archive_texts, (v) => savePatch({ archive_texts: v })),
-      toggleRow('Удалять команды-триггеры (+20с)', s.delete_trigger_commands, (v) => savePatch({ delete_trigger_commands: v })),
-      toggleRow('Итоги дня в 21:55', s.daily_summary_enabled, async (v) => {
-        await savePatch({ daily_summary_enabled: v });
-        s.daily_summary_enabled = v;
-        syncDeliveryWarn(s.achievement_delivery, v);
-      }),
-      toggleRow('Недельный дайджест (вс 20:00)', s.weekly_digest_enabled, (v) => savePatch({ weekly_digest_enabled: v })),
-      toggleRow('Уведомления репутации', s.rating_enabled, (v) => savePatch({ rating_enabled: v })),
-      toggleRow('Хардкор «Без мата»', s.nofuck_hardcore, (v) => savePatch({ nofuck_hardcore: v })),
-      toggleRow('Фильтр мата в викторине', s.quiz_profanity_filter, (v) => savePatch({ quiz_profanity_filter: v })),
-      toggleRow('Уведомления о релизах', s.release_notifications, (v) => savePatch({ release_notifications: v })),
-    ]);
+  // 3. Cleanup, summaries, privacy
+  const cleanupPresets = [
+    [0, 'Выкл'],
+    [30, '30с'],
+    [60, '60с'],
+    [120, '120с'],
+    [300, '300с'],
+  ];
+  const cooldownPresets = [
+    [0, 'Выкл'],
+    [5, '5с'],
+    [15, '15с'],
+    [30, '30с'],
+    [60, '60с'],
+  ];
+  const cleanupSecs = Number(s.auto_cleanup_secs) || 0;
+  const cleanupIsCustom = !cleanupPresets.some(([value]) => value === cleanupSecs);
+  const secsLabel = (value) => `${value}с`;
 
-    const deliveryWarn = el('div', {
-      class: 'muted',
-      style: 'font-size:12px;margin-top:6px;color:var(--warn, #e67e22)',
-      text: 'Итоги дня выключены: анонсы достижений в 21:55 доставляться не будут.',
-    });
-    const syncDeliveryWarn = (mode, summaryOn) => {
-      deliveryWarn.style.display = mode === 'summary' && !summaryOn ? 'block' : 'none';
-    };
-    const deliverySel = el('select', {
-      style: 'margin-top:6px;width:100%;padding:8px;border-radius:8px;background:var(--card-bg, rgba(128,128,128,0.12));color:inherit;border:1px solid var(--line, rgba(128,128,128,0.25))',
-    });
-    const deliveryOptions = [
-      ['summary', 'В итогах дня (21:55)', false],
-      ['rare', 'Отдельный пост (эпик и выше)', false],
-      ['off', 'Выключены', false],
-    ];
-    if (s.achievement_delivery === 'all_ephemeral') {
-      deliveryOptions.push(['all_ephemeral', 'Эфемерно (позже)', true]);
-    }
-    for (const [value, label, disabled] of deliveryOptions) {
-      const opt = el('option', { value, text: label, disabled });
-      deliverySel.appendChild(opt);
-    }
-    deliverySel.value = s.achievement_delivery || 'summary';
-    deliverySel.onchange = async () => {
-      const next = deliverySel.value;
-      const prev = s.achievement_delivery;
-      deliverySel.disabled = true;
-      try {
-        await savePatch({ achievement_delivery: next });
-        s.achievement_delivery = next;
-        syncDeliveryWarn(next, s.daily_summary_enabled);
-      } catch (err) {
-        deliverySel.value = prev;
-        showToast(err.message);
-      } finally {
-        deliverySel.disabled = false;
+  const deliveryWarn = el('div', {
+    class: 'muted',
+    style: `${WARN_STYLE};display:none`,
+    text: 'Итоги дня выключены: анонсы достижений в 21:55 доставляться не будут.',
+  });
+  const syncDeliveryWarn = () => {
+    const show = s.achievement_delivery === 'summary' && !s.daily_summary_enabled;
+    deliveryWarn.style.display = show ? 'block' : 'none';
+  };
+
+  const cleanCard = el('div', { class: 'card' }, [
+    el('div', { class: 'card-title', text: '🧹 Очистка, сводки и приватность' }),
+    el('div', { style: FIELD_LABEL_STYLE, text: 'Автоудаление ответов бота' }),
+    presetPills(cleanupPresets, cleanupSecs, (v) => savePatch({ auto_cleanup_secs: v }), secsLabel),
+    cleanupIsCustom
+      ? el('div', {
+          class: 'muted',
+          style: 'font-size:12px;margin-top:4px',
+          text: 'Нестандартное значение задано командой /cleanup.',
+        })
+      : null,
+    toggleRow('Удалять команды-триггеры (+20с)', s.delete_trigger_commands, (v) =>
+      savePatch({ delete_trigger_commands: v })
+    ),
+    fieldBlock(
+      'Общий кулдаун команд',
+      presetPills(
+        cooldownPresets,
+        Number(s.global_cooldown_secs) || 0,
+        (v) => savePatch({ global_cooldown_secs: v }),
+        secsLabel
+      )
+    ),
+    toggleRow('Архив текстов сообщений', s.archive_texts, async (v) => {
+      await savePatch({ archive_texts: v });
+      state.archiveTexts = v;
+    }),
+    toggleRow('Удалять архив при выходе бота из чата', s.delete_archive_on_leave, async (v) => {
+      if (
+        v &&
+        !(await confirmAction(
+          'При выходе бота из чата весь архив текстов будет удален без возможности восстановления. Включить?'
+        ))
+      ) {
+        throw cancelledError();
       }
+      await savePatch({ delete_archive_on_leave: v });
+    }),
+  ]);
+
+  const purgeBtn = el('button', {
+    class: 'btn secondary',
+    type: 'button',
+    style: 'margin-top:10px;color:var(--bad)',
+    text: '🗑 Очистить архив текстов',
+    onClick: async () => {
+      const ok = await confirmAction(
+        'Удалить все сохраненные тексты сообщений этого чата? Действие необратимо.'
+      );
+      if (!ok) return;
+      purgeBtn.disabled = true;
+      try {
+        const res = await send('purge-archive', 'POST', { confirm: true });
+        showToast(`Обезличено сообщений: ${res.redacted}`);
+      } catch (err) {
+        showToast(err?.message || SAVE_FAILED);
+      } finally {
+        purgeBtn.disabled = false;
+      }
+    },
+  });
+  cleanCard.appendChild(purgeBtn);
+
+  if (s.home_thread_id !== null && s.home_thread_id !== undefined) {
+    const resetBtn = el('button', {
+      class: 'pill',
+      type: 'button',
+      text: 'Сбросить',
+      onClick: async () => {
+        resetBtn.disabled = true;
+        try {
+          await savePatch({ reset_home_thread: true });
+          s.home_thread_id = null;
+          homeRow.remove();
+        } catch (err) {
+          resetBtn.disabled = false;
+          showToast(err?.message || SAVE_FAILED);
+        }
+      },
+    });
+    const homeRow = el('div', { class: 'toggle-row' }, [
+      el('span', { text: `Домашняя тема бота: #${s.home_thread_id}` }),
+      resetBtn,
+    ]);
+    cleanCard.appendChild(homeRow);
+  }
+
+  cleanCard.appendChild(
+    toggleRow('Итоги дня в 21:55', s.daily_summary_enabled, async (v) => {
+      await savePatch({ daily_summary_enabled: v });
+      syncDeliveryWarn();
+    })
+  );
+  const deliveryBlock = fieldBlock(
+    '🏆 Анонсы достижений',
+    selectControl(
+      [
+        ['summary', 'В итогах дня (21:55)'],
+        ['rare', 'Отдельный пост (эпик и выше)'],
+        ['off', 'Выключены'],
+      ],
+      s.achievement_delivery || 'summary',
+      async (v) => {
+        await savePatch({ achievement_delivery: v });
+        syncDeliveryWarn();
+      }
+    )
+  );
+  deliveryBlock.appendChild(deliveryWarn);
+  cleanCard.appendChild(deliveryBlock);
+  cleanCard.appendChild(
+    toggleRow('Недельный дайджест (вс 20:00)', s.weekly_digest_enabled, (v) =>
+      savePatch({ weekly_digest_enabled: v })
+    )
+  );
+  cleanCard.appendChild(
+    toggleRow('Недельный мат-квиз', s.mat_weekly_quiz_enabled, (v) =>
+      savePatch({ mat_weekly_quiz_enabled: v })
+    )
+  );
+  cleanCard.appendChild(
+    toggleRow('Уведомления о релизах', s.release_notifications, (v) =>
+      savePatch({ release_notifications: v })
+    )
+  );
+  syncDeliveryWarn();
+  $content.appendChild(cleanCard);
+
+  // 4. Daily games
+  if (s.daily_settings) {
+    const d = s.daily_settings;
+    const saveDaily = async (patch) => {
+      const res = await send('daily', 'PATCH', patch);
+      if (res.daily_settings) Object.assign(d, res.daily_settings);
     };
-    behavCard.appendChild(
-      el('div', { style: 'padding-top:10px;border-top:1px solid var(--line, rgba(128,128,128,0.18));margin-top:6px' }, [
-        el('div', { style: 'font-size:14px;font-weight:500', text: '🏆 Анонсы достижений' }),
-        deliverySel,
-        deliveryWarn,
+    const hours = Array.from({ length: 24 }, (_, h) => [h, `${String(h).padStart(2, '0')}:00`]);
+    $content.appendChild(
+      el('div', { class: 'card' }, [
+        el('div', { class: 'card-title', text: '🎲 Игры дня' }),
+        toggleRow('Пидор дня', d.pidor_enabled, (v) => saveDaily({ pidor_enabled: v })),
+        toggleRow('Человек дня', d.human_enabled, (v) => saveDaily({ human_enabled: v })),
+        toggleRow('Стикер-значок победителя', d.sticker_enabled, (v) => saveDaily({ sticker_enabled: v })),
+        fieldBlock(
+          'Пул участников',
+          selectControl(
+            [
+              ['reg', 'По регистрации (/reg)'],
+              ['active', 'Активные участники'],
+            ],
+            d.pool_mode,
+            (v) => saveDaily({ pool_mode: v })
+          )
+        ),
+        fieldBlock(
+          'Окно активности, дней (от 1 до 365)',
+          numberControl(d.active_days, 1, 365, (v) => saveDaily({ active_days: v })),
+          'Учитывается в режиме «Активные участники».'
+        ),
+        toggleRow('Авторозыгрыш', s.daily_autodraw_enabled, (v) => savePatch({ daily_autodraw_enabled: v })),
+        fieldBlock(
+          'Час авторозыгрыша',
+          selectControl(hours, s.daily_autodraw_hour, (v) => savePatch({ daily_autodraw_hour: Number(v) })),
+          'По часовому поясу чата.'
+        ),
+        fieldBlock(
+          'Часовой пояс',
+          selectControl(ADMIN_TIMEZONES, d.timezone, (v) => saveDaily({ timezone: v }))
+        ),
       ])
     );
-    syncDeliveryWarn(deliverySel.value, s.daily_summary_enabled);
-    $content.appendChild(behavCard);
-  } catch (err) {
-    if (gen !== state.viewGen || !card.isConnected) return;
-    card.textContent = err.message;
   }
+
+  // 5. Quotes
+  if (s.quote_settings) {
+    const q = s.quote_settings;
+    const qo = s.quote_options || {};
+    const saveQuotes = async (patch) => {
+      const res = await send('quotes', 'PATCH', patch);
+      if (res.quote_settings) Object.assign(q, res.quote_settings);
+    };
+    const quoteOptionLabels = {
+      webp: 'Стикер WebP',
+      img: 'Картинка PNG',
+      glass: 'Стекло',
+      classic: 'Классика',
+      aurora: 'Аврора',
+      mesh: 'Градиент',
+      doodle: 'Узор',
+      framed: 'С рамкой контекста',
+      plain: 'Без рамки',
+      off: 'Только целиком',
+    };
+    const quoteSelect = (key, label) =>
+      fieldBlock(
+        label,
+        selectControl(
+          (qo[key] || []).map((value) => [value, quoteOptionLabels[value] || value]),
+          q[key],
+          (v) => saveQuotes({ [key]: v })
+        )
+      );
+    const quoteResetBtn = el('button', {
+      class: 'btn secondary',
+      type: 'button',
+      style: 'margin-top:10px',
+      text: 'Сбросить настройки цитат',
+      onClick: async () => {
+        if (!(await confirmAction('Сбросить настройки цитат к значениям по умолчанию?'))) return;
+        quoteResetBtn.disabled = true;
+        try {
+          await send('quotes', 'PATCH', { reset: true });
+          if (gen === state.viewGen && state.activeTab === 'more') renderMoreTab();
+        } catch (err) {
+          quoteResetBtn.disabled = false;
+          showToast(err?.message || SAVE_FAILED);
+        }
+      },
+    });
+    $content.appendChild(
+      el('div', { class: 'card' }, [
+        el('div', { class: 'card-title', text: '💬 Цитаты' }),
+        toggleRow('Показывать ответ (реплай)', q.include_reply, (v) => saveQuotes({ include_reply: v })),
+        toggleRow('Показывать медиа', q.include_media, (v) => saveQuotes({ include_media: v })),
+        toggleRow('Умная обрезка', q.smart_crop, (v) => saveQuotes({ smart_crop: v })),
+        toggleRow('Значок роли', q.show_role_badge, (v) => saveQuotes({ show_role_badge: v })),
+        toggleRow('Значок темы', q.show_topic_badge, (v) => saveQuotes({ show_topic_badge: v })),
+        quoteSelect('output_format', 'Формат'),
+        quoteSelect('bubble_style', 'Стиль пузыря'),
+        quoteSelect('backdrop_style', 'Фон'),
+        quoteSelect('partial_quote_mode', 'Частичная цитата'),
+        fieldBlock(
+          'Эмодзи стикера',
+          textControl(q.sticker_emoji, 16, (v) => saveQuotes({ sticker_emoji: v }))
+        ),
+        quoteResetBtn,
+      ])
+    );
+  }
+
+  // 6. Reputation and tag votes
+  const repCard = el('div', { class: 'card' }, [
+    el('div', { class: 'card-title', text: '⭐️ Репутация и голосования за теги' }),
+    toggleRow('Уведомления репутации', s.rating_enabled, (v) => savePatch({ rating_enabled: v })),
+    toggleRow('Голосования за теги', s.tag_votes_enabled, (v) => savePatch({ tag_votes_enabled: v })),
+    fieldBlock(
+      'Кворум голосования (от 2 до 10)',
+      numberControl(s.tag_vote_quorum, 2, 10, (v) => savePatch({ tag_vote_quorum: v }))
+    ),
+    fieldBlock(
+      'Длительность голосования, мин (от 5 до 120)',
+      numberControl(s.tag_vote_duration_mins, 5, 120, (v) => savePatch({ tag_vote_duration_mins: v }))
+    ),
+  ]);
+  if (s.rep_triggers) {
+    const editors = [];
+    for (const group of REP_TRIGGER_GROUPS) {
+      const post = async (op, items) => {
+        const res = await send('rep-triggers', 'POST', {
+          is_emoji: group.isEmoji,
+          delta: group.delta,
+          op,
+          items,
+        });
+        if (res.rep_triggers) s.rep_triggers = res.rep_triggers;
+        return s.rep_triggers[group.key] || [];
+      };
+      const editor = chipEditor(group.title, s.rep_triggers[group.key] || [], {
+        placeholder: group.isEmoji ? '🔥 ❤️' : 'база, топ',
+        split: group.isEmoji ? splitEmojis : splitWords,
+        limit: 50,
+        onAdd: (items) => post('add', items),
+        onRemove: (item) => post('remove', [item]),
+      });
+      editors.push([group.key, editor]);
+      repCard.appendChild(editor.node);
+    }
+    const repResetBtn = el('button', {
+      class: 'btn secondary',
+      type: 'button',
+      style: 'margin-top:10px',
+      text: 'Сбросить триггеры к стандартным',
+      onClick: async () => {
+        if (!(await confirmAction('Вернуть стандартные слова и эмодзи репутации?'))) return;
+        repResetBtn.disabled = true;
+        try {
+          const res = await send('rep-triggers', 'POST', { op: 'reset', is_emoji: false, items: [] });
+          if (res.rep_triggers) s.rep_triggers = res.rep_triggers;
+          for (const [key, editor] of editors) editor.render(s.rep_triggers[key] || []);
+        } catch (err) {
+          showToast(err?.message || SAVE_FAILED);
+        } finally {
+          repResetBtn.disabled = false;
+        }
+      },
+    });
+    repCard.appendChild(repResetBtn);
+  }
+  $content.appendChild(repCard);
+
+  // 7. Challenges and custom word dictionaries
+  const dicts = s.word_dicts || { slang: [], toxic: [] };
+  const dictEditor = (category, title) => {
+    const post = async (action, words) => {
+      const res = await send('words-dict', 'POST', { category, action, words });
+      if (res.word_dicts) Object.assign(dicts, res.word_dicts);
+      return dicts[category] || [];
+    };
+    return chipEditor(title, dicts[category] || [], {
+      placeholder: 'слово, еще слово',
+      split: splitWords,
+      limit: 100,
+      onAdd: (words) => post('add', words),
+      onRemove: (word) => post('del', [word]),
+    }).node;
+  };
+  $content.appendChild(
+    el('div', { class: 'card' }, [
+      el('div', { class: 'card-title', text: '🛡 Челленджи и словари слов' }),
+      toggleRow('Хардкор «Без мата»', s.nofuck_hardcore, (v) => savePatch({ nofuck_hardcore: v })),
+      toggleRow('Фильтр мата в викторине', s.quiz_profanity_filter, async (v) => {
+        await savePatch({ quiz_profanity_filter: v });
+        state.profanityFilter = v;
+      }),
+      toggleRow('Табу только для админов', s.taboo_admin_only, (v) => savePatch({ taboo_admin_only: v })),
+      dictEditor('slang', 'Свой сленг'),
+      dictEditor('toxic', 'Свои токсичные слова'),
+    ])
+  );
 }
 
 function toggleRow(label, checked, onChange) {
@@ -1965,7 +2631,7 @@ function toggleRow(label, checked, onChange) {
         await onChange(next);
       } catch (err) {
         input.checked = !next;
-        showToast(err?.message || 'Не удалось сохранить.');
+        if (!err?.cancelled) showToast(err?.message || 'Не удалось сохранить.');
       } finally {
         input.disabled = false;
       }

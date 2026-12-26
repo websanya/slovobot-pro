@@ -632,8 +632,8 @@ async fn try_claim_pending_reveal(
 
 /// Phase A (no advisory lock held across Telegram network I/O):
 /// 1. Checks game enabled and whether today's (or a future TZ-shifted) roll already exists.
-/// 2. In `Reg` mode, reads the caller's participation (never auto-registers) so a first-time
-///    caller is only counted once they explicitly join; respects `/unreg` (`opted_out = TRUE`).
+/// 2. In both pool modes, reads the caller's participation (never auto-registers) to report
+///    `/unreg` (`opted_out = TRUE`) back to the caller.
 /// 3. Fetches chat-scoped eligible candidates using indexed queries (never scanning global `users`).
 pub async fn prepare_daily_roll(
     pool: &PgPool,
@@ -671,13 +671,12 @@ pub async fn prepare_daily_roll(
         return Ok(PrepareRollOutcome::InProgress);
     }
 
-    let mut caller_opted_out = false;
-    if settings.pool_mode == DailyPoolMode::Reg
-        && let Some(uid) = caller_user_id
-    {
-        caller_opted_out =
-            get_caller_participation(pool, chat_id, uid).await? == CallerParticipation::OptedOut;
-    }
+    let caller_opted_out = match caller_user_id {
+        Some(uid) => {
+            get_caller_participation(pool, chat_id, uid).await? == CallerParticipation::OptedOut
+        }
+        None => false,
+    };
 
     let candidates = fetch_eligible_candidates(pool, chat_id, &settings, now).await?;
     if candidates.len() < MIN_PLAYERS {

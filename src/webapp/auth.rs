@@ -387,5 +387,18 @@ mod tests {
             verify_startapp_token(secret, &ach_tok),
             Some((chat_id, LaunchTab::Achievements))
         );
+
+        let admin_tok = encode_startapp_token(secret, chat_id, LaunchTab::Admin);
+        assert!(admin_tok.len() <= 64, "token too long: {}", admin_tok.len());
+        assert!(admin_tok.starts_with("a_"));
+        assert_eq!(
+            verify_startapp_token(secret, &admin_tok),
+            Some((chat_id, LaunchTab::Admin))
+        );
+        // The tab code is covered by the MAC: a hub link cannot be turned into an admin link.
+        assert_eq!(
+            verify_startapp_token(secret, &tok.replacen("h_", "a_", 1)),
+            None
+        );
     }
 }

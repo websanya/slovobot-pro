@@ -1,9 +1,7 @@
 use std::sync::Arc;
 
 use teloxide::prelude::*;
-use teloxide::types::{
-    InlineKeyboardButton, InlineKeyboardMarkup, InputFile, InputSticker, StickerFormat,
-};
+use teloxide::types::{InputFile, InputSticker, StickerFormat};
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
@@ -16,8 +14,8 @@ use crate::observability::{StickerPackOp, StickerPackOutcome};
 
 use super::pack_helpers::{
     extract_emoji_list, is_owner_unavailable, is_sticker_not_found, is_stickerset_full,
-    is_stickerset_invalid, prepare_sticker_source, send_deleted_pack_prompt,
-    send_owner_unreachable_prompt, send_pack_full_prompt,
+    is_stickerset_invalid, prepare_sticker_source, private_start_html, private_start_pack_keyboard,
+    send_deleted_pack_prompt, send_owner_unreachable_prompt, send_pack_full_prompt,
 };
 use super::packs::{
     MAX_REGULAR_STICKERS_PER_PACK, PackCreateError, PendingPackCreation, create_next_pack_locked,
@@ -121,6 +119,8 @@ pub async fn handle_quote_save(
                     source_message_id: Some(replied.id.0),
                     author_user_id: quote_author_uid,
                     custom_title: None,
+                    quote_vote_target: None,
+                    legacy_panel: false,
                 },
             );
             drop(_pack_guard);
@@ -173,6 +173,8 @@ pub async fn handle_quote_save(
                             source_message_id: Some(replied.id.0),
                             author_user_id: quote_author_uid,
                             custom_title: None,
+                            quote_vote_target: None,
+                            legacy_panel: false,
                         },
                     );
                     drop(_pack_guard);
@@ -215,6 +217,8 @@ pub async fn handle_quote_save(
                     source_message_id: Some(replied.id.0),
                     author_user_id: quote_author_uid,
                     custom_title: None,
+                    quote_vote_target: None,
+                    legacy_panel: false,
                 },
             );
             drop(_pack_guard);
@@ -342,6 +346,8 @@ pub async fn handle_quote_save(
                             source_message_id: Some(replied.id.0),
                             author_user_id: quote_author_uid,
                             custom_title: None,
+                            quote_vote_target: None,
+                            legacy_panel: false,
                         },
                     );
                     drop(_pack_guard);
@@ -383,6 +389,8 @@ pub async fn handle_quote_save(
                                     source_message_id: Some(replied.id.0),
                                     author_user_id: quote_author_uid,
                                     custom_title: None,
+                                    quote_vote_target: None,
+                                    legacy_panel: false,
                                 },
                             );
                             drop(_pack_guard);
@@ -520,6 +528,8 @@ pub async fn handle_quote_save(
                                     source_message_id: Some(replied.id.0),
                                     author_user_id: quote_author_uid,
                                     custom_title: None,
+                                    quote_vote_target: None,
+                                    legacy_panel: false,
                                 },
                             );
                             drop(_pack_guard);
@@ -598,7 +608,7 @@ pub async fn handle_quote_save(
             )
             .await?;
         }
-        Err(PackCreateError::AnonymousNeedsButton) => {
+        Err(err @ (PackCreateError::AnonymousNeedsButton | PackCreateError::NeedsPrivateStart)) => {
             let next_idx = quotes::next_pack_index(state.db.pool(), chat_id.0).await?;
             let token = store_pending_pack(
                 state,
@@ -610,42 +620,25 @@ pub async fn handle_quote_save(
                     source_message_id: Some(replied.id.0),
                     author_user_id: quote_author_uid,
                     custom_title: None,
+                    quote_vote_target: None,
+                    legacy_panel: false,
                 },
             );
             drop(_pack_guard);
-            let kb = InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::callback(
-                format!("➕ Создать стикерпак #{next_idx} от моего имени"),
-                format!("qpack:new:{token}"),
-            )]]);
-            let html = format!(
-                "Telegram не позволяет назначить анонимного администратора владельцем стикерпака.\n\
-                 Откройте ЛС с @{}, нажмите /start и подтвердите создание кнопкой ниже.",
-                escape_html(&state.bot_username),
-            );
+            let anonymous = matches!(err, PackCreateError::AnonymousNeedsButton);
             state.outbound.enqueue_ephemeral_markup_html(
                 bot,
                 state,
                 chat_id,
                 thread_id,
                 Some(msg.id),
-                html,
-                kb,
-            );
-        }
-        Err(PackCreateError::NeedsPrivateStart) => {
-            drop(_pack_guard);
-            send_ephemeral_html(
-                bot,
-                state,
-                chat_id,
-                thread_id,
-                Some(msg.id),
-                &format!(
-                    "Чтобы создать стикерпак группы, сначала откройте ЛС с @{} и нажмите /start (требование Telegram), затем повторите <code>/qs</code>.",
-                    escape_html(&state.bot_username)
+                private_start_html(&state.bot_username, anonymous),
+                private_start_pack_keyboard(
+                    &state.bot_username,
+                    format!("➕ Создать стикерпак #{next_idx} и сохранить"),
+                    &token,
                 ),
-            )
-            .await?;
+            );
         }
         Err(PackCreateError::Upstream(err_text)) => {
             warn!(

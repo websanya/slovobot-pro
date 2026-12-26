@@ -16,6 +16,7 @@ pub use actions::handle_quote_action_callback;
 pub use dm_batch::{PendingForwardBatch, enqueue_dm_forwarded_quote, flush_all_dm_batches};
 pub use pack_import::PendingPackImport;
 pub use pack_stickers::{handle_quote_delete, handle_quote_position, handle_quote_save};
+pub(crate) use packs::try_handle_pending_pack_rename;
 pub use packs::{PendingPackCreation, handle_qpack_callback, handle_quote_pack_command};
 pub use qtop::{handle_qtop_callback, handle_sticker_top_command};
 pub use render::{handle_quote_command, message_to_archived};
