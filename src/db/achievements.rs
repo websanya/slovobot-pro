@@ -12,15 +12,16 @@ use tokio_util::sync::CancellationToken;
 use tracing::{info, warn};
 
 use crate::db::stats::AdvisoryLockGuard;
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::features::achievements::{
     ACHIEVEMENTS, AchievementDelivery, AchievementGroup, AchievementRarity, ActivityProgressState,
-    CATALOG_VERSION, CLEAN_SPEECH_STREAK_DAYS, COMEBACK_POST_ACTIVE_DAYS, PendingAnnouncement,
-    QUIZ_STREAK_DAYS, SUMMARY_WINDOW_HOURS, UnlockedBadgeSummary, find_tier, fold_daily_activity,
+    CLEAN_SPEECH_STREAK_DAYS, COMEBACK_POST_ACTIVE_DAYS, PendingAnnouncement, QUIZ_STREAK_DAYS,
+    SUMMARY_WINDOW_HOURS, UnlockedBadgeSummary, find_tier, fold_daily_activity,
     is_system_or_bot_user, max_clean_speech_streak, max_consecutive_dates, overlay_today_activity,
 };
 
 pub const ACHIEVEMENTS_BACKFILL_TASK: &str = "achievements_v1_13";
+pub const ACHIEVEMENTS_BACKFILL_FINGERPRINT: &str = "v1.14.0-mvp20-resumable";
 
 const ACHIEVEMENTS_BACKFILL_LOCK_KEY: i64 = 0x51A0_B070_0013_0034;
 const ACHIEVEMENT_USER_LOCK_SALT: u64 = 0xA11E_7E00_1300_3400;
@@ -68,7 +69,7 @@ pub async fn is_backfill_completed(pool: &PgPool) -> AppResult<bool> {
     .await?;
     Ok(matches!(
         row,
-        Some((true, Some(fp))) if fp == CATALOG_VERSION
+        Some((true, Some(fp))) if fp == ACHIEVEMENTS_BACKFILL_FINGERPRINT
     ))
 }
 
@@ -1342,6 +1343,153 @@ async fn backfill_human_user_batch(
     .await?)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackfillChatOutcome {
+    Completed { processed_users: u64 },
+    Cancelled,
+}
+
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BackfillHookPoint {
+    BeforeQuoteAuthorUpdate { chat_id: i64, author_uid: i64 },
+    BeforePass1User { chat_id: i64, user_id: i64 },
+    BetweenPasses { chat_id: i64 },
+    BeforePass2User { chat_id: i64, user_id: i64 },
+    BeforeCursorSave { chat_id: i64, processed_users: u64 },
+}
+
+async fn session_holds_backfill_lock(conn: &mut PgConnection) -> AppResult<bool> {
+    let holds: bool = sqlx::query_scalar(
+        "SELECT EXISTS ( \
+            SELECT 1 \
+            FROM pg_locks \
+            WHERE locktype = 'advisory' \
+              AND granted \
+              AND pid = pg_backend_pid() \
+              AND objsubid = 1 \
+              AND ((classid::bigint << 32) | (objid::bigint & 4294967295)) = $1 \
+        )",
+    )
+    .bind(ACHIEVEMENTS_BACKFILL_LOCK_KEY)
+    .fetch_one(conn)
+    .await?;
+    Ok(holds)
+}
+
+#[doc(hidden)]
+pub async fn init_backfill_progress_fenced(
+    conn: &mut PgConnection,
+    cursor: i64,
+    fingerprint: &str,
+) -> AppResult<()> {
+    if !session_holds_backfill_lock(conn).await? {
+        return Err(AppError::from(anyhow::anyhow!(
+            "achievements backfill advisory lock lost before init"
+        )));
+    }
+    let res = sqlx::query(
+        "INSERT INTO backfill_progress \
+            (task_name, last_chat_id, last_message_id, processed_rows, fingerprint, completed, updated_at) \
+         SELECT $1, $2, 0, 0, $3, FALSE, NOW() \
+         WHERE EXISTS ( \
+            SELECT 1 \
+            FROM pg_locks \
+            WHERE locktype = 'advisory' \
+              AND granted \
+              AND pid = pg_backend_pid() \
+              AND objsubid = 1 \
+              AND ((classid::bigint << 32) | (objid::bigint & 4294967295)) = $4 \
+         ) \
+         ON CONFLICT (task_name) DO UPDATE SET \
+            last_chat_id = EXCLUDED.last_chat_id, \
+            last_message_id = 0, \
+            fingerprint = EXCLUDED.fingerprint, \
+            completed = FALSE, \
+            processed_rows = CASE \
+                WHEN backfill_progress.fingerprint IS DISTINCT FROM EXCLUDED.fingerprint THEN 0 \
+                ELSE backfill_progress.processed_rows \
+            END, \
+            updated_at = NOW()",
+    )
+    .bind(ACHIEVEMENTS_BACKFILL_TASK)
+    .bind(cursor)
+    .bind(fingerprint)
+    .bind(ACHIEVEMENTS_BACKFILL_LOCK_KEY)
+    .execute(&mut *conn)
+    .await?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::from(anyhow::anyhow!(
+            "achievements backfill advisory lock lost before init"
+        )));
+    }
+    Ok(())
+}
+
+#[doc(hidden)]
+pub async fn advance_backfill_cursor_fenced(
+    conn: &mut PgConnection,
+    chat_id: i64,
+    processed_users: u64,
+) -> AppResult<()> {
+    let res = sqlx::query(
+        "UPDATE backfill_progress \
+         SET last_chat_id = $2, \
+             processed_rows = processed_rows + $3, \
+             updated_at = NOW() \
+         WHERE task_name = $1 \
+           AND EXISTS ( \
+                SELECT 1 \
+                FROM pg_locks \
+                WHERE locktype = 'advisory' \
+                  AND granted \
+                  AND pid = pg_backend_pid() \
+                  AND objsubid = 1 \
+                  AND ((classid::bigint << 32) | (objid::bigint & 4294967295)) = $4 \
+           )",
+    )
+    .bind(ACHIEVEMENTS_BACKFILL_TASK)
+    .bind(chat_id)
+    .bind(processed_users as i64)
+    .bind(ACHIEVEMENTS_BACKFILL_LOCK_KEY)
+    .execute(&mut *conn)
+    .await?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::from(anyhow::anyhow!(
+            "achievements backfill advisory lock lost before cursor update"
+        )));
+    }
+    Ok(())
+}
+
+#[doc(hidden)]
+pub async fn complete_backfill_progress_fenced(conn: &mut PgConnection) -> AppResult<()> {
+    let res = sqlx::query(
+        "UPDATE backfill_progress \
+         SET completed = TRUE, updated_at = NOW() \
+         WHERE task_name = $1 \
+           AND EXISTS ( \
+                SELECT 1 \
+                FROM pg_locks \
+                WHERE locktype = 'advisory' \
+                  AND granted \
+                  AND pid = pg_backend_pid() \
+                  AND objsubid = 1 \
+                  AND ((classid::bigint << 32) | (objid::bigint & 4294967295)) = $2 \
+           )",
+    )
+    .bind(ACHIEVEMENTS_BACKFILL_TASK)
+    .bind(ACHIEVEMENTS_BACKFILL_LOCK_KEY)
+    .execute(&mut *conn)
+    .await?;
+    if res.rows_affected() == 0 {
+        return Err(AppError::from(anyhow::anyhow!(
+            "achievements backfill advisory lock lost before completion"
+        )));
+    }
+    Ok(())
+}
+
 /// Two-pass per-chat backfill: locks quote author updates against `/forget_me`, folds activity
 /// progress for ALL users first (so `#15 rep_favorite` never undercounts higher-UID givers),
 /// then evaluates and grants all 20 achievements with `backfilled = TRUE`.
@@ -1349,14 +1497,28 @@ pub async fn backfill_chat_achievements(
     pool: &PgPool,
     chat_id: i64,
     shutdown: Option<&CancellationToken>,
-) -> AppResult<u64> {
+) -> AppResult<BackfillChatOutcome> {
+    backfill_chat_achievements_with_hook(pool, chat_id, shutdown, |_| async { Ok(()) }).await
+}
+
+#[doc(hidden)]
+pub async fn backfill_chat_achievements_with_hook<F, Fut>(
+    pool: &PgPool,
+    chat_id: i64,
+    shutdown: Option<&CancellationToken>,
+    mut on_hook: F,
+) -> AppResult<BackfillChatOutcome>
+where
+    F: FnMut(BackfillHookPoint) -> Fut,
+    Fut: std::future::Future<Output = AppResult<()>>,
+{
     let Some(archive_texts): Option<bool> =
         sqlx::query_scalar("SELECT archive_texts FROM chats WHERE chat_id = $1")
             .bind(chat_id)
             .fetch_optional(pool)
             .await?
     else {
-        return Ok(0);
+        return Ok(BackfillChatOutcome::Completed { processed_users: 0 });
     };
 
     if archive_texts {
@@ -1386,39 +1548,57 @@ pub async fn backfill_chat_achievements(
 
         for author_uid in candidates {
             if shutdown.is_some_and(CancellationToken::is_cancelled) {
-                return Ok(0);
+                return Ok(BackfillChatOutcome::Cancelled);
             }
-            let mut tx = pool.begin().await?;
-            lock_user_achievements(&mut tx, chat_id, author_uid).await?;
-            if let Err(err) = sqlx::query(
-                "UPDATE sticker_pack_items spi \
-                 SET author_user_id = src.user_id \
-                 FROM messages src \
-                 LEFT JOIN users u ON u.user_id = src.user_id \
-                 WHERE spi.author_user_id IS NULL \
-                   AND spi.source_chat_id = $1 \
-                   AND spi.source_message_id IS NOT NULL \
-                   AND src.chat_id = spi.source_chat_id \
-                   AND src.message_id = spi.source_message_id \
-                   AND src.user_id = $2 \
-                   AND NOT src.text_redacted \
-                   AND src.forward_origin IS NULL \
-                   AND src.sender_chat_id IS NULL \
-                   AND COALESCE(u.is_bot, FALSE) = FALSE \
-                   AND EXISTS (SELECT 1 FROM chats WHERE chat_id = $1 AND archive_texts = TRUE)",
-            )
-            .bind(chat_id)
-            .bind(author_uid)
-            .execute(&mut *tx)
+            if let Err(err) = on_hook(BackfillHookPoint::BeforeQuoteAuthorUpdate {
+                chat_id,
+                author_uid,
+            })
             .await
             {
                 if !chat_exists(pool, chat_id).await? {
-                    return Ok(0);
+                    return Ok(BackfillChatOutcome::Completed { processed_users: 0 });
+                }
+                return Err(err);
+            }
+            if shutdown.is_some_and(CancellationToken::is_cancelled) {
+                return Ok(BackfillChatOutcome::Cancelled);
+            }
+            if let Err(err) = crate::db::stats::with_pg_retry(|| async {
+                let mut tx = pool.begin().await?;
+                lock_user_achievements(&mut tx, chat_id, author_uid).await?;
+                sqlx::query(
+                    "UPDATE sticker_pack_items spi \
+                     SET author_user_id = src.user_id \
+                     FROM messages src \
+                     LEFT JOIN users u ON u.user_id = src.user_id \
+                     WHERE spi.author_user_id IS NULL \
+                       AND spi.source_chat_id = $1 \
+                       AND spi.source_message_id IS NOT NULL \
+                       AND src.chat_id = spi.source_chat_id \
+                       AND src.message_id = spi.source_message_id \
+                       AND src.user_id = $2 \
+                       AND NOT src.text_redacted \
+                       AND src.forward_origin IS NULL \
+                       AND src.sender_chat_id IS NULL \
+                       AND COALESCE(u.is_bot, FALSE) = FALSE \
+                       AND EXISTS (SELECT 1 FROM chats WHERE chat_id = $1 AND archive_texts = TRUE)",
+                )
+                .bind(chat_id)
+                .bind(author_uid)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                Ok::<(), AppError>(())
+            })
+            .await
+            {
+                if !chat_exists(pool, chat_id).await? {
+                    return Ok(BackfillChatOutcome::Completed { processed_users: 0 });
                 }
                 warn!(chat_id, author_uid, error = %err, "sticker_pack_items author backfill failed");
-                return Err(err.into());
+                return Err(err);
             }
-            tx.commit().await?;
         }
     }
 
@@ -1426,7 +1606,10 @@ pub async fn backfill_chat_achievements(
     let mut last_uid: i64 = i64::MIN;
     loop {
         if shutdown.is_some_and(CancellationToken::is_cancelled) {
-            return Ok(0);
+            return Ok(BackfillChatOutcome::Cancelled);
+        }
+        if !chat_exists(pool, chat_id).await? {
+            return Ok(BackfillChatOutcome::Completed { processed_users: 0 });
         }
         let batch = backfill_human_user_batch(pool, chat_id, last_uid).await?;
         let Some(&last) = batch.last() else {
@@ -1434,17 +1617,51 @@ pub async fn backfill_chat_achievements(
         };
         for uid in batch {
             if shutdown.is_some_and(CancellationToken::is_cancelled) {
-                return Ok(0);
+                return Ok(BackfillChatOutcome::Cancelled);
             }
-            if let Err(err) = sync_user_progress_only(pool, chat_id, uid).await {
+            if let Err(err) = on_hook(BackfillHookPoint::BeforePass1User {
+                chat_id,
+                user_id: uid,
+            })
+            .await
+            {
                 if !chat_exists(pool, chat_id).await? {
-                    return Ok(0);
+                    return Ok(BackfillChatOutcome::Completed { processed_users: 0 });
+                }
+                return Err(err);
+            }
+            if !chat_exists(pool, chat_id).await? {
+                return Ok(BackfillChatOutcome::Completed { processed_users: 0 });
+            }
+            if shutdown.is_some_and(CancellationToken::is_cancelled) {
+                return Ok(BackfillChatOutcome::Cancelled);
+            }
+            if let Err(err) =
+                crate::db::stats::with_pg_retry(|| sync_user_progress_only(pool, chat_id, uid))
+                    .await
+            {
+                if !chat_exists(pool, chat_id).await? {
+                    return Ok(BackfillChatOutcome::Completed { processed_users: 0 });
                 }
                 warn!(chat_id, user_id = uid, error = %err, "backfill pass 1 failed for user");
+                return Err(err);
             }
         }
         tokio::task::yield_now().await;
         last_uid = last;
+    }
+
+    if let Err(err) = on_hook(BackfillHookPoint::BetweenPasses { chat_id }).await {
+        if !chat_exists(pool, chat_id).await? {
+            return Ok(BackfillChatOutcome::Completed { processed_users: 0 });
+        }
+        return Err(err);
+    }
+    if !chat_exists(pool, chat_id).await? {
+        return Ok(BackfillChatOutcome::Completed { processed_users: 0 });
+    }
+    if shutdown.is_some_and(CancellationToken::is_cancelled) {
+        return Ok(BackfillChatOutcome::Cancelled);
     }
 
     // Pass 2: evaluate and grant achievements with complete giver progress.
@@ -1452,7 +1669,12 @@ pub async fn backfill_chat_achievements(
     let mut chat_processed: u64 = 0;
     loop {
         if shutdown.is_some_and(CancellationToken::is_cancelled) {
-            return Ok(chat_processed);
+            return Ok(BackfillChatOutcome::Cancelled);
+        }
+        if !chat_exists(pool, chat_id).await? {
+            return Ok(BackfillChatOutcome::Completed {
+                processed_users: chat_processed,
+            });
         }
         let batch = backfill_human_user_batch(pool, chat_id, last_uid).await?;
         let Some(&last) = batch.last() else {
@@ -1460,15 +1682,39 @@ pub async fn backfill_chat_achievements(
         };
         for uid in batch {
             if shutdown.is_some_and(CancellationToken::is_cancelled) {
-                return Ok(chat_processed);
+                return Ok(BackfillChatOutcome::Cancelled);
             }
-            match sync_user(pool, chat_id, uid, true).await {
+            if let Err(err) = on_hook(BackfillHookPoint::BeforePass2User {
+                chat_id,
+                user_id: uid,
+            })
+            .await
+            {
+                if !chat_exists(pool, chat_id).await? {
+                    return Ok(BackfillChatOutcome::Completed {
+                        processed_users: chat_processed,
+                    });
+                }
+                return Err(err);
+            }
+            if !chat_exists(pool, chat_id).await? {
+                return Ok(BackfillChatOutcome::Completed {
+                    processed_users: chat_processed,
+                });
+            }
+            if shutdown.is_some_and(CancellationToken::is_cancelled) {
+                return Ok(BackfillChatOutcome::Cancelled);
+            }
+            match crate::db::stats::with_pg_retry(|| sync_user(pool, chat_id, uid, true)).await {
                 Ok(_) => chat_processed += 1,
                 Err(err) => {
                     if !chat_exists(pool, chat_id).await? {
-                        return Ok(chat_processed);
+                        return Ok(BackfillChatOutcome::Completed {
+                            processed_users: chat_processed,
+                        });
                     }
                     warn!(chat_id, user_id = uid, error = %err, "backfill pass 2 failed for user");
+                    return Err(err);
                 }
             }
         }
@@ -1476,7 +1722,9 @@ pub async fn backfill_chat_achievements(
         last_uid = last;
     }
 
-    Ok(chat_processed)
+    Ok(BackfillChatOutcome::Completed {
+        processed_users: chat_processed,
+    })
 }
 
 fn shutdown_cancelled(shutdown: &Option<CancellationToken>) -> bool {
@@ -1489,20 +1737,39 @@ pub async fn run_achievements_backfill(
     pool: &PgPool,
     shutdown: Option<CancellationToken>,
 ) -> AppResult<u64> {
+    run_achievements_backfill_with_hook(pool, shutdown, |_| async { Ok(()) }).await
+}
+
+#[doc(hidden)]
+pub async fn run_achievements_backfill_with_hook<F, Fut>(
+    pool: &PgPool,
+    shutdown: Option<CancellationToken>,
+    on_hook: F,
+) -> AppResult<u64>
+where
+    F: FnMut(BackfillHookPoint) -> Fut,
+    Fut: std::future::Future<Output = AppResult<()>>,
+{
     let mut guard = AdvisoryLockGuard::new(pool, ACHIEVEMENTS_BACKFILL_LOCK_KEY).await?;
     if !guard.try_lock().await? {
         return Ok(0);
     }
-    let result = run_achievements_backfill_locked(pool, guard.connection(), shutdown).await;
+    let result =
+        run_achievements_backfill_locked(pool, guard.connection(), shutdown, on_hook).await;
     guard.unlock().await;
     result
 }
 
-async fn run_achievements_backfill_locked(
+async fn run_achievements_backfill_locked<F, Fut>(
     pool: &PgPool,
     conn: &mut PgConnection,
     shutdown: Option<CancellationToken>,
-) -> AppResult<u64> {
+    mut on_hook: F,
+) -> AppResult<u64>
+where
+    F: FnMut(BackfillHookPoint) -> Fut,
+    Fut: std::future::Future<Output = AppResult<()>>,
+{
     let row = sqlx::query_as::<_, (i64, Option<String>, bool)>(
         "SELECT last_chat_id, fingerprint, completed \
          FROM backfill_progress WHERE task_name = $1",
@@ -1512,27 +1779,18 @@ async fn run_achievements_backfill_locked(
     .await?;
 
     let mut cursor: i64 = match row {
-        Some((_, Some(fp), true)) if fp == CATALOG_VERSION => return Ok(0),
-        Some((last_chat_id, Some(fp), false)) if fp == CATALOG_VERSION => last_chat_id,
+        Some((_, Some(fp), true)) if fp == ACHIEVEMENTS_BACKFILL_FINGERPRINT => return Ok(0),
+        Some((last_chat_id, Some(fp), false)) if fp == ACHIEVEMENTS_BACKFILL_FINGERPRINT => {
+            last_chat_id
+        }
         _ => i64::MIN,
     };
 
-    sqlx::query(
-        "INSERT INTO backfill_progress \
-            (task_name, last_chat_id, last_message_id, processed_rows, fingerprint, completed, updated_at) \
-         VALUES ($1, $2, 0, 0, $3, FALSE, NOW()) \
-         ON CONFLICT (task_name) DO UPDATE SET \
-            last_chat_id = EXCLUDED.last_chat_id, \
-            last_message_id = 0, \
-            fingerprint = EXCLUDED.fingerprint, \
-            completed = FALSE, \
-            updated_at = NOW()",
-    )
-    .bind(ACHIEVEMENTS_BACKFILL_TASK)
-    .bind(cursor)
-    .bind(CATALOG_VERSION)
-    .execute(&mut *conn)
-    .await?;
+    init_backfill_progress_fenced(conn, cursor, ACHIEVEMENTS_BACKFILL_FINGERPRINT).await?;
+
+    let started_at: DateTime<Utc> = sqlx::query_scalar("SELECT NOW()")
+        .fetch_one(&mut *conn)
+        .await?;
 
     info!(
         task = ACHIEVEMENTS_BACKFILL_TASK,
@@ -1553,12 +1811,37 @@ async fn run_achievements_backfill_locked(
         .await?;
 
         let Some(chat_id) = next_chat else {
-            sqlx::query(
-                "UPDATE backfill_progress SET completed = TRUE, updated_at = NOW() WHERE task_name = $1",
+            let migrated_chats: Vec<i64> = sqlx::query_scalar(
+                "SELECT DISTINCT c.chat_id \
+                 FROM chat_migrations cm \
+                 JOIN chats c ON c.chat_id = cm.new_chat_id \
+                 WHERE cm.migrated_at >= $1 AND c.chat_id < 0 \
+                 ORDER BY c.chat_id ASC",
             )
-            .bind(ACHIEVEMENTS_BACKFILL_TASK)
-            .execute(&mut *conn)
+            .bind(started_at)
+            .fetch_all(&mut *conn)
             .await?;
+
+            for migrated_chat_id in migrated_chats {
+                if shutdown_cancelled(&shutdown) {
+                    return Ok(total);
+                }
+                match backfill_chat_achievements_with_hook(
+                    pool,
+                    migrated_chat_id,
+                    shutdown.as_ref(),
+                    &mut on_hook,
+                )
+                .await?
+                {
+                    BackfillChatOutcome::Cancelled => return Ok(total),
+                    BackfillChatOutcome::Completed { processed_users } => {
+                        total += processed_users;
+                    }
+                }
+            }
+
+            complete_backfill_progress_fenced(conn).await?;
             info!(
                 task = ACHIEVEMENTS_BACKFILL_TASK,
                 total, "achievements backfill completed"
@@ -1566,20 +1849,23 @@ async fn run_achievements_backfill_locked(
             return Ok(total);
         };
 
-        let chat_processed = backfill_chat_achievements(pool, chat_id, shutdown.as_ref()).await?;
-
-        sqlx::query(
-            "UPDATE backfill_progress \
-             SET last_chat_id = $2, processed_rows = processed_rows + $3, updated_at = NOW() \
-             WHERE task_name = $1",
-        )
-        .bind(ACHIEVEMENTS_BACKFILL_TASK)
-        .bind(chat_id)
-        .bind(chat_processed as i64)
-        .execute(&mut *conn)
-        .await?;
-
-        total += chat_processed;
-        cursor = chat_id;
+        match backfill_chat_achievements_with_hook(pool, chat_id, shutdown.as_ref(), &mut on_hook)
+            .await?
+        {
+            BackfillChatOutcome::Cancelled => return Ok(total),
+            BackfillChatOutcome::Completed { processed_users } => {
+                on_hook(BackfillHookPoint::BeforeCursorSave {
+                    chat_id,
+                    processed_users,
+                })
+                .await?;
+                if shutdown_cancelled(&shutdown) {
+                    return Ok(total);
+                }
+                advance_backfill_cursor_fenced(conn, chat_id, processed_users).await?;
+                total += processed_users;
+                cursor = chat_id;
+            }
+        }
     }
 }
