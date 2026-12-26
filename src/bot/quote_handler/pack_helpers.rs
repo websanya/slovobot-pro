@@ -418,6 +418,7 @@ pub(super) fn is_owner_unavailable(err_text: &str) -> bool {
         || u.contains("BOT WAS BLOCKED")
         || u.contains("HAVE NO ACCESS TO THE USER")
         || u.contains("USER NOT FOUND")
+        || u.contains("CAN'T INITIATE CONVERSATION")
 }
 
 pub(super) fn is_title_invalid(err_text: &str) -> bool {

@@ -248,6 +248,7 @@ async fn v1_6_miniapp_quiz_stats_auth_and_summary() {
     let reg3: Value = client
         .post(format!("{base}{reg_path}"))
         .header("Authorization", &auth_u1)
+        .json(&json!({ "registered": true, "confirm_rejoin": true }))
         .send()
         .await
         .unwrap()

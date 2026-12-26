@@ -1166,9 +1166,7 @@ async fn handle_quotes_action(
         }
         _ => return unknown_action(bot, state, q).await,
     };
-    if action != "reset" {
-        quotes::patch_settings(state.db.pool(), chat_id, default_scale, &patch).await?;
-    }
+    quotes::patch_settings(state.db.pool(), chat_id, default_scale, &patch).await?;
     record_audit_change(bot, state, chat_id, false, line).await;
     show_section(bot, state, msg, chat_id, Section::Quotes).await?;
     toast(bot, state, q, "Сохранено").await;
