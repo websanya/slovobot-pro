@@ -5377,6 +5377,21 @@ async fn achievements_v1_14_resumable_backfill_and_fencing() {
         .await
         .unwrap();
     seed_day_messages(pool, OLD_GRP, ALICE, 8, 3, 1).await;
+    // Fold pre-migration daily activity (migrate_chat_id marks copied messages as migrated_history = TRUE)
+    // and seed a rep_ledger row (independent of messages) before migrating.
+    slovobot_pro::db::achievements::sync_user_progress_only(pool, OLD_GRP, ALICE)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO rep_ledger (chat_id, giver_id, target_id, message_id, delta, self_cost, trigger_text, created_at)
+         VALUES ($1, $2, $3, 1, 1, 0, '+', NOW())",
+    )
+    .bind(OLD_GRP)
+    .bind(ALICE)
+    .bind(BOB)
+    .execute(pool)
+    .await
+    .unwrap();
     set_progress(pool, CHAT_A - 1, false, ACHIEVEMENTS_BACKFILL_FINGERPRINT).await;
     let p_mig = pool.clone();
     let migrated = Arc::new(AtomicBool::new(false));
@@ -5399,17 +5414,20 @@ async fn achievements_v1_14_resumable_backfill_and_fencing() {
     .await
     .expect("mid-run migration catch-up must succeed");
     assert!(migrated_check.load(Ordering::SeqCst));
-    let (mig_bf, mig_notified): (bool, Option<DateTime<Utc>>) = sqlx::query_as(
-        "SELECT backfilled, notified_at FROM chat_achievements
-         WHERE chat_id = $1 AND user_id = $2 AND achievement_id = 'stats_regular' AND level = 1",
-    )
-    .bind(NEW_SGRP)
-    .bind(ALICE)
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    assert!(mig_bf);
-    assert!(mig_notified.is_none());
+    for ach_id in ["stats_regular", "rep_first_plus"] {
+        let (mig_bf, mig_notified): (bool, Option<DateTime<Utc>>) = sqlx::query_as(
+            "SELECT backfilled, notified_at FROM chat_achievements
+             WHERE chat_id = $1 AND user_id = $2 AND achievement_id = $3 AND level = 1",
+        )
+        .bind(NEW_SGRP)
+        .bind(ALICE)
+        .bind(ach_id)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert!(mig_bf, "{ach_id} in NEW_SGRP must be backfilled = TRUE");
+        assert!(mig_notified.is_none(), "{ach_id} must not be notified");
+    }
     assert!(is_backfill_completed(pool).await.unwrap());
 
     cleanup(pool).await;
