@@ -32,8 +32,8 @@ macro_rules! labels {
         }
     };
 }
-labels!(UpdateKind { Message => "message", EditedMessage => "edited_message", MessageReaction => "message_reaction", MyChatMember => "my_chat_member", CallbackQuery => "callback_query" });
-labels!(HandlerKind { Message => "message", EditedMessage => "edited_message", MessageReaction => "message_reaction", MyChatMember => "my_chat_member", CallbackQuery => "callback_query", OffloadedCommand => "offloaded_command", DmBatch => "dm_batch" });
+labels!(UpdateKind { Message => "message", EditedMessage => "edited_message", MessageReaction => "message_reaction", MyChatMember => "my_chat_member", CallbackQuery => "callback_query", InlineQuery => "inline_query" });
+labels!(HandlerKind { Message => "message", EditedMessage => "edited_message", MessageReaction => "message_reaction", MyChatMember => "my_chat_member", CallbackQuery => "callback_query", InlineQuery => "inline_query", OffloadedCommand => "offloaded_command", DmBatch => "dm_batch" });
 labels!(TwemojiOutcome { RamHit => "ram_hit", DiskHit => "disk_hit", NetworkOk => "network_ok", NotFound => "not_found", Error => "error", OfflineSkip => "offline_skip" });
 labels!(AnekdotOutcome { Ok => "ok", Empty => "empty", Error => "error" });
 labels!(AnekdotSource { Db => "db", Remote => "remote" });
@@ -139,6 +139,7 @@ pub struct Metrics {
     pub cleanup_deleted_total: AtomicU64,
     pub cleanup_cancelled_total: AtomicU64,
     pub inline_queries_total: AtomicU64,
+    pub inline_chosen_total: AtomicU64,
     pub guest_queries_total: AtomicU64,
     pub profanity_words_detected_total: AtomicU64,
     pub rich_message_fallbacks_total: AtomicU64,
@@ -218,6 +219,7 @@ impl Default for Metrics {
             cleanup_deleted_total: AtomicU64::new(0),
             cleanup_cancelled_total: AtomicU64::new(0),
             inline_queries_total: AtomicU64::new(0),
+            inline_chosen_total: AtomicU64::new(0),
             guest_queries_total: AtomicU64::new(0),
             profanity_words_detected_total: AtomicU64::new(0),
             rich_message_fallbacks_total: AtomicU64::new(0),
@@ -497,6 +499,9 @@ impl Metrics {
     pub fn record_inline_query(&self) {
         self.inline_queries_total.fetch_add(1, Ordering::Relaxed);
     }
+    pub fn record_inline_chosen(&self) {
+        self.inline_chosen_total.fetch_add(1, Ordering::Relaxed);
+    }
     pub fn record_command_duration_ms(&self, ms: u64) {
         self.command_duration.record(&COMMAND_BOUNDS, ms);
     }
@@ -640,6 +645,10 @@ impl Metrics {
             (
                 "slovobot_inline_queries_total",
                 self.inline_queries_total.load(Ordering::Relaxed),
+            ),
+            (
+                "slovobot_inline_chosen_total",
+                self.inline_chosen_total.load(Ordering::Relaxed),
             ),
         ] {
             writeln!(output, "# TYPE {name} counter\n{name} {value}").unwrap();

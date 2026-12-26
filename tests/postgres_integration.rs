@@ -1818,6 +1818,9 @@ fn test_bot_state(db: &Database) -> (AppBot, AppState) {
         aggregated_slots: Default::default(),
         achievement_dirty: Default::default(),
         achievement_sync_debounce: Cache::new(100),
+        inline_state: Arc::new(slovobot_pro::bot::inline::InlineRuntimeState::new(
+            "test-token",
+        )),
         openai_oauth: None,
     };
     (bot, state)

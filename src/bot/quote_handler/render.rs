@@ -18,6 +18,7 @@ use crate::bot::telegram::{
     extract_special_card, extract_sticker_meta_json, is_forum_chat, is_group_chat,
     lookup_command_owner, record_bot_message_owner, record_bot_message_trigger, resolve_role_badge,
     send_ephemeral_html, send_png_photo_with_markup, send_webp_sticker,
+    send_webp_sticker_with_markup,
 };
 use crate::bot::{AppBot, AppState};
 use crate::db::archive::{self, ArchivedMessage, UserRow};
@@ -140,6 +141,162 @@ fn has_quote_preview(media_type: &str) -> bool {
     )
 }
 
+/// Render the caller's own text as a personal QuotLy WebP sticker in DM and cache
+/// the Telegram `file_id` under an owner-scoped token for inline `qst:<token>` sharing.
+/// Returns `Ok(true)` when the request reached a terminal outcome, or `Ok(false)` when
+/// the renderer was busy / failed so callers can restore a single-use draft token.
+#[cfg(feature = "quotes")]
+pub async fn handle_personal_inline_quote_sticker(
+    bot: &AppBot,
+    state: &AppState,
+    msg: &Message,
+    raw_text: &str,
+) -> AppResult<bool> {
+    if !msg.chat.is_private() {
+        return Ok(true);
+    }
+    let chat_id = msg.chat.id;
+    let thread_id = msg.thread_id;
+    let Some(from) = msg.from.as_ref() else {
+        send_ephemeral_html(
+            bot,
+            state,
+            chat_id,
+            thread_id,
+            Some(msg.id),
+            "Не удалось определить автора. Попробуйте еще раз.",
+        )
+        .await?;
+        return Ok(true);
+    };
+    let uid = from.id.0;
+    let uid_i64 = i64::try_from(uid).unwrap_or(0);
+    let clean_text: String = raw_text.trim().chars().take(500).collect();
+    if clean_text.is_empty() {
+        send_ephemeral_html(
+            bot,
+            state,
+            chat_id,
+            thread_id,
+            Some(msg.id),
+            "Напишите текст после <code>/q</code>, чтобы собрать стикер цитаты.",
+        )
+        .await?;
+        return Ok(true);
+    }
+    let Ok(_permit) = state.renderer.try_admit() else {
+        send_ephemeral_html(bot, state, chat_id, thread_id, Some(msg.id), QUOTE_BUSY).await?;
+        return Ok(false);
+    };
+
+    let avatar_rgba = fetch_user_avatar(bot, state, uid_i64).await;
+    let emoji_status = match fetch_user_active_emoji_status_id(bot, state, uid_i64).await {
+        Some(status_id) => {
+            let mut ids = HashSet::new();
+            ids.insert(status_id.clone());
+            let batch = fetch_custom_emojis_batch(bot, state, ids).await;
+            batch.get(&status_id).map(|ce| QuoteStatusEmoji {
+                image: Arc::clone(&ce.image),
+                needs_repainting: ce.needs_repainting,
+            })
+        }
+        None => None,
+    };
+
+    let bubbles = vec![QuoteBubbleInput {
+        sender_id: uid_i64,
+        sender_name: from.full_name(),
+        role_badge: None,
+        topic_name: None,
+        avatar_rgba,
+        emoji_status,
+        text: clean_text.clone(),
+        entities: Vec::new(),
+        quoted_fragment: None,
+        reply: None,
+        media_rgba: None,
+        media_kind: QuoteMediaKind::Photo,
+        album_media: Vec::new(),
+        special: None,
+        custom_emojis: HashMap::new(),
+    }];
+    let twemoji_texts = collect_twemoji_texts(&bubbles);
+    let twemoji_map = state
+        .assets
+        .prefetch_twemojis_for_texts(twemoji_texts)
+        .await;
+
+    let started = Instant::now();
+    let job = QuoteRenderJob {
+        messages: bubbles,
+        scale: state.cfg.quotes.default_scale.clamp(1.0, 4.0),
+        style: QuoteBubbleStyle::Glass,
+        output_format: QuoteOutputFormat::WebpSticker {
+            exact_512_edge: false,
+        },
+        show_role_badge: false,
+        show_topic_badge: false,
+        smart_crop: false,
+        twemoji_map,
+    };
+    let rendered = match state.renderer.render(job).await {
+        Ok(r) => {
+            state
+                .metrics
+                .record_quote_render_ms(started.elapsed().as_millis() as u64);
+            r
+        }
+        Err(err) => {
+            state.metrics.record_quote_render_failure();
+            warn!(target: super::LOG_TARGET, error = %err, "personal inline quote sticker render failed");
+            send_ephemeral_html(
+                bot,
+                state,
+                chat_id,
+                thread_id,
+                Some(msg.id),
+                "Не удалось отрисовать стикер. Попробуйте еще раз.",
+            )
+            .await?;
+            return Ok(false);
+        }
+    };
+
+    let token = state.inline_state.new_quote_token();
+    let markup = teloxide::types::InlineKeyboardMarkup::new(vec![
+        vec![teloxide::types::InlineKeyboardButton::switch_inline_query(
+            "📤 Отправить в другой чат",
+            format!("qst:{token}"),
+        )],
+        vec![teloxide::types::InlineKeyboardButton::callback(
+            "🗑 Удалить",
+            format!("del:{uid}"),
+        )],
+    ]);
+    let sent = send_webp_sticker_with_markup(
+        bot,
+        &state.metrics,
+        chat_id,
+        thread_id,
+        Some(msg.id),
+        rendered.bytes,
+        Some(markup),
+    )
+    .await?;
+    record_bot_message_owner(state, chat_id, sent.id, Some(uid_i64));
+    if let Some(sticker) = sent.sticker() {
+        let preview_title: String = clean_text.chars().take(64).collect();
+        state.inline_state.store_quote_sticker_with_token(
+            uid,
+            token,
+            &clean_text,
+            sticker.file.id.0.clone(),
+            preview_title,
+        );
+    }
+    Ok(true)
+}
+
 /// Handle `/q` command in group or DM.
 pub async fn handle_quote_command(
     bot: &AppBot,
@@ -154,6 +311,11 @@ pub async fn handle_quote_command(
         .reply_to_message()
         .filter(|r| !(msg.is_topic_message && Some(r.id.0) == msg.thread_id.map(|t| t.0.0)))
     else {
+        #[cfg(feature = "quotes")]
+        if msg.chat.is_private() && !args.trim().is_empty() {
+            let _ = handle_personal_inline_quote_sticker(bot, state, msg, args).await?;
+            return Ok(());
+        }
         let messages = &state.cfg.messages;
         let intro = if msg.chat.is_private() {
             &messages.quote_private_intro

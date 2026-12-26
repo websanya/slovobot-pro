@@ -163,6 +163,9 @@ impl TestContext {
             aggregated_slots: Default::default(),
             achievement_dirty: Default::default(),
             achievement_sync_debounce: Cache::new(100),
+            inline_state: Arc::new(slovobot_pro::bot::inline::InlineRuntimeState::new(
+                "test-token",
+            )),
             openai_oauth: None,
         };
         Some(Self { mock, bot, state })
@@ -374,6 +377,7 @@ pub(crate) async fn chat_settings(pool: &PgPool, chat_id: i64) -> (bool, bool, b
 
 mod admin_privacy;
 mod fun_observability;
+mod inline_mode;
 mod miniapp_summary;
 mod quotes_packs;
 mod reputation_challenges;

@@ -1553,11 +1553,19 @@ pub async fn migrate_chat_id(
     .execute(&mut *tx)
     .await?;
 
-    // Merge usage_count on any duplicate media_pool rows that already landed in `new_chat_id`
+    // Merge usage_count and inline publication metadata on any duplicate media_pool rows
     let merged_media = sqlx::query_scalar::<_, i64>(
         r#"
         UPDATE media_pool new_m
         SET usage_count = new_m.usage_count + old_m.usage_count,
+            inline_public = (new_m.inline_public OR old_m.inline_public)
+                AND new_m.status <> 'banned'
+                AND old_m.status <> 'banned',
+            media_format = COALESCE(new_m.media_format, old_m.media_format),
+            emoji = COALESCE(new_m.emoji, old_m.emoji),
+            inline_tags = COALESCE(new_m.inline_tags, old_m.inline_tags),
+            inline_approved_by = COALESCE(new_m.inline_approved_by, old_m.inline_approved_by),
+            inline_approved_at = COALESCE(new_m.inline_approved_at, old_m.inline_approved_at),
             updated_at = NOW()
         FROM media_pool old_m
         WHERE old_m.source_chat_id = $1

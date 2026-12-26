@@ -748,6 +748,9 @@ async fn async_main(action: CliAction) -> Result<()> {
             .max_capacity(20_000)
             .time_to_live(Duration::from_secs(300))
             .build(),
+        inline_state: Arc::new(slovobot_pro::bot::inline::InlineRuntimeState::new(
+            &cfg.telegram.token,
+        )),
         openai_oauth: cfg
             .summary
             .enabled
@@ -879,6 +882,10 @@ async fn async_main(action: CliAction) -> Result<()> {
         .branch(Update::filter_callback_query().endpoint(handle_callback_query))
         .branch(Update::filter_inline_query().endpoint(handle_inline_query))
         .branch(
+            Update::filter_chosen_inline_result()
+                .endpoint(slovobot_pro::bot::inline::handle_chosen_inline_result),
+        )
+        .branch(
             dptree::filter(|u: Update| matches!(u.kind, teloxide::types::UpdateKind::Error(_)))
                 .endpoint(slovobot_pro::bot::inline::handle_guest_or_unknown_update),
         );
@@ -921,22 +928,33 @@ async fn async_main(action: CliAction) -> Result<()> {
         rx,
     )) = webhook_rx
     {
-        use teloxide::payloads::SetWebhookSetters;
-        use teloxide::types::AllowedUpdate;
         let parsed_url = url::Url::parse(&webhook_url).context("invalid TELEGRAM_WEBHOOK_URL")?;
-        let allowed = vec![
-            AllowedUpdate::Message,
-            AllowedUpdate::EditedMessage,
-            AllowedUpdate::CallbackQuery,
-            AllowedUpdate::InlineQuery,
-            AllowedUpdate::MyChatMember,
-            AllowedUpdate::MessageReaction,
-            AllowedUpdate::MessageReactionCount,
+        let mut allowed_updates = vec![
+            "message",
+            "edited_message",
+            "callback_query",
+            "inline_query",
+            "my_chat_member",
+            "message_reaction",
+            "message_reaction_count",
+            "guest_message",
         ];
-        bot.set_webhook(parsed_url)
-            .secret_token(webhook_secret)
-            .allowed_updates(allowed)
+        if cfg.telegram.inline_feedback_enabled {
+            allowed_updates.push("chosen_inline_result");
+        }
+        bot.inner()
+            .raw()
+            .call::<_, bool>(
+                "setWebhook",
+                &serde_json::json!({
+                    "url": parsed_url.as_str(),
+                    "secret_token": webhook_secret,
+                    "allowed_updates": allowed_updates,
+                }),
+                Duration::from_secs(15),
+            )
             .await
+            .map_err(|err| err.request_error)
             .context("failed to register Telegram webhook")?;
         info!(webhook_url = %webhook_url, "starting slovobot-pro webhook dispatcher");
 
