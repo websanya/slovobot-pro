@@ -104,14 +104,7 @@ pub(super) async fn import_external_pack_locked(
     static_items.truncate(MAX_REGULAR_STICKERS_PER_PACK as usize);
 
     let is_anon_caller = caller_uid.is_none() || caller_uid == Some(GROUP_ANONYMOUS_BOT_ID);
-    let owner_candidates = resolve_new_pack_owners(
-        bot,
-        state,
-        chat_id,
-        caller_uid,
-        state.cfg.telegram.owner_user_id,
-    )
-    .await;
+    let owner_candidates = resolve_new_pack_owners(caller_uid);
     if owner_candidates.is_empty() {
         return Err(if is_anon_caller {
             PackImportError::AnonymousNeedsButton {

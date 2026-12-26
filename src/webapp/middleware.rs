@@ -141,6 +141,11 @@ fn normalize_webapp_route(path: &str) -> &'static str {
         return "quotes";
     }
     if path.starts_with("/api/v1/chats/") {
+        // All admin endpoints share one label. Checked first: `/admin/quotes` would
+        // otherwise fall into the `/quotes` branch below.
+        if path.contains("/admin/") {
+            return "admin_settings";
+        }
         if path.ends_with("/today") {
             return "today";
         }
@@ -155,9 +160,6 @@ fn normalize_webapp_route(path: &str) -> &'static str {
         }
         if path.contains("/privacy") {
             return "privacy";
-        }
-        if path.ends_with("/admin/settings") {
-            return "admin_settings";
         }
         if path.ends_with("/publish") {
             return "publish";
@@ -342,7 +344,7 @@ pub async fn verify_chat_admin_fresh(
         return Err(api_error(
             StatusCode::FORBIDDEN,
             "admin_only",
-            "Менять настройки викторины могут только администраторы чата.",
+            "Менять настройки чата могут только администраторы.",
         ));
     }
     Ok(())
@@ -415,6 +417,7 @@ async fn verify_chat_access(
         ChatMemberKind::Restricted(r) if r.is_member => MemberAccess::Member,
         _ => {
             rt.member_cache.invalidate(&(chat_id, user_id)).await;
+            rt.state.admin_status_cache.invalidate(&(chat_id, uid));
             return Err(api_error(
                 StatusCode::FORBIDDEN,
                 "not_member",
@@ -422,6 +425,12 @@ async fn verify_chat_access(
             ));
         }
     };
+
+    if !allow_cache && access == MemberAccess::Member {
+        // A fresh check saw a non-admin: drop the bot-side admin cache so a demoted
+        // admin loses privileged commands immediately.
+        rt.state.admin_status_cache.invalidate(&(chat_id, uid));
+    }
 
     rt.member_cache.insert((chat_id, user_id), access).await;
     Ok(access)
@@ -487,5 +496,39 @@ pub(crate) async fn resolve_chat_timezone(pool: &sqlx::PgPool, chat_id: i64) -> 
             );
             "Europe/Moscow".to_owned()
         }
+    }
+}
+
+/// Drops the cached chat timezone after an admin changes it.
+#[cfg_attr(not(feature = "daily"), allow(dead_code))]
+pub(crate) async fn invalidate_chat_timezone_cache(chat_id: i64) {
+    CHAT_TIMEZONE_CACHE.invalidate(&chat_id).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_webapp_route;
+
+    #[test]
+    fn admin_routes_share_one_metrics_label() {
+        for tail in [
+            "settings",
+            "daily",
+            "quotes",
+            "rep-triggers",
+            "words-dict",
+            "purge-archive",
+        ] {
+            let path = format!("/api/v1/chats/-100123/admin/{tail}");
+            assert_eq!(normalize_webapp_route(&path), "admin_settings", "{path}");
+        }
+        assert_eq!(
+            normalize_webapp_route("/api/v1/chats/-100123/quotes"),
+            "quotes"
+        );
+        assert_eq!(
+            normalize_webapp_route("/api/v1/chats/-100123/games/reg"),
+            "games"
+        );
     }
 }

@@ -55,7 +55,7 @@ pub async fn handle_callback_query(
         {
             if matches!(
                 prefix,
-                "nm" | "st" | "tp" | "daystats" | "qtop" | "wt" | "mat"
+                "nm" | "st" | "tp" | "daystats" | "dset" | "qtop" | "wt" | "mat"
             ) {
                 let _ = crate::bot::telegram::refresh_interactive_panel_cleanup(
                     &bot,
@@ -147,12 +147,14 @@ pub async fn handle_callback_query(
                     }
                 }
                 #[cfg(feature = "daily")]
-                "daystats" | "dg" => {
+                "daystats" | "dg" | "dset" => {
                     if callback_module_enabled(&state, &q, modules::FeatureModule::Daily).await? {
-                        if data.starts_with("dg:") {
-                            daily_games::handle_daily_reg_callback(&bot, &state, &q).await
-                        } else {
-                            daily_games::handle_daystats_callback(&bot, &state, &q).await
+                        match prefix {
+                            "dg" => daily_games::handle_daily_reg_callback(&bot, &state, &q).await,
+                            "dset" => {
+                                daily_games::handle_day_settings_callback(&bot, &state, &q).await
+                            }
+                            _ => daily_games::handle_daystats_callback(&bot, &state, &q).await,
                         }
                     } else {
                         bot.answer_callback_query(q.id.clone())

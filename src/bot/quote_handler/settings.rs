@@ -1,6 +1,6 @@
 use teloxide::payloads::{AnswerCallbackQuerySetters, EditMessageTextSetters};
 use teloxide::prelude::*;
-use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, ParseMode};
+use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, ParseMode};
 
 use crate::bot::telegram::{
     delete_bot_message_group_with_trigger, fallback_reply_trigger_id, is_chat_admin_cached,
@@ -8,7 +8,7 @@ use crate::bot::telegram::{
     refresh_interactive_panel_cleanup, send_ephemeral_html,
 };
 use crate::bot::{AppBot, AppState};
-use crate::db::quotes::{self, QuoteSettings};
+use crate::db::quotes::{self, QuoteSettings, QuoteSettingsPatch};
 use crate::error::AppResult;
 use crate::render::{PartialQuoteMode, QuoteBackdrop, QuoteBubbleStyle};
 
@@ -41,6 +41,7 @@ pub async fn handle_qsettings_command(
         &settings,
         is_group_chat(&msg.chat),
         is_forum_chat(&msg.chat),
+        &state.bot_username,
     );
 
     state.outbound.enqueue_ephemeral_markup_html(
@@ -159,62 +160,114 @@ pub async fn handle_qsettings_callback(
         return Ok(());
     }
 
+    let default_scale = state.cfg.quotes.default_scale;
     let mut settings =
-        quotes::get_or_default_settings(state.db.pool(), scope_id, state.cfg.quotes.default_scale)
-            .await?;
+        quotes::get_or_default_settings(state.db.pool(), scope_id, default_scale).await?;
 
+    if action == "preview" {
+        refresh_interactive_panel_cleanup(bot, state, msg.chat.id, msg.id).await?;
+        let reply = match crate::bot::dm_settings::send_quote_preview(bot, state, msg, &settings)
+            .await
+        {
+            Ok(()) => "Пример цитаты отправлен.",
+            Err(err) => {
+                tracing::warn!(chat_id = msg.chat.id.0, error = %err, "qsettings preview failed");
+                "Не удалось отправить пример цитаты."
+            }
+        };
+        let _ = bot
+            .answer_callback_query(q.id.clone())
+            .text(reply)
+            .await
+            .inspect_err(|err| state.metrics.record_telegram_error(err));
+        return Ok(());
+    }
+
+    let mut patch = QuoteSettingsPatch::default();
     match action {
         "fmt" => {
-            settings.output_format = match settings.output_format.as_str() {
-                "webp" => "img".to_owned(),
-                _ => "webp".to_owned(),
+            let next = match settings.output_format.as_str() {
+                "webp" => "img",
+                _ => "webp",
             };
+            patch.output_format = Some(next.to_owned());
         }
         "style" => {
-            settings.bubble_style = if settings.bubble_style.eq_ignore_ascii_case("classic") {
-                "glass".to_owned()
+            let next = if settings.bubble_style.eq_ignore_ascii_case("classic") {
+                "glass"
             } else {
-                "classic".to_owned()
+                "classic"
             };
+            patch.bubble_style = Some(next.to_owned());
         }
         "bg" => {
-            settings.backdrop_style = match settings.backdrop_style.as_str() {
-                "aurora" => "mesh".to_owned(),
-                "mesh" => "doodle".to_owned(),
-                _ => "aurora".to_owned(),
+            let next = match settings.backdrop_style.as_str() {
+                "aurora" => "mesh",
+                "mesh" => "doodle",
+                _ => "aurora",
             };
+            patch.backdrop_style = Some(next.to_owned());
         }
         "partial" => {
-            settings.partial_quote_mode = match settings.partial_quote_mode.as_str() {
-                "framed" => "plain".to_owned(),
-                "plain" => "off".to_owned(),
-                _ => "framed".to_owned(),
+            let next = match settings.partial_quote_mode.as_str() {
+                "framed" => "plain",
+                "plain" => "off",
+                _ => "framed",
             };
+            patch.partial_quote_mode = Some(next.to_owned());
         }
-        "topic" => settings.show_topic_badge = !settings.show_topic_badge,
-        "reply" => settings.include_reply = !settings.include_reply,
-        "media" => settings.include_media = !settings.include_media,
-        "crop" => settings.smart_crop = !settings.smart_crop,
-        "role" => settings.show_role_badge = !settings.show_role_badge,
-        "emoji" if scope_id < 0 => cycle_pack_emoji(&mut settings),
-        "reset" => {
-            settings = QuoteSettings::default_for(scope_id, state.cfg.quotes.default_scale);
+        "topic" => patch.show_topic_badge = Some(!settings.show_topic_badge),
+        "reply" => patch.include_reply = Some(!settings.include_reply),
+        "media" => patch.include_media = Some(!settings.include_media),
+        "crop" => patch.smart_crop = Some(!settings.smart_crop),
+        "role" => patch.show_role_badge = Some(!settings.show_role_badge),
+        "emoji" if scope_id < 0 => {
+            cycle_pack_emoji(&mut settings);
+            patch.sticker_emoji = Some(settings.sticker_emoji.clone());
         }
+        "reset" => {}
         _ => return Ok(()),
     }
 
     refresh_interactive_panel_cleanup(bot, state, msg.chat.id, msg.id).await?;
-    quotes::upsert_settings(state.db.pool(), &settings).await?;
+    let settings = if action == "reset" {
+        let defaults = QuoteSettings::default_for(scope_id, default_scale);
+        let reset_patch = QuoteSettingsPatch {
+            output_format: Some(defaults.output_format.clone()),
+            include_reply: Some(defaults.include_reply),
+            include_media: Some(defaults.include_media),
+            smart_crop: Some(defaults.smart_crop),
+            show_role_badge: Some(defaults.show_role_badge),
+            show_topic_badge: Some(defaults.show_topic_badge),
+            bubble_style: Some(defaults.bubble_style.clone()),
+            backdrop_style: Some(defaults.backdrop_style.clone()),
+            partial_quote_mode: Some(defaults.partial_quote_mode.clone()),
+            sticker_emoji: Some(defaults.sticker_emoji.clone()),
+            active_pack_id: None,
+            scale: None,
+        };
+        quotes::patch_settings(state.db.pool(), scope_id, default_scale, &reset_patch).await?
+    } else {
+        quotes::patch_settings(state.db.pool(), scope_id, default_scale, &patch).await?
+    };
     let (text, kb) = render_qsettings_ui(
         &settings,
         is_group_chat(&msg.chat),
         is_forum_chat(&msg.chat),
+        &state.bot_username,
     );
 
     let _ = bot
         .edit_message_text(msg.chat.id, msg.id, text)
         .parse_mode(ParseMode::Html)
         .reply_markup(kb)
+        .link_preview_options(LinkPreviewOptions {
+            is_disabled: true,
+            url: None,
+            prefer_small_media: false,
+            prefer_large_media: false,
+            show_above_text: false,
+        })
         .await
         .inspect_err(|err| state.metrics.record_telegram_error(err));
     let _ = bot
@@ -238,6 +291,7 @@ fn render_qsettings_ui(
     s: &QuoteSettings,
     is_group: bool,
     is_forum: bool,
+    bot_username: &str,
 ) -> (String, InlineKeyboardMarkup) {
     let on_off = |b: bool| if b { "Вкл." } else { "Выкл." };
     let fmt_label = match s.output_format.as_str() {
@@ -263,17 +317,29 @@ fn render_qsettings_ui(
     } else {
         "Действуют на ваши личные цитаты."
     };
+    let dm_link = if s.scope_id < 0 && !bot_username.is_empty() {
+        format!(
+            "\n\n<a href=\"https://t.me/{bot_username}?start=cfg_{}_quotes\">Открыть в ЛС</a>",
+            s.scope_id
+        )
+    } else {
+        String::new()
+    };
     let text = format!(
         "⚙️ <b>Настройки цитат</b>\n\
          <i>{scope_note}</i>\n\n\
          <b>Формат:</b> {fmt_label}\n\
          <b>Стиль:</b> {style_label}\n\
-         <b>Фон</b> (<code>/q i</code>): {bg_label}"
+         <b>Фон</b> (<code>/q i</code>): {bg_label}{dm_link}"
     );
 
     let sc = s.scope_id;
     let button =
         |label, action| InlineKeyboardButton::callback(label, format!("qset:{sc}:{action}"));
+    let mut preview_row = vec![button("👁 Пример".to_owned(), "preview")];
+    if sc < 0 {
+        preview_row.push(button(format!("✨ Эмодзи: {}", s.sticker_emoji), "emoji"));
+    }
     let mut rows = vec![
         vec![button(format!("🖥 Формат: {fmt_label}"), "fmt")],
         vec![
@@ -289,6 +355,7 @@ fn render_qsettings_ui(
             format!("🖼 Умная обрезка: {}", on_off(s.smart_crop)),
             "crop",
         )],
+        preview_row,
         vec![button("↩️ Сбросить".to_owned(), "reset")],
     ];
     if is_group {

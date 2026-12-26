@@ -83,6 +83,67 @@ const RU_STOP_WORDS: &[&str] = &[
     "эту",
 ];
 
+/// Одна графема является эмодзи. Чистый ASCII отклоняется, кроме keycap.
+pub fn is_emoji_grapheme(g: &str) -> bool {
+    let mut chars = g.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    // ASCII-основа допустима только в keycap: [0-9#*] + U+FE0F? + U+20E3.
+    if first.is_ascii() {
+        return matches!(first, '0'..='9' | '#' | '*')
+            && matches!(chars.as_str(), "\u{20E3}" | "\u{FE0F}\u{20E3}");
+    }
+    match u32::from(first) {
+        // Одиночный модификатор тона кожи.
+        0x1F3FB..=0x1F3FF => false,
+        // Флаг: только пара региональных индикаторов.
+        0x1F1E6..=0x1F1FF => chars
+            .next()
+            .is_some_and(|c| matches!(u32::from(c), 0x1F1E6..=0x1F1FF)),
+        code => matches!(
+            code,
+            0x203C
+                | 0x2049
+                | 0x2122
+                | 0x2139
+                | 0x2194..=0x21AA
+                | 0x2300..=0x23FF
+                | 0x24C2
+                | 0x25AA..=0x25AB
+                | 0x25B6
+                | 0x25C0
+                | 0x25FB..=0x25FE
+                | 0x2600..=0x27BF
+                | 0x2934..=0x2935
+                | 0x2B05..=0x2B07
+                | 0x2B1B..=0x2B1C
+                | 0x2B50
+                | 0x2B55
+                | 0x3030
+                | 0x303D
+                | 0x3297
+                | 0x3299
+                | 0x1F000..=0x1F1E5
+                | 0x1F200..=0x1F3FA
+                | 0x1F400..=0x1FAFF
+        ),
+    }
+}
+
+/// Строка состоит ровно из одной эмодзи-графемы.
+pub fn is_single_emoji_grapheme(s: &str) -> bool {
+    // Одна графема может быть сколь угодно длинной, поэтому лимит сохранен.
+    if s.chars().count() > 12 {
+        return false;
+    }
+    let mut graphemes = s.graphemes(true);
+    matches!(
+        (graphemes.next(), graphemes.next()),
+        (Some(g), None) if is_emoji_grapheme(g)
+    )
+}
+
 fn is_skipped_token(raw_part: &str) -> bool {
     let trimmed = raw_part.trim_matches(|c: char| {
         matches!(
@@ -201,37 +262,6 @@ pub fn count_emojis(text: &str) -> i64 {
     text.graphemes(true)
         .filter(|g| is_emoji_grapheme(g))
         .count() as i64
-}
-
-pub fn is_emoji_grapheme(g: &str) -> bool {
-    // Reject ASCII digits, letters, basic punctuation
-    if g.is_ascii() {
-        return false;
-    }
-    let mut has_emoji_base = false;
-    for ch in g.chars() {
-        let cp = ch as u32;
-        if matches!(
-            cp,
-            0x1F300..=0x1FAFF
-                | 0x2600..=0x27BF
-                | 0x231A..=0x23FF
-                | 0x2B05..=0x2B55
-                | 0x3030
-                | 0x303D
-                | 0x3297
-                | 0x3299
-                | 0x1F1E6..=0x1F1FF
-        ) {
-            has_emoji_base = true;
-            break;
-        }
-        if cp == 0x200D || cp == 0xFE0F {
-            // ZWJ or emoji presentation selector alongside keycap/symbol
-            continue;
-        }
-    }
-    has_emoji_base
 }
 
 pub fn plural_ru<'a>(n: i64, one: &'a str, few: &'a str, many: &'a str) -> &'a str {

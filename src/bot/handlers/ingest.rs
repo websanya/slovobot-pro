@@ -224,6 +224,21 @@ async fn process_message(
         return enqueue_dm_forwarded_quote(bot.clone(), state.clone(), msg).await;
     }
 
+    #[cfg(feature = "quotes")]
+    if is_group
+        && modules.is_enabled(FeatureModule::Quotes)
+        && let Some(text) = msg.text()
+        && !text.trim_start().starts_with('/')
+        && let Some(replied) = msg.reply_to_message()
+        && replied
+            .from
+            .as_ref()
+            .is_some_and(|u| u.id.0 == state.bot_user_id as u64)
+        && crate::bot::quote_handler::try_handle_pending_pack_rename(bot, state, msg).await?
+    {
+        return Ok(());
+    }
+
     // 4. Unified canonical command dispatch + 1-release soft deprecation hint for retired aliases
     if let Some(text) = text_opt {
         if let Some(cmd) = parse_command(text, &state.bot_username) {

@@ -17,8 +17,9 @@ use teloxide::types::{
 use tracing::warn;
 
 use crate::bot::telegram::{
-    extract_profanity_skip_ranges, extract_quote_entities, is_chat_admin_cached, send_content_html,
-    send_content_html_keep_parent,
+    GROUP_ANONYMOUS_BOT_ID, extract_profanity_skip_ranges, extract_quote_entities,
+    is_chat_admin_cached, is_forum_chat, is_message_from_chat_admin_cached, is_thread_not_found,
+    send_content_html, send_content_html_keep_parent,
 };
 use crate::bot::{AppBot, AppState};
 use crate::error::AppResult;
@@ -30,6 +31,36 @@ use crate::features::word_categories::{
 
 const MAX_CUSTOM_DICT_WORDS: i64 = 100;
 const TABOO_EXPIRY_BATCH: i64 = 50;
+const DICT_SUMMARY_PREVIEW: usize = 15;
+
+/// General приходит как `None` или `Some(1)`: обе формы сводим к `None`.
+fn normalize_forum_topic(raw: Option<i32>) -> Option<i32> {
+    raw.filter(|&v| v > 1)
+}
+
+fn message_forum_topic(msg: &Message) -> Option<i32> {
+    // Вне топика `message_thread_id` указывает на цепочку ответов, а не на топик.
+    let thread = msg.thread_id.filter(|_| msg.is_topic_message);
+    normalize_forum_topic(thread.map(|t| t.0.0))
+}
+
+async fn reply_html(bot: &AppBot, state: &AppState, msg: &Message, html: &str) -> AppResult<()> {
+    send_content_html(bot, state, msg.chat.id, msg.thread_id, Some(msg.id), html).await?;
+    Ok(())
+}
+
+fn dict_summary_line(label: &str, words: &[String]) -> String {
+    if words.is_empty() {
+        return format!("• {label}: 0");
+    }
+    let shown = words.len().min(DICT_SUMMARY_PREVIEW);
+    let preview = escape_html(&words[..shown].join(", ")).into_owned();
+    let rest = match words.len() - shown {
+        0 => String::new(),
+        n => format!(" и еще {n}"),
+    };
+    format!("• {label} ({}): <code>{preview}</code>{rest}", words.len())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RankingPeriod {
@@ -467,7 +498,7 @@ pub async fn handle_words_top_callback(
     Ok(())
 }
 
-/// `/words_dict <slang|toxic> <list|add|del> [слово]`
+/// `/words_dict [<slang|toxic> <list|add|del> [слова]]`
 pub async fn handle_words_dict_command(
     bot: &AppBot,
     state: &AppState,
@@ -475,46 +506,37 @@ pub async fn handle_words_dict_command(
     args: &str,
 ) -> AppResult<()> {
     if msg.chat.is_private() {
-        send_content_html(
+        return reply_html(
             bot,
             state,
-            msg.chat.id,
-            msg.thread_id,
-            Some(msg.id),
+            msg,
             "Команда /words_dict работает только в групповых чатах.",
         )
-        .await?;
-        return Ok(());
+        .await;
     }
+    let chat_id = msg.chat.id.0;
     let tokens: Vec<&str> = args.split_whitespace().collect();
     if tokens.is_empty() {
-        send_content_html(
-            bot,
-            state,
-            msg.chat.id,
-            msg.thread_id,
-            Some(msg.id),
-            "Использование:\n\
-             <code>/words_dict slang list</code>\n\
-             <code>/words_dict slang add слово</code> (админ)\n\
-             <code>/words_dict toxic del слово</code> (админ)",
-        )
-        .await?;
-        return Ok(());
+        let slang = load_chat_dict_words(state, chat_id, "slang").await?;
+        let toxic = load_chat_dict_words(state, chat_id, "toxic").await?;
+        let html = format!(
+            "📖 <b>Свои слова чата</b>\n{}\n{}\n\n\
+             Добавить (админ): <code>/words_dict slang add имба, база</code>",
+            dict_summary_line("slang", &slang),
+            dict_summary_line("toxic", &toxic)
+        );
+        return reply_html(bot, state, msg, &html).await;
     }
     let Some(cat) = WordCategory::from_arg(tokens[0])
         .filter(|c| matches!(c, WordCategory::Slang | WordCategory::Toxic))
     else {
-        send_content_html(
+        return reply_html(
             bot,
             state,
-            msg.chat.id,
-            msg.thread_id,
-            Some(msg.id),
-            "Редактировать можно только словари <code>slang</code> или <code>toxic</code>.",
+            msg,
+            "Редактировать можно только словари slang и toxic. Пример: <code>/words_dict slang add имба</code>\nСводка: /words_dict",
         )
-        .await?;
-        return Ok(());
+        .await;
     };
     let db_cat = cat.as_db().unwrap_or("slang");
     let action = tokens
@@ -523,7 +545,7 @@ pub async fn handle_words_dict_command(
         .unwrap_or_else(|| "list".to_owned());
 
     if action == "list" {
-        let extra = load_chat_dict_words(state, msg.chat.id.0, db_cat).await?;
+        let extra = load_chat_dict_words(state, chat_id, db_cat).await?;
         let merged = merged_category_words(cat, &extra);
         let extra_line = if extra.is_empty() {
             "Своих слов чата пока нет.".to_owned()
@@ -533,148 +555,147 @@ pub async fn handle_words_dict_command(
                 escape_html(&extra.join(", "))
             )
         };
-        send_content_html(
-            bot,
-            state,
-            msg.chat.id,
-            msg.thread_id,
-            Some(msg.id),
-            &format!(
-                "📖 <b>Словарь «{}»</b> ({} слов)\n{extra_line}\n\nВсе слова: <code>{}</code>",
-                cat.title_ru(),
-                merged.len(),
-                escape_html(&merged.join(", "))
-            ),
-        )
-        .await?;
-        return Ok(());
+        let html = format!(
+            "📖 <b>Словарь «{}»</b> ({} слов)\n{extra_line}\n\nВсе слова: <code>{}</code>",
+            cat.title_ru(),
+            merged.len(),
+            escape_html(&merged.join(", "))
+        );
+        return reply_html(bot, state, msg, &html).await;
     }
 
     let Some(caller) = msg.from.as_ref() else {
         return Ok(());
     };
-    if !is_chat_admin_cached(bot, state, msg.chat.id, caller.id).await {
-        send_content_html(
+    if !is_message_from_chat_admin_cached(bot, state, msg).await {
+        return reply_html(
             bot,
             state,
-            msg.chat.id,
-            msg.thread_id,
-            Some(msg.id),
+            msg,
             "Изменять словарь чата может только администратор группы.",
         )
-        .await?;
-        return Ok(());
+        .await;
+    }
+    let is_add = match action.as_str() {
+        "add" | "+" => true,
+        "del" | "rm" | "-" => false,
+        _ => {
+            return reply_html(
+                bot,
+                state,
+                msg,
+                "Доступные действия: list, add, del. Пример: <code>/words_dict slang add имба</code>\nСводка: /words_dict",
+            )
+            .await;
+        }
+    };
+
+    let mut words: Vec<String> = Vec::new();
+    let mut skipped_invalid = 0usize;
+    for piece in tokens.iter().skip(2).flat_map(|t| t.split([',', ';'])) {
+        if piece.is_empty() {
+            continue;
+        }
+        match normalize_word(piece) {
+            Some(word) if !words.contains(&word) => words.push(word),
+            Some(_) => {}
+            None => skipped_invalid += 1,
+        }
+    }
+    if words.is_empty() {
+        let text = if skipped_invalid > 0 {
+            "Слово должно быть от 2 до 32 символов без пробелов. Пример: <code>/words_dict slang add имба</code>\nСводка: /words_dict"
+        } else {
+            "Укажите слово, например: <code>/words_dict slang add имба</code>\nСводка: /words_dict"
+        };
+        return reply_html(bot, state, msg, text).await;
     }
 
-    let Some(raw_word) = tokens.get(2) else {
-        send_content_html(
-            bot,
-            state,
-            msg.chat.id,
-            msg.thread_id,
-            Some(msg.id),
-            "Укажите слово, например: <code>/words_dict slang add имба</code>.",
-        )
-        .await?;
-        return Ok(());
-    };
-    let Some(word) = normalize_word(raw_word) else {
-        send_content_html(
-            bot,
-            state,
-            msg.chat.id,
-            msg.thread_id,
-            Some(msg.id),
-            "Слово должно быть от 2 до 32 символов без пробелов.",
-        )
-        .await?;
-        return Ok(());
-    };
-
-    match action.as_str() {
-        "add" | "+" => {
-            let (cnt,): (i64,) = sqlx::query_as(
-                "SELECT COUNT(*) FROM chat_word_dictionaries WHERE chat_id = $1 AND category = $2",
-            )
-            .bind(msg.chat.id.0)
-            .bind(db_cat)
-            .fetch_one(state.db.pool())
+    let mut report;
+    if is_add {
+        let mut tx = state.db.pool().begin().await?;
+        // Блокировка строки чата сериализует проверку лимита.
+        sqlx::query("SELECT chat_id FROM chats WHERE chat_id = $1 FOR NO KEY UPDATE")
+            .bind(chat_id)
+            .execute(&mut *tx)
             .await?;
-            if cnt >= MAX_CUSTOM_DICT_WORDS {
-                send_content_html(
-                    bot,
-                    state,
-                    msg.chat.id,
-                    msg.thread_id,
-                    Some(msg.id),
-                    "Достигнут лимит в 100 своих слов для этой категории.",
-                )
-                .await?;
-                return Ok(());
-            }
+        let existing: Vec<String> = sqlx::query_scalar(
+            "SELECT word FROM chat_word_dictionaries WHERE chat_id = $1 AND category = $2 AND word = ANY($3)",
+        )
+        .bind(chat_id)
+        .bind(db_cat)
+        .bind(&words)
+        .fetch_all(&mut *tx)
+        .await?;
+        let total: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM chat_word_dictionaries WHERE chat_id = $1 AND category = $2",
+        )
+        .bind(chat_id)
+        .bind(db_cat)
+        .fetch_one(&mut *tx)
+        .await?;
+        let mut fresh: Vec<String> = words
+            .iter()
+            .filter(|w| !existing.contains(w))
+            .cloned()
+            .collect();
+        let room = usize::try_from(MAX_CUSTOM_DICT_WORDS - total).unwrap_or(0);
+        let skipped_limit = fresh.len().saturating_sub(room);
+        fresh.truncate(room);
+        let added = if fresh.is_empty() {
+            0
+        } else {
             sqlx::query(
                 r#"
                 INSERT INTO chat_word_dictionaries (chat_id, category, word, added_by)
-                VALUES ($1, $2, $3, $4)
+                SELECT $1, $2, w, $4 FROM UNNEST($3::text[]) AS w
                 ON CONFLICT (chat_id, category, word) DO NOTHING
                 "#,
             )
-            .bind(msg.chat.id.0)
+            .bind(chat_id)
             .bind(db_cat)
-            .bind(&word)
+            .bind(&fresh)
             .bind(caller.id.0 as i64)
-            .execute(state.db.pool())
-            .await?;
-            send_content_html(
-                bot,
-                state,
-                msg.chat.id,
-                msg.thread_id,
-                Some(msg.id),
-                &format!(
-                    "✅ Слово «<code>{}</code>» добавлено в словарь «{}».",
-                    escape_html(&word),
-                    cat.title_ru()
-                ),
-            )
-            .await?;
+            .execute(&mut *tx)
+            .await?
+            .rows_affected()
+        };
+        tx.commit().await?;
+
+        let already = existing.len() as u64 + (fresh.len() as u64).saturating_sub(added);
+        let skipped = skipped_invalid + skipped_limit;
+        report = format!(
+            "✅ Словарь «{}»\nДобавлено: {added}, уже было: {already}, пропущено: {skipped}",
+            cat.title_ru()
+        );
+        if skipped_limit > 0 {
+            report.push_str(&format!(
+                "\nДостигнут лимит в {MAX_CUSTOM_DICT_WORDS} своих слов, не влезло: {skipped_limit}."
+            ));
         }
-        "del" | "rm" | "-" => {
-            let res = sqlx::query(
-                "DELETE FROM chat_word_dictionaries WHERE chat_id = $1 AND category = $2 AND word = $3",
-            )
-            .bind(msg.chat.id.0)
-            .bind(db_cat)
-            .bind(&word)
-            .execute(state.db.pool())
-            .await?;
-            let reply = if res.rows_affected() > 0 {
-                format!(
-                    "🗑 Слово «<code>{}</code>» удалено из словаря чата «{}».",
-                    escape_html(&word),
-                    cat.title_ru()
-                )
-            } else {
-                format!(
-                    "Слова «<code>{}</code>» нет среди добавленных слов чата (встроенные слова не удаляются).",
-                    escape_html(&word)
-                )
-            };
-            send_content_html(bot, state, msg.chat.id, msg.thread_id, Some(msg.id), &reply).await?;
-        }
-        _ => {
-            send_content_html(
-                bot,
-                state,
-                msg.chat.id,
-                msg.thread_id,
-                Some(msg.id),
-                "Доступные действия: <code>list</code>, <code>add</code>, <code>del</code>.",
-            )
-            .await?;
+    } else {
+        let removed = sqlx::query(
+            "DELETE FROM chat_word_dictionaries WHERE chat_id = $1 AND category = $2 AND word = ANY($3)",
+        )
+        .bind(chat_id)
+        .bind(db_cat)
+        .bind(&words)
+        .execute(state.db.pool())
+        .await?
+        .rows_affected();
+        let missing = (words.len() as u64).saturating_sub(removed);
+        report = format!(
+            "🗑 Словарь «{}»\nУдалено: {removed}, не найдено: {missing}, пропущено: {skipped_invalid}",
+            cat.title_ru()
+        );
+        if missing > 0 {
+            report.push_str("\nВстроенные слова не удаляются.");
         }
     }
-    Ok(())
+    if skipped_invalid > 0 {
+        report.push_str("\nНекорректные отброшены: нужно от 2 до 32 символов без пробелов.");
+    }
+    reply_html(bot, state, msg, &report).await
 }
 
 fn taboo_keyboard(round_id: i64, participants: i64) -> InlineKeyboardMarkup {
@@ -749,11 +770,19 @@ pub async fn handle_taboo_command(
                 .collect::<Vec<_>>()
                 .join(", ")
         };
+        let topic_line = if is_forum_chat(&msg.chat) {
+            match normalize_forum_topic(round.message_thread_id) {
+                Some(id) => format!("\nТопик раунда: #{id}"),
+                None => "\nТопик раунда: Основной".to_owned(),
+            }
+        } else {
+            String::new()
+        };
         let html = format!(
             "🚫 <b>Сейчас уже идет раунд «Табу»</b>\n\
              Категория: <b>{}</b>\n\
              Запрещено: <code>{}</code>\n\
-             Осталось: ~<b>{left_mins} мин</b>. Нажмите «Участвую», чтобы присоединиться!",
+             Осталось: ~<b>{left_mins} мин</b>. Нажмите «Участвую», чтобы присоединиться!{topic_line}",
             escape_html(&round.category),
             escape_html(&words_preview)
         );
@@ -775,7 +804,14 @@ pub async fn handle_taboo_command(
             .fetch_optional(state.db.pool())
             .await?
             .unwrap_or(false);
-    if admin_only && !is_chat_admin_cached(bot, state, msg.chat.id, caller.id).await {
+    let is_anon_admin = caller.id.0 == GROUP_ANONYMOUS_BOT_ID
+        || msg
+            .sender_chat
+            .as_ref()
+            .is_some_and(|c| c.id == msg.chat.id);
+    let sender_channel = msg.sender_chat.as_ref().filter(|c| c.id != msg.chat.id);
+    let skip_participant = caller.is_bot || is_anon_admin || sender_channel.is_some();
+    if admin_only && !is_message_from_chat_admin_cached(bot, state, msg).await {
         send_content_html(
             bot,
             state,
@@ -826,7 +862,7 @@ pub async fn handle_taboo_command(
             msg.chat.id,
             msg.thread_id,
             Some(msg.id),
-            "Укажите категорию (<code>slang</code>, <code>toxic</code>, <code>mat</code>, <code>top</code>) или список слов через запятую.",
+            "Укажите категорию или слова. Пример: <code>/taboo 24h slang</code>\nВсе варианты: /taboo",
         )
         .await?;
         return Ok(());
@@ -878,7 +914,7 @@ pub async fn handle_taboo_command(
                 msg.chat.id,
                 msg.thread_id,
                 Some(msg.id),
-                "Укажите от 1 до 20 слов через запятую (каждое слово от 2 до 32 символов без пробелов).",
+                "Нужно от 1 до 20 слов по 2-32 символа. Пример: <code>/taboo 24h ладно, короче</code>\nВсе варианты: /taboo",
             )
             .await?;
             return Ok(());
@@ -887,7 +923,11 @@ pub async fn handle_taboo_command(
     };
 
     let ends_at = Utc::now() + chrono::Duration::seconds(i64::from(duration_secs));
-    let thread_i32 = msg.thread_id.map(|t| t.0.0);
+    let thread_i32 = if is_forum_chat(&msg.chat) {
+        message_forum_topic(msg)
+    } else {
+        None
+    };
     let inserted_round: Option<(i64,)> = sqlx::query_as(
         r#"
         INSERT INTO taboo_rounds (
@@ -920,13 +960,15 @@ pub async fn handle_taboo_command(
         return Ok(());
     };
 
-    sqlx::query(
-        "INSERT INTO taboo_participants (round_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
-    )
-    .bind(round_id)
-    .bind(caller.id.0 as i64)
-    .execute(state.db.pool())
-    .await?;
+    if !skip_participant {
+        sqlx::query(
+            "INSERT INTO taboo_participants (round_id, user_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+        )
+        .bind(round_id)
+        .bind(caller.id.0 as i64)
+        .execute(state.db.pool())
+        .await?;
+    }
 
     let rules_preview = if category_label == "mat" {
         "любой мат (встроенный фильтр)".to_owned()
@@ -945,6 +987,13 @@ pub async fn handle_taboo_command(
         words.join(", ")
     };
 
+    let organizer = if is_anon_admin {
+        "Анонимный админ".to_owned()
+    } else if let Some(ch) = sender_channel {
+        ch.title().unwrap_or("Канал").to_owned()
+    } else {
+        caller.full_name()
+    };
     let html = format!(
         "🚫 <b>Старт игры «Табу» на {}!</b>\n\
          Организатор: <b>{}</b>\n\
@@ -952,19 +1001,39 @@ pub async fn handle_taboo_command(
          Жмите «🎯 Участвую», чтобы войти в раунд. Список слов заморожен до финиша. \
          Обычная серия /nomat не затрагивается.",
         format_duration_ru(duration_secs),
-        escape_html(&caller.full_name()),
+        escape_html(&organizer),
         escape_html(&rules_preview)
     );
 
-    let mut req = bot
-        .send_message(msg.chat.id, html)
-        .parse_mode(ParseMode::Html)
-        .reply_markup(taboo_keyboard(round_id, 1))
-        .reply_parameters(ReplyParameters::new(msg.id).allow_sending_without_reply());
-    if let Some(tid) = msg.thread_id {
-        req = req.message_thread_id(tid);
+    let thread_id = msg.thread_id.filter(|_| msg.is_topic_message);
+    let announce = |thread: Option<ThreadId>| {
+        let mut req = bot
+            .send_message(msg.chat.id, html.clone())
+            .parse_mode(ParseMode::Html)
+            .reply_markup(taboo_keyboard(round_id, i64::from(!skip_participant)))
+            .reply_parameters(ReplyParameters::new(msg.id).allow_sending_without_reply());
+        if let Some(tid) = thread {
+            req = req.message_thread_id(tid);
+        }
+        req
+    };
+    let mut sent = announce(thread_id).await;
+    if let Err(err) = &sent
+        && thread_id.is_some()
+        && is_thread_not_found(err)
+    {
+        sent = announce(None).await;
     }
-    let sent = req.await?;
+    let sent = match sent {
+        Ok(sent) => sent,
+        Err(err) => {
+            let _ = sqlx::query("DELETE FROM taboo_rounds WHERE id = $1")
+                .bind(round_id)
+                .execute(state.db.pool())
+                .await;
+            return Err(err.into());
+        }
+    };
     let _ = sqlx::query("UPDATE taboo_rounds SET announce_message_id = $1 WHERE id = $2")
         .bind(sent.id.0)
         .bind(round_id)
@@ -980,6 +1049,13 @@ pub async fn handle_taboo_callback(
     q: &CallbackQuery,
     data: &str,
 ) -> AppResult<()> {
+    if q.from.is_bot || q.from.id.0 == GROUP_ANONYMOUS_BOT_ID {
+        let _ = bot
+            .answer_callback_query(q.id.clone())
+            .text("Участвовать могут только люди.")
+            .await;
+        return Ok(());
+    }
     let Some(msg) = q.regular_message() else {
         let _ = bot.answer_callback_query(q.id.clone()).await;
         return Ok(());
@@ -1203,6 +1279,12 @@ pub async fn record_word_categories_and_taboo(
     let Some(round) = round else {
         return Ok(());
     };
+    // Статистика выше идет по всему чату, нарушения только в топике раунда.
+    if is_forum_chat(&msg.chat)
+        && message_forum_topic(msg) != normalize_forum_topic(round.message_thread_id)
+    {
+        return Ok(());
+    }
 
     let matched = if round.category == "mat" {
         let entities = extract_quote_entities(msg);

@@ -19,7 +19,7 @@ use tracing::{debug, warn};
 use crate::bot::avatar::fetch_user_avatar;
 use crate::bot::commands::BotCommand;
 use crate::bot::telegram::{
-    is_group_chat, is_message_from_chat_admin_cached, is_thread_not_found,
+    is_chat_admin_cached, is_group_chat, is_message_from_chat_admin_cached, is_thread_not_found,
     schedule_chat_message_cleanup, schedule_content_message_cleanup, send_content_html,
     send_content_html_with_optional_markup, send_user_only_html,
 };
@@ -2003,6 +2003,43 @@ fn parse_ephemeral_invite_data(data: &str) -> Option<(EphemeralInviteAction, Opt
     Some((action, Some(target)))
 }
 
+const REJOIN_CONFIRM_TEXT: &str = "Вы ранее вышли из игр дня (/unreg). Нажмите «Участвовать» еще раз в течение 30 секунд или отправьте /reg, чтобы вернуться в игру.";
+
+fn rejoin_confirm_cache() -> &'static moka::sync::Cache<(i64, i64), ()> {
+    static CACHE: std::sync::OnceLock<moka::sync::Cache<(i64, i64), ()>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        moka::sync::Cache::builder()
+            .max_capacity(4_096)
+            .time_to_live(Duration::from_secs(30))
+            .build()
+    })
+}
+
+/// `true`, если участник вышел через /unreg и это первый клик: в БД писать нельзя.
+async fn needs_rejoin_confirmation(state: &AppState, chat_id: i64, uid: i64) -> AppResult<bool> {
+    let participation = db_daily::get_caller_participation(state.db.pool(), chat_id, uid).await?;
+    if participation != CallerParticipation::OptedOut {
+        return Ok(false);
+    }
+    let cache = rejoin_confirm_cache();
+    let key = (chat_id, uid);
+    if cache.get(&key).is_some() {
+        cache.invalidate(&key);
+        return Ok(false);
+    }
+    cache.insert(key, ());
+    Ok(true)
+}
+
+async fn answer_rejoin_prompt(bot: &AppBot, q: &CallbackQuery) {
+    let _ = bot
+        .answer_callback_query(q.id.clone())
+        .text(REJOIN_CONFIRM_TEXT)
+        .show_alert(true)
+        .await;
+}
+
 pub(crate) async fn handle_daily_reg_callback(
     bot: &AppBot,
     state: &AppState,
@@ -2033,6 +2070,10 @@ pub(crate) async fn handle_daily_reg_callback(
     let mut revealed_badges: Vec<RevealedRollBadge> = Vec::new();
     let toast = match q.data.as_deref() {
         Some("dg:reg") => {
+            if needs_rejoin_confirmation(state, chat_id, uid).await? {
+                answer_rejoin_prompt(bot, q).await;
+                return Ok(());
+            }
             let outcome = db_daily::register_participant(state.db.pool(), chat_id, uid).await?;
             let total = db_daily::count_registered(state.db.pool(), chat_id).await?;
             let unit = plural_ru(total, "участник", "участника", "участников");
@@ -2083,6 +2124,10 @@ pub(crate) async fn handle_daily_reg_callback(
             }
             match action {
                 EphemeralInviteAction::Register => {
+                    if needs_rejoin_confirmation(state, chat_id, uid).await? {
+                        answer_rejoin_prompt(bot, q).await;
+                        return Ok(());
+                    }
                     db_daily::register_participant(state.db.pool(), chat_id, uid).await?;
                     let total = db_daily::count_registered(state.db.pool(), chat_id).await?;
                     let unit = plural_ru(total, "участник", "участника", "участников");
@@ -2470,6 +2515,229 @@ fn build_stats_keyboard(
     InlineKeyboardMarkup::new(vec![game_row, period_row, reg_row, badges_row])
 }
 
+const AUTODRAW_HOUR_PRESETS: [i16; 5] = [9, 12, 15, 18, 21];
+const TZ_PRESETS: [&str; 7] = [
+    "Europe/Moscow",
+    "Europe/Samara",
+    "Asia/Yekaterinburg",
+    "Asia/Novosibirsk",
+    "Asia/Vladivostok",
+    "UTC",
+    "Europe/Kaliningrad",
+];
+
+async fn load_autodraw(pool: &sqlx::PgPool, chat_id: i64) -> AppResult<(bool, i16)> {
+    let row: Option<(bool, i16)> = sqlx::query_as(
+        "SELECT daily_autodraw_enabled, daily_autodraw_hour FROM chats WHERE chat_id = $1",
+    )
+    .bind(chat_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row.unwrap_or((true, 12)))
+}
+
+fn day_settings_keyboard(
+    chat_id: i64,
+    settings: &DailyGameSettings,
+    autodraw_enabled: bool,
+    autodraw_hour: i16,
+) -> InlineKeyboardMarkup {
+    let btn = |label: String, action: &str| {
+        InlineKeyboardButton::callback(label, format!("dset:{chat_id}:{action}"))
+    };
+    let mark = |on: bool| if on { "✅" } else { "❌" };
+    let mode = match settings.pool_mode {
+        DailyPoolMode::Reg => "/reg",
+        DailyPoolMode::Active => "активные",
+    };
+    InlineKeyboardMarkup::new(vec![
+        vec![
+            btn(format!("👥 Пул: {mode}"), "mode"),
+            btn(
+                format!("🌍 {}", format_timezone_label(&settings.timezone)),
+                "tz",
+            ),
+        ],
+        vec![
+            btn(
+                format!("{} Авторозыгрыш", mark(autodraw_enabled)),
+                "autodraw",
+            ),
+            btn(format!("🕛 {autodraw_hour:02}:00"), "hour"),
+        ],
+        vec![
+            btn(
+                format!("{} Стикер", mark(settings.sticker_enabled)),
+                "sticker",
+            ),
+            btn(format!("{} Пидор", mark(settings.pidor_enabled)), "pidor"),
+            btn(format!("{} Человек", mark(settings.human_enabled)), "human"),
+        ],
+    ])
+}
+
+async fn day_settings_view(
+    state: &AppState,
+    chat_id: i64,
+) -> AppResult<(String, InlineKeyboardMarkup)> {
+    let pool = state.db.pool();
+    let settings = db_daily::get_settings(pool, chat_id).await?;
+    let registered = db_daily::count_registered(pool, chat_id).await?;
+    let (enabled, hour) = load_autodraw(pool, chat_id).await?;
+    Ok((
+        format_settings_summary(&settings, registered, enabled, hour),
+        day_settings_keyboard(chat_id, &settings, enabled, hour),
+    ))
+}
+
+pub(crate) async fn handle_day_settings_callback(
+    bot: &AppBot,
+    state: &AppState,
+    q: &CallbackQuery,
+) -> AppResult<()> {
+    let mut parts = q.data.as_deref().unwrap_or("").split(':');
+    let (Some("dset"), Some(raw_chat), Some(action), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        let _ = bot.answer_callback_query(q.id.clone()).await;
+        return Ok(());
+    };
+    let (Some(msg), Ok(chat_id)) = (q.regular_message(), raw_chat.parse::<i64>()) else {
+        let _ = bot.answer_callback_query(q.id.clone()).await;
+        return Ok(());
+    };
+    let denied = if msg.chat.id.0 != chat_id || !is_group_chat(&msg.chat) {
+        Some("Эта кнопка из другого чата.")
+    } else if !is_chat_admin_cached(bot, state, msg.chat.id, q.from.id).await {
+        Some("Менять настройки могут только администраторы чата.")
+    } else {
+        None
+    };
+    if let Some(reason) = denied {
+        let _ = bot
+            .answer_callback_query(q.id.clone())
+            .text(reason)
+            .show_alert(true)
+            .await;
+        return Ok(());
+    }
+
+    let pool = state.db.pool();
+    let settings = db_daily::get_settings(pool, chat_id).await?;
+    match action {
+        "mode" => {
+            let next = match settings.pool_mode {
+                DailyPoolMode::Reg => DailyPoolMode::Active,
+                DailyPoolMode::Active => DailyPoolMode::Reg,
+            };
+            db_daily::set_pool_mode(pool, chat_id, next, None).await?;
+        }
+        "autodraw" => {
+            sqlx::query(
+                "UPDATE chats SET daily_autodraw_enabled = NOT daily_autodraw_enabled WHERE chat_id = $1",
+            )
+            .bind(chat_id)
+            .execute(pool)
+            .await?;
+        }
+        "hour" => {
+            let (_, hour) = load_autodraw(pool, chat_id).await?;
+            let next = AUTODRAW_HOUR_PRESETS
+                .into_iter()
+                .find(|&h| h > hour)
+                .unwrap_or(AUTODRAW_HOUR_PRESETS[0]);
+            sqlx::query("UPDATE chats SET daily_autodraw_hour = $2 WHERE chat_id = $1")
+                .bind(chat_id)
+                .bind(next)
+                .execute(pool)
+                .await?;
+        }
+        "sticker" => {
+            db_daily::set_sticker_enabled(pool, chat_id, !settings.sticker_enabled).await?;
+        }
+        "pidor" => {
+            db_daily::set_game_enabled(
+                pool,
+                chat_id,
+                DailyGameKind::Pidor,
+                !settings.pidor_enabled,
+            )
+            .await?;
+        }
+        "human" => {
+            db_daily::set_game_enabled(
+                pool,
+                chat_id,
+                DailyGameKind::Human,
+                !settings.human_enabled,
+            )
+            .await?;
+        }
+        "tz" => {
+            if !TZ_PRESETS.contains(&settings.timezone.as_str()) {
+                let _ = bot
+                    .answer_callback_query(q.id.clone())
+                    .text(format!(
+                        "Сейчас задан свой пояс: {}. Изменить его можно командой /day_settings tz <пояс> или в Mini App.",
+                        settings.timezone
+                    ))
+                    .show_alert(true)
+                    .await;
+                return Ok(());
+            }
+            let next = TZ_PRESETS
+                .iter()
+                .position(|tz| *tz == settings.timezone)
+                .map_or(0, |i| (i + 1) % TZ_PRESETS.len());
+            db_daily::set_timezone(pool, chat_id, TZ_PRESETS[next]).await?;
+            #[cfg(feature = "miniapp")]
+            crate::webapp::middleware::invalidate_chat_timezone_cache(chat_id).await;
+        }
+        _ => {
+            let _ = bot.answer_callback_query(q.id.clone()).await;
+            return Ok(());
+        }
+    }
+
+    let (text, mut keyboard) = day_settings_view(state, chat_id).await?;
+    // Сохраняем посторонние кнопки (например удаление), добавленные при отправке.
+    if let Some(old) = msg.reply_markup() {
+        let extra: Vec<InlineKeyboardButton> = old
+            .inline_keyboard
+            .iter()
+            .flatten()
+            .filter(|b| {
+                !matches!(
+                    &b.kind,
+                    InlineKeyboardButtonKind::CallbackData(d) if d.starts_with("dset:")
+                )
+            })
+            .cloned()
+            .collect();
+        if !extra.is_empty() {
+            keyboard.inline_keyboard.push(extra);
+        }
+    }
+    if let Err(err) = bot
+        .edit_message_text(msg.chat.id, msg.id, text)
+        .parse_mode(ParseMode::Html)
+        .reply_markup(keyboard)
+        .await
+        && !matches!(
+            err,
+            teloxide::RequestError::Api(ApiError::MessageNotModified)
+        )
+    {
+        state.metrics.record_telegram_error(&err);
+        warn!(chat_id, error = %err, "failed to edit day settings panel");
+    }
+    let _ = bot
+        .answer_callback_query(q.id.clone())
+        .text("Сохранено")
+        .await;
+    Ok(())
+}
+
 pub(super) async fn handle_day_settings_command(
     bot: &AppBot,
     state: &AppState,
@@ -2495,19 +2763,27 @@ pub(super) async fn handle_day_settings_command(
         if !acquire_command_cooldown(bot, state, msg, BotCommand::DaySettings).await? {
             return Ok(());
         }
-        let settings = db_daily::get_settings(state.db.pool(), chat_id.0).await?;
-        let registered = db_daily::count_registered(state.db.pool(), chat_id.0).await?;
-        let (autodraw_enabled, autodraw_hour): (bool, i16) = sqlx::query_as(
-            "SELECT daily_autodraw_enabled, daily_autodraw_hour FROM chats WHERE chat_id = $1",
-        )
-        .bind(chat_id.0)
-        .fetch_optional(state.db.pool())
-        .await?
-        .unwrap_or((true, 12));
-        let text = format_settings_summary(&settings, registered, autodraw_enabled, autodraw_hour);
-        state
-            .outbound
-            .enqueue_ephemeral_html(bot, state, chat_id, thread_id, Some(msg.id), text);
+        let (text, keyboard) = day_settings_view(state, chat_id.0).await?;
+        if is_message_from_chat_admin_cached(bot, state, msg).await {
+            state.outbound.enqueue_ephemeral_markup_html(
+                bot,
+                state,
+                chat_id,
+                thread_id,
+                Some(msg.id),
+                text,
+                keyboard,
+            );
+        } else {
+            state.outbound.enqueue_ephemeral_html(
+                bot,
+                state,
+                chat_id,
+                thread_id,
+                Some(msg.id),
+                text,
+            );
+        }
         return Ok(());
     }
 
@@ -2539,7 +2815,7 @@ pub(super) async fn handle_day_settings_command(
                     chat_id,
                     thread_id,
                     Some(msg.id),
-                    "Укажите режим: <code>/day_settings mode reg</code> или <code>/day_settings mode active [дни]</code>.",
+                    "Укажите режим, пример: <code>/day_settings mode reg</code>\nВсе варианты: /day_settings",
                 );
                 return Ok(());
             };
@@ -2553,7 +2829,7 @@ pub(super) async fn handle_day_settings_command(
                             chat_id,
                             thread_id,
                             Some(msg.id),
-                            "Количество дней для режима active должно быть от 1 до 365.",
+                            "Дней должно быть от 1 до 365. Пример: <code>/day_settings mode active 30</code>\nВсе варианты: /day_settings",
                         );
                         return Ok(());
                     }
@@ -2586,6 +2862,8 @@ pub(super) async fn handle_day_settings_command(
             let normalized = normalize_timezone_alias(raw_tz);
             match db_daily::set_timezone(state.db.pool(), chat_id.0, &normalized).await? {
                 Some(updated) => {
+                    #[cfg(feature = "miniapp")]
+                    crate::webapp::middleware::invalidate_chat_timezone_cache(chat_id.0).await;
                     let tz_label = format_timezone_label(&updated.timezone);
                     state.outbound.enqueue_ephemeral_html(
                         bot,
@@ -2606,7 +2884,7 @@ pub(super) async fn handle_day_settings_command(
                         chat_id,
                         thread_id,
                         Some(msg.id),
-                        "Неизвестный часовой пояс. Примеры: <code>Europe/Moscow</code>, <code>Asia/Almaty</code>, <code>UTC</code>, <code>msk</code>, <code>UTC+3</code>.",
+                        "Неизвестный часовой пояс. Пример: <code>/day_settings tz Europe/Moscow</code>\nВсе варианты: /day_settings",
                     );
                 }
             }
@@ -2693,7 +2971,7 @@ pub(super) async fn handle_day_settings_command(
                                 chat_id,
                                 thread_id,
                                 Some(msg.id),
-                                "Час авторозыгрыша должен быть от 0 до 23.",
+                                "Час авторозыгрыша должен быть от 0 до 23. Пример: <code>/day_settings autodraw on 12</code>\nВсе варианты: /day_settings",
                             );
                             return Ok(());
                         }
@@ -2746,15 +3024,7 @@ pub(super) async fn handle_day_settings_command(
         chat_id,
         thread_id,
         Some(msg.id),
-        "Использование:\n\
-         <code>/day_settings</code> текущие настройки\n\
-         <code>/day_settings mode reg</code> пул по регистрации (/reg)\n\
-         <code>/day_settings mode active [дни]</code> пул активных участников (1-365 дн.)\n\
-         <code>/day_settings tz Europe/Moscow</code> часовой пояс суток\n\
-         <code>/day_settings sticker on|off</code> стикер-бейдж победителя\n\
-         <code>/day_settings pidor on|off</code> включить или выключить /pidor\n\
-         <code>/day_settings human on|off</code> включить или выключить /human\n\
-         <code>/day_settings autodraw on|off [час]</code> авторозыгрыш (0-23)",
+        "Использование: <code>/day_settings sticker on</code>\nВсе варианты: /day_settings",
     );
     Ok(())
 }

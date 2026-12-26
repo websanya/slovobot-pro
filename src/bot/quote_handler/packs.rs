@@ -1,20 +1,23 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
+use moka::sync::Cache as SyncCache;
 use rand::RngExt;
-use teloxide::payloads::{AnswerCallbackQuerySetters, EditMessageTextSetters};
+use teloxide::payloads::{AnswerCallbackQuerySetters, EditMessageTextSetters, SendMessageSetters};
 use teloxide::prelude::*;
 use teloxide::types::{
-    ChatMemberKind, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, InputSticker, MessageId,
-    ParseMode, StickerFormat, ThreadId,
+    ChatMemberKind, ForceReply, InlineKeyboardButton, InlineKeyboardMarkup, InputFile,
+    InputSticker, MessageId, ParseMode, ReplyMarkup, StickerFormat, ThreadId,
 };
 use tokio::sync::Mutex;
 use tracing::warn;
 
 use crate::bot::telegram::{
-    GROUP_ANONYMOUS_BOT_ID, cancel_message_cleanup, is_chat_admin_cached,
-    is_message_from_chat_admin_cached, refresh_interactive_panel_cleanup,
-    schedule_chat_message_cleanup, schedule_interactive_panel_cleanup, send_content_html,
-    send_ephemeral_html, send_html,
+    CONTENT_AUTO_CLEANUP_SECS, GROUP_ANONYMOUS_BOT_ID, cancel_message_cleanup,
+    is_chat_admin_cached, is_message_from_chat_admin_cached, is_thread_not_found,
+    refresh_interactive_panel_cleanup, schedule_chat_message_cleanup,
+    schedule_interactive_panel_cleanup, schedule_linked_message_cleanup, schedule_message_cleanup,
+    send_content_html, send_ephemeral_html, send_html,
 };
 use crate::bot::{AppBot, AppState};
 use crate::db::quotes::{self, LinkPackOutcome, StickerPackRow};
@@ -23,16 +26,17 @@ use crate::features::text::{escape_html, plural_ru};
 use crate::observability::{StickerPackOp, StickerPackOutcome};
 
 use super::pack_helpers::{
-    build_default_pack_title, extract_emoji_list, is_owner_unavailable, is_stickerset_invalid,
-    is_title_invalid, make_pack_name, parse_pack_name_arg, parse_rename_args,
-    prepare_sticker_source, sanitize_custom_pack_title,
+    PACK_OWNER_NOTICE, build_default_pack_title, extract_emoji_list, is_owner_unavailable,
+    is_stickerset_invalid, is_title_invalid, make_pack_name, parse_pack_name_arg,
+    parse_rename_args, prepare_sticker_source, private_start_html, private_start_pack_keyboard,
+    sanitize_custom_pack_title,
 };
 use super::pack_import::{
     PackImportError, PendingPackImport, format_import_success_html, import_external_pack_locked,
     store_pending_import,
 };
-use super::send_html_returning;
 use super::settings::cycle_pack_emoji;
+use super::{send_html_kb_message, send_html_returning};
 
 /// Short-lived encoded sticker payload awaiting explicit admin confirmation to create pack #N+1.
 #[derive(Clone)]
@@ -44,6 +48,9 @@ pub struct PendingPackCreation {
     pub source_message_id: Option<i32>,
     pub author_user_id: Option<i64>,
     pub custom_title: Option<String>,
+    /// (sticker_msg_id, panel_msg_id) цитаты, ожидающей создания пака.
+    pub quote_vote_target: Option<(i32, i32)>,
+    pub legacy_panel: bool,
 }
 
 pub(super) const MAX_REGULAR_STICKERS_PER_PACK: i32 = 120;
@@ -55,6 +62,340 @@ const QPACK_COMMANDS_HELP: &str = "\
 • <code>/qpack use &lt;номер&gt;</code>: сделать пак активным для <code>/qs</code>\n\
 • <code>/qpack new [название]</code>: создать новый пак (ответом на стикер или сообщение)\n\
 • <code>/qpos &lt;номер&gt;</code>: переместить стикер в паке (ответом на стикер)";
+
+const RENAME_PROMPT_TTL_SECS: u64 = 300;
+
+fn pending_rename_cache() -> &'static SyncCache<(i64, i32), (u64, i64)> {
+    static CACHE: OnceLock<SyncCache<(i64, i32), (u64, i64)>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        SyncCache::builder()
+            .max_capacity(1_024)
+            .time_to_live(Duration::from_secs(RENAME_PROMPT_TTL_SECS))
+            .build()
+    })
+}
+
+fn rename_pack_keyboard(chat_id: i64) -> InlineKeyboardMarkup {
+    InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::callback(
+        "✏️ Переименовать",
+        format!("qpack:prompt_ren:{chat_id}"),
+    )]])
+}
+
+async fn answer_qpack(bot: &AppBot, state: &AppState, q: &CallbackQuery, text: &str, alert: bool) {
+    let _ = bot
+        .answer_callback_query(q.id.clone())
+        .text(text)
+        .show_alert(alert)
+        .await
+        .inspect_err(|err| state.metrics.record_telegram_error(err));
+}
+
+async fn send_pack_created_confirmation(
+    bot: &AppBot,
+    state: &AppState,
+    msg: &Message,
+    html: &str,
+) -> AppResult<()> {
+    let chat_id = msg.chat.id;
+    let sent = send_html_kb_message(
+        bot,
+        &state.metrics,
+        chat_id,
+        msg.thread_id,
+        Some(msg.id),
+        html,
+        rename_pack_keyboard(chat_id.0),
+    )
+    .await?;
+    if state
+        .chat_settings()
+        .auto_cleanup_secs(chat_id.0)
+        .await
+        .unwrap_or(0)
+        > 0
+        && let Err(err) = schedule_linked_message_cleanup(
+            bot,
+            state,
+            chat_id,
+            sent.id,
+            Duration::from_secs(CONTENT_AUTO_CLEANUP_SECS),
+            Some(msg.id),
+            None,
+        )
+        .await
+    {
+        warn!(chat_id = chat_id.0, error = %err, "failed scheduling pack confirmation cleanup");
+    }
+    Ok(())
+}
+
+async fn send_new_pack_hint(
+    bot: &AppBot,
+    state: &AppState,
+    q: &CallbackQuery,
+    msg: &Message,
+) -> AppResult<()> {
+    let chat_id = msg.chat.id;
+    let next_idx = quotes::next_pack_index(state.db.pool(), chat_id.0).await?;
+    let _ = refresh_interactive_panel_cleanup(bot, state, chat_id, msg.id)
+        .await
+        .inspect_err(|err| state.metrics.record_app_error(err));
+    let html = format!(
+        "➕ Стикерпак #{next_idx}: ответьте <code>/qpack new [название]</code> на первое сообщение или стикер.\n\
+         Если паков еще нет или активный заполнен, подойдет и кнопка «📌 В пак» под цитатой <code>/q</code>.\n\n\
+         {PACK_OWNER_NOTICE}"
+    );
+    // Без reply_to: уборка подсказки не должна затрагивать панель /qpack.
+    state
+        .outbound
+        .enqueue_ephemeral_html(bot, state, chat_id, msg.thread_id, None, html);
+    answer_qpack(bot, state, q, "Подсказка отправлена", false).await;
+    Ok(())
+}
+
+async fn send_rename_prompt(
+    bot: &AppBot,
+    state: &AppState,
+    q: &CallbackQuery,
+    msg: &Message,
+) -> AppResult<()> {
+    let chat_id = msg.chat.id;
+    let Some(pack) = quotes::get_active_pack(state.db.pool(), chat_id.0).await? else {
+        answer_qpack(
+            bot,
+            state,
+            q,
+            "Активного стикерпака нет. Выберите его в /qpack.",
+            true,
+        )
+        .await;
+        return Ok(());
+    };
+
+    // Анонимного админа не упоминаем, иначе бот раскроет его личность.
+    // При ошибке запроса тоже считаем админа анонимным.
+    let is_anonymous = match bot.get_chat_member(chat_id, q.from.id).await {
+        Ok(member) => match member.kind {
+            ChatMemberKind::Owner(owner) => owner.is_anonymous,
+            ChatMemberKind::Administrator(admin) => admin.is_anonymous,
+            _ => false,
+        },
+        Err(err) => {
+            state.metrics.record_telegram_error(&err);
+            true
+        }
+    };
+    // selective() срабатывает только для упомянутого пользователя.
+    let lead = if is_anonymous {
+        "Ответьте".to_owned()
+    } else {
+        format!(
+            "<a href=\"tg://user?id={}\">{}</a>, ответьте",
+            q.from.id.0,
+            escape_html(&q.from.first_name),
+        )
+    };
+    let text = format!(
+        "✏️ {lead} на это сообщение новым названием стикерпака #{} («{}»), от 1 до 64 символов.",
+        pack.pack_index,
+        escape_html(&pack.pack_title),
+    );
+    let thread_id = msg.thread_id.filter(|_| msg.is_topic_message);
+    let send_prompt = |thread_id: Option<ThreadId>| {
+        let mut request = bot
+            .send_message(chat_id, text.clone())
+            .parse_mode(ParseMode::Html)
+            .reply_markup(ReplyMarkup::ForceReply(ForceReply::new().selective()));
+        if let Some(thread_id) = thread_id {
+            request = request.message_thread_id(thread_id);
+        }
+        request
+    };
+    let mut result = send_prompt(thread_id).await;
+    if let Err(err) = &result
+        && thread_id.is_some()
+        && is_thread_not_found(err)
+    {
+        state.metrics.record_telegram_error(err);
+        result = send_prompt(None).await;
+    }
+    let sent = match result {
+        Ok(sent) => sent,
+        Err(err) => {
+            state.metrics.record_telegram_error(&err);
+            warn!(chat_id = chat_id.0, error = %err, "failed sending rename prompt");
+            answer_qpack(
+                bot,
+                state,
+                q,
+                "Не удалось отправить запрос на переименование.",
+                true,
+            )
+            .await;
+            return Ok(());
+        }
+    };
+    pending_rename_cache().insert((chat_id.0, sent.id.0), (q.from.id.0, pack.id));
+    if let Err(err) = schedule_message_cleanup(
+        bot,
+        state,
+        chat_id,
+        sent.id,
+        Duration::from_secs(RENAME_PROMPT_TTL_SECS),
+    )
+    .await
+    {
+        warn!(chat_id = chat_id.0, error = %err, "failed scheduling rename prompt cleanup");
+    }
+    answer_qpack(bot, state, q, "Жду новое название", false).await;
+    Ok(())
+}
+
+pub(crate) async fn try_handle_pending_pack_rename(
+    bot: &AppBot,
+    state: &AppState,
+    msg: &Message,
+) -> AppResult<bool> {
+    let (Some(replied), Some(text)) = (msg.reply_to_message(), msg.text()) else {
+        return Ok(false);
+    };
+    if text.trim_start().starts_with('/') {
+        return Ok(false);
+    }
+    let chat_id = msg.chat.id;
+    let thread_id = msg.thread_id;
+    let key = (chat_id.0, replied.id.0);
+    let Some((admin_uid, pack_id)) = pending_rename_cache().get(&key) else {
+        return Ok(false);
+    };
+    // Именной запрос принимает только своего автора, анонимы проходят проверку прав ниже.
+    if admin_uid != 0
+        && admin_uid != GROUP_ANONYMOUS_BOT_ID
+        && let Some(u) = msg.from.as_ref()
+        && !u.is_bot
+        && u.id.0 != GROUP_ANONYMOUS_BOT_ID
+        && u.id.0 != admin_uid
+    {
+        return Ok(false);
+    }
+
+    // Права проверяются заново для всех, включая анонимного админа.
+    if !is_message_from_chat_admin_cached(bot, state, msg).await {
+        if !msg.from.as_ref().is_some_and(|u| u.id.0 == admin_uid) {
+            return Ok(false);
+        }
+        send_ephemeral_html(
+            bot,
+            state,
+            chat_id,
+            thread_id,
+            Some(msg.id),
+            "Управлять стикерпаками чата могут только администраторы группы.",
+        )
+        .await?;
+        return Ok(true);
+    }
+
+    let new_title = match sanitize_custom_pack_title(text) {
+        Ok(title) => title,
+        Err(hint) => {
+            send_ephemeral_html(
+                bot,
+                state,
+                chat_id,
+                thread_id,
+                Some(msg.id),
+                &format!("{hint}\nОтветьте еще раз на то же сообщение бота."),
+            )
+            .await?;
+            return Ok(true);
+        }
+    };
+
+    let chat_lock = state
+        .pack_locks
+        .entry(chat_id.0)
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone();
+    let _pack_guard = chat_lock.lock().await;
+
+    let Some(pack) = quotes::get_pack_by_id(state.db.pool(), chat_id.0, pack_id).await? else {
+        pending_rename_cache().invalidate(&key);
+        drop(_pack_guard);
+        send_ephemeral_html(
+            bot,
+            state,
+            chat_id,
+            thread_id,
+            Some(msg.id),
+            "Этот стикерпак больше недоступен. Список паков: <code>/qpack</code>",
+        )
+        .await?;
+        return Ok(true);
+    };
+
+    match bot.set_sticker_set_title(&pack.pack_name, &new_title).await {
+        Ok(_) => {
+            quotes::rename_pack(state.db.pool(), pack.id, &new_title)
+                .await
+                .inspect_err(|_| {
+                    state
+                        .metrics
+                        .record_sticker_pack_op(StickerPackOp::Rename, StickerPackOutcome::Error)
+                })?;
+            state
+                .metrics
+                .record_sticker_pack_op(StickerPackOp::Rename, StickerPackOutcome::Ok);
+            pending_rename_cache().invalidate(&key);
+            drop(_pack_guard);
+            let _ = bot
+                .delete_message(chat_id, replied.id)
+                .await
+                .inspect_err(|err| state.metrics.record_telegram_error(err));
+            send_content_html(
+                bot,
+                state,
+                chat_id,
+                thread_id,
+                Some(msg.id),
+                &format!(
+                    "Стикерпак #{} переименован в <a href=\"https://t.me/addstickers/{}\">{}</a> ✏️",
+                    pack.pack_index,
+                    escape_html(&pack.pack_name),
+                    escape_html(&new_title),
+                ),
+            )
+            .await?;
+        }
+        Err(err) => {
+            state
+                .metrics
+                .record_sticker_pack_op(StickerPackOp::Rename, StickerPackOutcome::Error);
+            state.metrics.record_telegram_error(&err);
+            let err_str = err.to_string();
+            let reply = if is_stickerset_invalid(&err_str) {
+                let _ = quotes::mark_pack_deleted(state.db.pool(), pack.id).await;
+                pending_rename_cache().invalidate(&key);
+                "Этот стикерпак был удален в Telegram и больше недоступен."
+            } else if is_title_invalid(&err_str) {
+                "Telegram отклонил это название. Ответьте на то же сообщение бота другим названием."
+            } else {
+                warn!(
+                    target: super::LOG_TARGET,
+                    error = %err_str,
+                    chat_id = chat_id.0,
+                    pack_name = %pack.pack_name,
+                    "setStickerSetTitle failed"
+                );
+                "Не удалось переименовать стикерпак. Попробуйте еще раз позже."
+            };
+            drop(_pack_guard);
+            send_ephemeral_html(bot, state, chat_id, thread_id, Some(msg.id), reply).await?;
+        }
+    }
+    Ok(true)
+}
 
 /// Handle `/qpack` — list, rename, switch active pack, or explicitly create a new pack volume
 /// (strictly group administrators).
@@ -457,23 +798,19 @@ pub async fn handle_quote_pack_command(
             {
                 Ok(pack) => {
                     drop(_pack_guard);
-                    send_content_html(
-                        bot,
-                        state,
-                        chat_id,
-                        thread_id,
-                        Some(msg.id),
-                        &format!(
-                            "Создан новый стикерпак #{}: <a href=\"https://t.me/addstickers/{}\">{}</a> ({}/{MAX_REGULAR_STICKERS_PER_PACK}) ✨",
-                            pack.pack_index,
-                            escape_html(&pack.pack_name),
-                            escape_html(&pack.pack_title),
-                            pack.sticker_count,
-                        ),
-                    )
-                    .await?;
+                    let html = format!(
+                        "Создан новый стикерпак #{}: <a href=\"https://t.me/addstickers/{}\">{}</a> ({}/{MAX_REGULAR_STICKERS_PER_PACK}) ✨",
+                        pack.pack_index,
+                        escape_html(&pack.pack_name),
+                        escape_html(&pack.pack_title),
+                        pack.sticker_count,
+                    );
+                    send_pack_created_confirmation(bot, state, msg, &html).await?;
                 }
-                Err(PackCreateError::AnonymousNeedsButton) => {
+                Err(
+                    err @ (PackCreateError::AnonymousNeedsButton
+                    | PackCreateError::NeedsPrivateStart),
+                ) => {
                     let next_idx = quotes::next_pack_index(state.db.pool(), chat_id.0).await?;
                     let token = store_pending_pack(
                         state,
@@ -485,42 +822,25 @@ pub async fn handle_quote_pack_command(
                             source_message_id: Some(replied.id.0),
                             author_user_id: quote_author_uid,
                             custom_title,
+                            quote_vote_target: None,
+                            legacy_panel: false,
                         },
                     );
                     drop(_pack_guard);
-                    let kb = InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::callback(
-                        format!("➕ Создать стикерпак #{next_idx} от моего имени"),
-                        format!("qpack:new:{token}"),
-                    )]]);
-                    let html = format!(
-                        "Telegram не позволяет назначить анонимного администратора владельцем стикерпака.\n\
-                         Откройте ЛС с @{}, нажмите /start и подтвердите создание кнопкой ниже.",
-                        escape_html(&state.bot_username),
-                    );
+                    let anonymous = matches!(err, PackCreateError::AnonymousNeedsButton);
                     state.outbound.enqueue_ephemeral_markup_html(
                         bot,
                         state,
                         chat_id,
                         thread_id,
                         Some(msg.id),
-                        html,
-                        kb,
-                    );
-                }
-                Err(PackCreateError::NeedsPrivateStart) => {
-                    drop(_pack_guard);
-                    send_ephemeral_html(
-                        bot,
-                        state,
-                        chat_id,
-                        thread_id,
-                        Some(msg.id),
-                        &format!(
-                            "Сначала откройте ЛС с @{} и нажмите /start (требование Telegram), затем повторите <code>/qpack new</code>.",
-                            escape_html(&state.bot_username),
+                        private_start_html(&state.bot_username, anonymous),
+                        private_start_pack_keyboard(
+                            &state.bot_username,
+                            format!("➕ Создать стикерпак #{next_idx} и сохранить"),
+                            &token,
                         ),
-                    )
-                    .await?;
+                    );
                 }
                 Err(PackCreateError::Upstream(err_text)) => {
                     warn!(
@@ -593,14 +913,7 @@ pub async fn handle_quote_pack_command(
 
             if owned_by_this_bot {
                 let caller_uid = msg.from.as_ref().map(|u| u.id.0);
-                let owners = resolve_new_pack_owners(
-                    bot,
-                    state,
-                    chat_id,
-                    caller_uid,
-                    state.cfg.telegram.owner_user_id,
-                )
-                .await;
+                let owners = resolve_new_pack_owners(caller_uid);
                 let owner_uid = owners.first().copied().unwrap_or(0);
 
                 let chat_lock = state
@@ -937,24 +1250,30 @@ async fn publish_pack_confirmation(
     thread_id: Option<ThreadId>,
     message_id: MessageId,
     html: &str,
+    keyboard: Option<InlineKeyboardMarkup>,
 ) -> AppResult<()> {
     let panel_active = refresh_interactive_panel_cleanup(bot, state, chat_id, message_id)
         .await
         .inspect_err(|err| state.metrics.record_app_error(err))
         .unwrap_or(false);
-    if panel_active
-        && bot
+    if panel_active {
+        let mut edit = bot
             .edit_message_text(chat_id, message_id, html)
-            .parse_mode(ParseMode::Html)
+            .parse_mode(ParseMode::Html);
+        if let Some(keyboard) = keyboard {
+            edit = edit.reply_markup(keyboard);
+        }
+        if edit
             .await
             .inspect_err(|err| state.metrics.record_telegram_error(err))
             .is_ok()
-        && cancel_message_cleanup(state, chat_id, message_id)
-            .await
-            .inspect_err(|err| state.metrics.record_app_error(err))
-            .unwrap_or(false)
-    {
-        return Ok(());
+            && cancel_message_cleanup(state, chat_id, message_id)
+                .await
+                .inspect_err(|err| state.metrics.record_app_error(err))
+                .unwrap_or(false)
+        {
+            return Ok(());
+        }
     }
     send_content_html(bot, state, chat_id, thread_id, None, html)
         .await
@@ -1058,6 +1377,57 @@ pub async fn handle_qpack_callback(
             .inspect_err(|err| state.metrics.record_app_error(err));
         let _pack_guard = chat_lock.lock().await;
 
+        // Захватываем цитату до создания пака, чтобы не сохранить ее дважды.
+        if let Some((sticker_msg_id, panel_msg_id)) = pending.quote_vote_target {
+            match quotes::claim_quote_pack_save(state.db.pool(), chat_id.0, sticker_msg_id).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    drop(_pack_guard);
+                    let saved = matches!(
+                        quotes::get_quote_pack_vote_state(
+                            state.db.pool(),
+                            chat_id.0,
+                            sticker_msg_id,
+                        )
+                        .await,
+                        Ok(Some((true, _)))
+                    );
+                    let text = if saved {
+                        super::actions::mark_quote_panel_saved(
+                            bot,
+                            state,
+                            chat_id,
+                            sticker_msg_id,
+                            MessageId(panel_msg_id),
+                            pending.legacy_panel,
+                        )
+                        .await;
+                        "Эта цитата уже в стикерпаке чата."
+                    } else {
+                        "Цитата уже сохраняется в стикерпак."
+                    };
+                    answer_qpack(bot, state, q, text, true).await;
+                    return Ok(());
+                }
+                Err(err) => {
+                    warn!(chat_id = chat_id.0, error = %err, "failed claiming quote before pack creation");
+                    state
+                        .pending_pack_creations
+                        .insert(token.to_owned(), pending);
+                    drop(_pack_guard);
+                    answer_qpack(
+                        bot,
+                        state,
+                        q,
+                        "Временная ошибка БД. Попробуйте еще раз.",
+                        true,
+                    )
+                    .await;
+                    return Ok(());
+                }
+            }
+        }
+
         let created = create_next_pack_locked(
             bot,
             state,
@@ -1072,6 +1442,18 @@ pub async fn handle_qpack_callback(
         )
         .await;
 
+        if created.is_err()
+            && let Some((sticker_msg_id, _)) = pending.quote_vote_target
+            && let Err(err) =
+                quotes::unclaim_quote_pack_save(state.db.pool(), chat_id.0, sticker_msg_id).await
+        {
+            warn!(
+                chat_id = chat_id.0,
+                sticker_msg_id,
+                error = %err,
+                "failed unclaiming quote after pack creation error"
+            );
+        }
         drop(_pack_guard);
 
         match created {
@@ -1087,6 +1469,19 @@ pub async fn handle_qpack_callback(
                     escape_html(&emoji_preview),
                     pack.pack_index,
                 );
+                if let Some((sticker_msg_id, panel_msg_id)) = pending.quote_vote_target {
+                    super::actions::active_quote_pack_offers()
+                        .invalidate(&(chat_id.0, sticker_msg_id));
+                    super::actions::mark_quote_panel_saved(
+                        bot,
+                        state,
+                        chat_id,
+                        sticker_msg_id,
+                        MessageId(panel_msg_id),
+                        pending.legacy_panel,
+                    )
+                    .await;
+                }
                 let _ = publish_pack_confirmation(
                     bot,
                     state,
@@ -1094,6 +1489,7 @@ pub async fn handle_qpack_callback(
                     msg.thread_id,
                     msg.id,
                     &done_html,
+                    Some(rename_pack_keyboard(chat_id.0)),
                 )
                 .await
                 .inspect_err(|err| state.metrics.record_app_error(err));
@@ -1207,7 +1603,7 @@ pub async fn handle_qpack_callback(
             match res {
                 Ok(report) => {
                     let done_html = format_import_success_html(&report);
-                    let _ = publish_pack_confirmation(&bot_c, &state_c, chat_id, thread_id, msg_id, &done_html)
+                    let _ = publish_pack_confirmation(&bot_c, &state_c, chat_id, thread_id, msg_id, &done_html, None)
                         .await
                         .inspect_err(|err| state_c.metrics.record_app_error(err));
                 }
@@ -1250,6 +1646,22 @@ pub async fn handle_qpack_callback(
             }
         });
         return Ok(());
+    }
+
+    if let Some(scope) = rest.strip_prefix("prompt_new:") {
+        if scope.parse::<i64>() != Ok(chat_id.0) {
+            answer_qpack(bot, state, q, "Эта панель относится к другому чату.", true).await;
+            return Ok(());
+        }
+        return send_new_pack_hint(bot, state, q, msg).await;
+    }
+
+    if let Some(scope) = rest.strip_prefix("prompt_ren:") {
+        if scope.parse::<i64>() != Ok(chat_id.0) {
+            answer_qpack(bot, state, q, "Эта панель относится к другому чату.", true).await;
+            return Ok(());
+        }
+        return send_rename_prompt(bot, state, q, msg).await;
     }
 
     if let Some(use_rest) = rest.strip_prefix("use:")
@@ -1350,14 +1762,7 @@ pub(super) async fn create_next_pack_locked(
 ) -> Result<StickerPackRow, PackCreateError> {
     let result = async {
         let is_anon_caller = caller_uid.is_none() || caller_uid == Some(GROUP_ANONYMOUS_BOT_ID);
-        let owner_candidates = resolve_new_pack_owners(
-            bot,
-            state,
-            chat_id,
-            caller_uid,
-            state.cfg.telegram.owner_user_id,
-        )
-        .await;
+        let owner_candidates = resolve_new_pack_owners(caller_uid);
 
         if owner_candidates.is_empty() {
             return Err(if is_anon_caller {
@@ -1472,40 +1877,13 @@ pub(super) async fn create_next_pack_locked(
     result
 }
 
-pub(super) async fn resolve_new_pack_owners(
-    bot: &AppBot,
-    state: &AppState,
-    chat_id: ChatId,
-    caller_uid: Option<u64>,
-    bot_owner_fallback: Option<i64>,
-) -> Vec<i64> {
-    let mut out = Vec::new();
-    if let Some(uid) = caller_uid
-        && uid != GROUP_ANONYMOUS_BOT_ID
-        && uid > 0
-    {
-        out.push(uid as i64);
-    } else if let Ok(admins) = bot
-        .get_chat_administrators(chat_id)
-        .await
-        .inspect_err(|err| state.metrics.record_telegram_error(err))
-        && let Some(owner) = admins.into_iter().find(|m| {
-            matches!(m.kind, ChatMemberKind::Owner(_))
-                && !m.user.is_bot
-                && m.user.id.0 != GROUP_ANONYMOUS_BOT_ID
-        })
-    {
-        out.push(owner.user.id.0 as i64);
+/// Владелец нового пака: только сам вызвавший админ, без fallback.
+/// Для анонима список пуст, дальше срабатывает AnonymousNeedsButton.
+pub(super) fn resolve_new_pack_owners(caller_uid: Option<u64>) -> Vec<i64> {
+    match caller_uid {
+        Some(uid) if uid > 0 && uid != GROUP_ANONYMOUS_BOT_ID => vec![uid as i64],
+        _ => Vec::new(),
     }
-
-    if let Some(fb) = bot_owner_fallback
-        && fb > 0
-        && (fb as u64) != GROUP_ANONYMOUS_BOT_ID
-        && !out.contains(&fb)
-    {
-        out.push(fb);
-    }
-    out
 }
 
 /// Alternate candidate owners used to self-heal `sticker_packs.owner_user_id` after `/qpack link`
@@ -1571,6 +1949,17 @@ fn render_qpack_list_ui(
         format!("💟 Эмодзи пака (/qs): {sticker_emoji}"),
         format!("qpack:emoji:{chat_id}"),
     )]];
+    let mut manage_row = vec![InlineKeyboardButton::callback(
+        "➕ Новый пак",
+        format!("qpack:prompt_new:{chat_id}"),
+    )];
+    if !packs.is_empty() {
+        manage_row.push(InlineKeyboardButton::callback(
+            "✏️ Переименовать",
+            format!("qpack:prompt_ren:{chat_id}"),
+        ));
+    }
+    rows.push(manage_row);
     if packs.is_empty() {
         return (
             "У этого чата еще нет стикерпаков.\n\

@@ -318,10 +318,11 @@ async fn quote_settings_menu_and_pack_emoji() {
 
 fn assert_quote_settings_buttons(request: &CapturedRequest, scope: i64, is_forum: bool) {
     let mut expected = vec![
-        "fmt", "style", "bg", "partial", "reply", "media", "crop", "reset",
+        "fmt", "style", "bg", "partial", "reply", "media", "crop", "preview", "reset",
     ];
     if scope < 0 {
         expected.push("role");
+        expected.push("emoji");
         expected.push("close");
     }
     if is_forum {

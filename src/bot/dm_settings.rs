@@ -12,12 +12,14 @@ use std::time::{Duration, Instant};
 
 use dashmap::DashMap;
 use teloxide::payloads::{AnswerCallbackQuerySetters, EditMessageTextSetters, SendMessageSetters};
+#[cfg(feature = "quotes")]
+use teloxide::payloads::{SendPhotoSetters, SendStickerSetters};
 use teloxide::prelude::*;
 #[cfg(feature = "quotes")]
 use teloxide::types::InputFile;
 use teloxide::types::{
-    ChatId, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message, MessageId,
-    ParseMode, ThreadId, User,
+    ChatId, ChatMemberKind, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions,
+    Message, MessageId, ParseMode, ThreadId, User,
 };
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
@@ -60,7 +62,7 @@ const MODULE_ORDER: [FeatureModule; 7] = [
     FeatureModule::MiniApp,
 ];
 
-const CLEANUP_STEPS: &[u64] = &[0, 30, 45, 60, 120];
+const CLEANUP_STEPS: &[u64] = &[0, 30, 60, 120, 300];
 const COOLDOWN_STEPS: &[u64] = &[0, 5, 15, 30];
 #[cfg(feature = "daily")]
 const AUTODRAW_HOURS: &[i16] = &[9, 12, 15, 18, 21];
@@ -390,16 +392,8 @@ pub async fn handle_dm_settings_entry_with_section(
         Section::Clean => render_clean(chat_id, &view),
         Section::Social => render_social(chat_id, &view),
         #[cfg(feature = "quotes")]
-        Section::Quotes => {
-            let settings = quotes::get_or_default_settings(
-                state.db.pool(),
-                chat_id,
-                state.cfg.quotes.default_scale,
-            )
-            .await?;
-            render_quotes(chat_id, &settings)
-        }
-        Section::Home | Section::Done => render_home(chat_id, &view),
+        Section::Quotes => quotes_screen(bot, state, chat_id).await?,
+        Section::Home | Section::Done => home_screen(bot, state, chat_id, &view).await,
     };
     bot.send_message(msg.chat.id, text)
         .parse_mode(ParseMode::Html)
@@ -555,6 +549,13 @@ pub async fn handle_dm_settings_callback(
         .await;
         return Ok(true);
     };
+
+    // Done пишет аудит, поэтому защищен при любом action.
+    let critical = matches!(section, Section::Done)
+        || (!matches!(section, Section::Home) && !matches!(action, "0" | "preview"));
+    if critical && !confirm_admin_fresh(bot, state, q, chat_id).await {
+        return Ok(true);
+    }
 
     match section {
         Section::Done => {
@@ -741,22 +742,35 @@ async fn handle_clean_action(
             toast(bot, state, q, "").await;
             Ok(true)
         }
-        "cleanup" => {
+        _ if action == "cleanup" || action.starts_with("cu_") => {
             let view = load_panel_view(bot, state, chat_id).await?;
-            let next = next_step(CLEANUP_STEPS, view.cleanup_secs);
-            state
-                .chat_settings()
-                .set_auto_cleanup_secs(chat_id, Some(next as i32))
-                .await?;
-            record_audit_change(
-                bot,
-                state,
-                chat_id,
-                false,
-                format!("Автоочистка: {}", seconds_label(next)),
-            )
-            .await;
-            show_section(bot, state, msg, chat_id, Section::Clean).await?;
+            let next = if action == "cleanup" {
+                next_step(CLEANUP_STEPS, view.cleanup_secs)
+            } else {
+                let preset = action
+                    .strip_prefix("cu_")
+                    .and_then(|v| v.parse::<u64>().ok())
+                    .filter(|v| CLEANUP_STEPS.contains(v));
+                let Some(preset) = preset else {
+                    return unknown_action(bot, state, q).await;
+                };
+                preset
+            };
+            if next != view.cleanup_secs {
+                state
+                    .chat_settings()
+                    .set_auto_cleanup_secs(chat_id, Some(next as i32))
+                    .await?;
+                record_audit_change(
+                    bot,
+                    state,
+                    chat_id,
+                    false,
+                    format!("Автоочистка: {}", seconds_label(next)),
+                )
+                .await;
+                show_section(bot, state, msg, chat_id, Section::Clean).await?;
+            }
             toast(bot, state, q, "Сохранено").await;
             Ok(true)
         }
@@ -1055,61 +1069,107 @@ async fn handle_quotes_action(
     chat_id: i64,
     action: &str,
 ) -> AppResult<bool> {
+    if action == "0" {
+        show_section(bot, state, msg, chat_id, Section::Quotes).await?;
+        toast(bot, state, q, "").await;
+        return Ok(true);
+    }
+    let default_scale = state.cfg.quotes.default_scale;
     let mut settings =
-        quotes::get_or_default_settings(state.db.pool(), chat_id, state.cfg.quotes.default_scale)
-            .await?;
-    let summary = match action {
-        "0" => None,
-        "preview" => {
-            send_quote_preview(bot, state, msg, &settings).await?;
-            toast(bot, state, q, "Пример цитаты отправлен.").await;
-            return Ok(true);
+        quotes::get_or_default_settings(state.db.pool(), chat_id, default_scale).await?;
+    if action == "preview" {
+        let reply = match send_quote_preview(bot, state, msg, &settings).await {
+            Ok(()) => "Пример цитаты отправлен.",
+            Err(err) => {
+                tracing::warn!(chat_id, error = %err, "dm quote preview failed");
+                "Не удалось отправить пример цитаты."
+            }
+        };
+        toast(bot, state, q, reply).await;
+        return Ok(true);
+    }
+
+    let mut patch = quotes::QuoteSettingsPatch::default();
+    // Префикс до «:» уникален для каждой настройки, иначе аудит затирает соседние строки.
+    let line = match action {
+        "reset" => {
+            let defaults = quotes::QuoteSettings::default_for(chat_id, default_scale);
+            // active_pack_id и scale остаются None, patch_settings их сохранит.
+            patch = quotes::QuoteSettingsPatch {
+                output_format: Some(defaults.output_format),
+                include_reply: Some(defaults.include_reply),
+                include_media: Some(defaults.include_media),
+                smart_crop: Some(defaults.smart_crop),
+                show_role_badge: Some(defaults.show_role_badge),
+                show_topic_badge: Some(defaults.show_topic_badge),
+                bubble_style: Some(defaults.bubble_style),
+                backdrop_style: Some(defaults.backdrop_style),
+                partial_quote_mode: Some(defaults.partial_quote_mode),
+                sticker_emoji: Some(defaults.sticker_emoji),
+                ..Default::default()
+            };
+            String::from("Цитаты: настройки сброшены")
         }
         "bubble" => {
             settings.bubble_style = cycle_bubble_style(&settings.bubble_style);
-            Some(format!("стиль «{}»", quote_style_label(&settings)))
+            patch.bubble_style = Some(settings.bubble_style.clone());
+            format!("Цитаты, стиль: {}", quote_style_label(&settings))
         }
         "backdrop" => {
             settings.backdrop_style = cycle_backdrop_style(&settings.backdrop_style);
-            Some(format!("фон «{}»", quote_bg_label(&settings)))
+            patch.backdrop_style = Some(settings.backdrop_style.clone());
+            format!("Цитаты, фон: {}", quote_bg_label(&settings))
         }
         "format" => {
             settings.output_format = cycle_output_format(&settings.output_format);
-            Some(format!("формат «{}»", quote_fmt_label(&settings)))
+            patch.output_format = Some(settings.output_format.clone());
+            format!("Цитаты, формат: {}", quote_fmt_label(&settings))
         }
         "partial" => {
             settings.partial_quote_mode = cycle_partial_mode(&settings.partial_quote_mode);
-            Some(format!(
-                "частичная цитата «{}»",
+            patch.partial_quote_mode = Some(settings.partial_quote_mode.clone());
+            format!(
+                "Цитаты, частичная цитата: {}",
                 quote_partial_label(&settings)
-            ))
+            )
         }
         "reply" => {
-            settings.include_reply = !settings.include_reply;
-            Some(format!("ответ: {}", on_off(settings.include_reply)))
+            let next = !settings.include_reply;
+            patch.include_reply = Some(next);
+            format!("Цитаты, ответ: {}", on_off(next))
         }
         "media" => {
-            settings.include_media = !settings.include_media;
-            Some(format!("медиа: {}", on_off(settings.include_media)))
+            let next = !settings.include_media;
+            patch.include_media = Some(next);
+            format!("Цитаты, медиа: {}", on_off(next))
         }
         "crop" => {
-            settings.smart_crop = !settings.smart_crop;
-            Some(format!("умная обрезка: {}", on_off(settings.smart_crop)))
+            let next = !settings.smart_crop;
+            patch.smart_crop = Some(next);
+            format!("Цитаты, умная обрезка: {}", on_off(next))
         }
         "role" => {
-            settings.show_role_badge = !settings.show_role_badge;
-            Some(format!("роль и тег: {}", on_off(settings.show_role_badge)))
+            let next = !settings.show_role_badge;
+            patch.show_role_badge = Some(next);
+            format!("Цитаты, роль и тег: {}", on_off(next))
+        }
+        "topic" => {
+            let next = !settings.show_topic_badge;
+            patch.show_topic_badge = Some(next);
+            format!("Цитаты, тема форума: {}", on_off(next))
         }
         "emoji" => {
-            settings.sticker_emoji = cycle_quote_emoji(&settings.sticker_emoji);
-            Some(format!("эмодзи стикера «{}»", settings.sticker_emoji))
+            let next = cycle_quote_emoji(&settings.sticker_emoji);
+            let line = format!("Цитаты, эмодзи стикера: {next}");
+            patch.sticker_emoji = Some(next);
+            line
         }
         _ => return unknown_action(bot, state, q).await,
     };
-    if let Some(summary) = summary {
-        quotes::upsert_settings(state.db.pool(), &settings).await?;
-        record_audit_change(bot, state, chat_id, false, format!("Цитаты: {summary}")).await;
+    if action != "reset" {
+        quotes::patch_settings(state.db.pool(), chat_id, default_scale, &patch).await?;
     }
+    record_audit_change(bot, state, chat_id, false, line).await;
     show_section(bot, state, msg, chat_id, Section::Quotes).await?;
     toast(bot, state, q, "Сохранено").await;
     Ok(true)
@@ -1584,6 +1644,200 @@ async fn chat_title(bot: &AppBot, state: &AppState, chat_id: i64) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct BotGroupPermissions {
+    pub is_admin: bool,
+    pub can_read_all_messages: Option<bool>,
+    pub can_delete_messages: Option<bool>,
+    pub probed: bool,
+}
+
+pub(crate) async fn probe_bot_group_permissions(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: i64,
+) -> BotGroupPermissions {
+    let unknown = BotGroupPermissions {
+        can_read_all_messages: state.metrics.bot_can_read_all_group_messages(),
+        ..BotGroupPermissions::default()
+    };
+    let Some(bot_id) = u64::try_from(state.bot_user_id).ok().filter(|&id| id > 0) else {
+        return unknown;
+    };
+    match bot.get_chat_member(ChatId(chat_id), UserId(bot_id)).await {
+        Ok(member) => {
+            let (is_admin, can_delete) = match &member.kind {
+                ChatMemberKind::Owner(_) => (true, true),
+                ChatMemberKind::Administrator(admin) => (true, admin.can_delete_messages),
+                _ => (false, false),
+            };
+            BotGroupPermissions {
+                is_admin,
+                can_delete_messages: Some(can_delete),
+                probed: true,
+                ..unknown
+            }
+        }
+        Err(err) => {
+            state.metrics.record_telegram_error(&err);
+            unknown
+        }
+    }
+}
+
+fn bot_permissions_block(perms: BotGroupPermissions, needs_delete: bool) -> String {
+    if !perms.probed {
+        return String::from("\n\n<b>Права бота:</b> не удалось проверить");
+    }
+    let role = if perms.is_admin {
+        "администратор"
+    } else {
+        "без прав администратора"
+    };
+    let delete = if perms.can_delete_messages == Some(true) {
+        "есть"
+    } else {
+        "нет"
+    };
+    let mut text = format!("\n\n<b>Права бота:</b> {role}, удаление сообщений: {delete}");
+    if !perms.is_admin && perms.can_read_all_messages == Some(false) {
+        text.push_str(
+            "\n⚠️ Дайте боту права администратора, иначе из-за Group Privacy он не видит обычные сообщения",
+        );
+    }
+    if needs_delete && perms.can_delete_messages == Some(false) {
+        text.push_str(
+            "\n⚠️ У бота нет права «Удаление сообщений»: удаление команд-триггеров и автоочистка будут работать не полностью",
+        );
+    }
+    text
+}
+
+#[cfg(feature = "miniapp")]
+pub(crate) fn miniapp_settings_button(
+    state: &AppState,
+    chat_id: i64,
+) -> Option<InlineKeyboardButton> {
+    if !state.cfg.webapp.enabled || state.bot_username.is_empty() {
+        return None;
+    }
+    let secret = state.cfg.webapp.effective_secret(&state.cfg.telegram.token);
+    let link = crate::webapp::build_direct_link(
+        &state.bot_username,
+        state.cfg.webapp.short_name.trim(),
+        &secret,
+        chat_id,
+        crate::webapp::auth::LaunchTab::Admin,
+    );
+    url::Url::parse(&link)
+        .ok()
+        .map(|url| InlineKeyboardButton::url("📱 Все настройки в Mini App", url))
+}
+
+#[cfg(not(feature = "miniapp"))]
+pub(crate) fn miniapp_settings_button(
+    _state: &AppState,
+    _chat_id: i64,
+) -> Option<InlineKeyboardButton> {
+    None
+}
+
+/// Главный экран: `render_home` плюс права бота и кнопка Mini App.
+async fn home_screen(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: i64,
+    view: &PanelView,
+) -> (String, InlineKeyboardMarkup) {
+    let (mut text, mut markup) = render_home(chat_id, view);
+    let perms = probe_bot_group_permissions(bot, state, chat_id).await;
+    let needs_delete = view.delete_triggers || view.cleanup_secs > 0;
+    text.push_str(&bot_permissions_block(perms, needs_delete));
+    if let Some(app_button) = miniapp_settings_button(state, chat_id) {
+        let at = markup.inline_keyboard.len().saturating_sub(1);
+        markup.inline_keyboard.insert(at, vec![app_button]);
+    }
+    (text, markup)
+}
+
+#[cfg(feature = "quotes")]
+async fn chat_is_forum(bot: &AppBot, state: &AppState, chat_id: i64) -> bool {
+    if let Some(meta) = state.known_chats.get(&chat_id) {
+        return meta.is_forum;
+    }
+    match bot.get_chat(ChatId(chat_id)).await {
+        Ok(chat) => serde_json::to_value(&chat)
+            .ok()
+            .and_then(|v| v.get("is_forum").and_then(serde_json::Value::as_bool))
+            .unwrap_or(false),
+        Err(err) => {
+            state.metrics.record_telegram_error(&err);
+            false
+        }
+    }
+}
+
+#[cfg(feature = "quotes")]
+async fn quotes_screen(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: i64,
+) -> AppResult<(String, InlineKeyboardMarkup)> {
+    let settings =
+        quotes::get_or_default_settings(state.db.pool(), chat_id, state.cfg.quotes.default_scale)
+            .await?;
+    let (text, mut markup) = render_quotes(chat_id, &settings);
+    if chat_is_forum(bot, state, chat_id).await {
+        let label = format!("📌 Тема форума: {}", on_off(settings.show_topic_badge));
+        let at = markup.inline_keyboard.len().saturating_sub(1);
+        markup
+            .inline_keyboard
+            .insert(at, vec![button(chat_id, "quotes", "topic", &label)]);
+    }
+    Ok((text, markup))
+}
+
+/// Проверка прав без кэша перед критичными мутациями. При ошибке API отказывает.
+async fn confirm_admin_fresh(
+    bot: &AppBot,
+    state: &AppState,
+    q: &CallbackQuery,
+    chat_id: i64,
+) -> bool {
+    match bot.get_chat_member(ChatId(chat_id), q.from.id).await {
+        Ok(member)
+            if matches!(
+                member.kind,
+                ChatMemberKind::Owner(_) | ChatMemberKind::Administrator(_)
+            ) =>
+        {
+            true
+        }
+        Ok(_) => {
+            state.admin_status_cache.invalidate(&(chat_id, q.from.id.0));
+            alert(
+                bot,
+                state,
+                q,
+                "Только администраторы чата меняют его настройки.",
+            )
+            .await;
+            false
+        }
+        Err(err) => {
+            state.metrics.record_telegram_error(&err);
+            alert(
+                bot,
+                state,
+                q,
+                "Не удалось проверить права. Попробуйте еще раз.",
+            )
+            .await;
+            false
+        }
+    }
+}
+
 fn render_home(chat_id: i64, view: &PanelView) -> (String, InlineKeyboardMarkup) {
     let modules_line = {
         let titles: Vec<&str> = MODULE_ORDER
@@ -1708,24 +1962,56 @@ fn render_priv(chat_id: i64, view: &PanelView) -> (String, InlineKeyboardMarkup)
     (text, InlineKeyboardMarkup::new(rows))
 }
 
+fn cleanup_label(secs: u64) -> String {
+    if CLEANUP_STEPS.contains(&secs) {
+        seconds_label(secs)
+    } else {
+        format!("{secs} сек (свое из /cleanup)")
+    }
+}
+
 fn render_clean(chat_id: i64, view: &PanelView) -> (String, InlineKeyboardMarkup) {
+    let cleanup = cleanup_label(view.cleanup_secs);
     let text = format!(
         "🧹 <b>Очистка и кулдауны</b>\n\n\
          Удаление служебных сообщений и задержки команд.\n\n\
          <b>Автоочистка:</b> {}\n\
          <b>Удаление команд-триггеров:</b> {}\n\
          <b>Глобальный кулдаун:</b> {}",
-        seconds_label(view.cleanup_secs),
+        cleanup,
         on_off(view.delete_triggers),
         seconds_label(view.global_cooldown),
     );
+    let presets: Vec<InlineKeyboardButton> = [
+        (0_u64, "Выкл"),
+        (30, "30с"),
+        (60, "60с"),
+        (120, "2м"),
+        (300, "5м"),
+    ]
+    .into_iter()
+    .map(|(secs, name)| {
+        let mark = if view.cleanup_secs == secs {
+            "• "
+        } else {
+            ""
+        };
+        button(
+            chat_id,
+            "clean",
+            &format!("cu_{secs}"),
+            &format!("{mark}{name}"),
+        )
+    })
+    .collect();
     let mut rows = vec![
         vec![button(
             chat_id,
             "clean",
             "cleanup",
-            &format!("🧹 Автоочистка: {}", seconds_label(view.cleanup_secs)),
+            &format!("🧹 Автоочистка: {cleanup}"),
         )],
+        presets,
         vec![button(
             chat_id,
             "clean",
@@ -1904,13 +2190,14 @@ fn render_quotes(chat_id: i64, settings: &quotes::QuoteSettings) -> (String, Inl
             &format!("✨ Эмодзи: {}", settings.sticker_emoji),
         )],
         vec![button(chat_id, "quotes", "preview", "👁 Пример цитаты")],
+        vec![button(chat_id, "quotes", "reset", "↩️ Сбросить")],
     ];
     rows.extend(nav_rows(chat_id));
     (text, InlineKeyboardMarkup::new(rows))
 }
 
 #[cfg(feature = "quotes")]
-async fn send_quote_preview(
+pub(crate) async fn send_quote_preview(
     bot: &AppBot,
     state: &AppState,
     msg: &Message,
@@ -1958,23 +2245,44 @@ async fn send_quote_preview(
         twemoji_map: HashMap::new(),
     };
     let rendered = state.renderer.render(job).await?;
-    match rendered.format {
+    let thread_id = msg.thread_id.filter(|_| msg.is_topic_message);
+    let sent = match rendered.format {
         QuoteOutputFormat::WebpSticker { .. } => {
-            bot.send_sticker(
+            let mut req = bot.send_sticker(
                 msg.chat.id,
                 InputFile::memory(rendered.bytes).file_name("preview.webp"),
-            )
-            .await
-            .inspect_err(|err| state.metrics.record_telegram_error(err))?;
+            );
+            if let Some(tid) = thread_id {
+                req = req.message_thread_id(tid);
+            }
+            req.await
+                .inspect_err(|err| state.metrics.record_telegram_error(err))?
         }
         QuoteOutputFormat::BackdropPhoto { .. } => {
-            bot.send_photo(
+            let mut req = bot.send_photo(
                 msg.chat.id,
                 InputFile::memory(rendered.bytes).file_name("preview.png"),
-            )
-            .await
-            .inspect_err(|err| state.metrics.record_telegram_error(err))?;
+            );
+            if let Some(tid) = thread_id {
+                req = req.message_thread_id(tid);
+            }
+            req.await
+                .inspect_err(|err| state.metrics.record_telegram_error(err))?
         }
+    };
+    // Ошибка очистки не должна выглядеть как неудачная отправка примера.
+    if msg.chat.id.0 < 0
+        && let Err(err) = crate::bot::telegram::schedule_content_message_cleanup(
+            bot,
+            state,
+            msg.chat.id,
+            sent.id,
+            None,
+            None,
+        )
+        .await
+    {
+        tracing::warn!(chat_id = msg.chat.id.0, error = %err, "quote preview cleanup failed");
     }
     Ok(())
 }
@@ -1988,21 +2296,13 @@ async fn show_section(
 ) -> AppResult<()> {
     let view = load_panel_view(bot, state, chat_id).await?;
     let (text, markup) = match section {
-        Section::Home | Section::Done => render_home(chat_id, &view),
+        Section::Home | Section::Done => home_screen(bot, state, chat_id, &view).await,
         Section::Mods => render_mods(chat_id, &view),
         Section::Priv => render_priv(chat_id, &view),
         Section::Clean => render_clean(chat_id, &view),
         Section::Social => render_social(chat_id, &view),
         #[cfg(feature = "quotes")]
-        Section::Quotes => {
-            let settings = quotes::get_or_default_settings(
-                state.db.pool(),
-                chat_id,
-                state.cfg.quotes.default_scale,
-            )
-            .await?;
-            render_quotes(chat_id, &settings)
-        }
+        Section::Quotes => quotes_screen(bot, state, chat_id).await?,
     };
     edit_panel(bot, state, msg, text, markup).await;
     Ok(())
@@ -2444,7 +2744,8 @@ mod tests {
     #[test]
     fn step_cycling_wraps_and_recovers_from_unknown_value() {
         assert_eq!(next_step(CLEANUP_STEPS, 0), 30);
-        assert_eq!(next_step(CLEANUP_STEPS, 120), 0);
+        assert_eq!(next_step(CLEANUP_STEPS, 120), 300);
+        assert_eq!(next_step(CLEANUP_STEPS, 300), 0);
         assert_eq!(next_step(COOLDOWN_STEPS, 15), 30);
         #[cfg(feature = "daily")]
         {
@@ -2481,5 +2782,22 @@ mod tests {
             parse_settings_deep_link("cfg_-1001234567890_"),
             Some((-1001234567890, None))
         );
+    }
+
+    #[test]
+    fn permission_warnings_require_successful_probe() {
+        let unknown = bot_permissions_block(BotGroupPermissions::default(), true);
+        assert!(!unknown.contains('⚠'));
+        let limited = BotGroupPermissions {
+            is_admin: false,
+            can_read_all_messages: Some(false),
+            can_delete_messages: Some(false),
+            probed: true,
+        };
+        let text = bot_permissions_block(limited, true);
+        assert_eq!(text.matches('⚠').count(), 2);
+        assert_typography(&text);
+        assert_typography(&unknown);
+        assert_eq!(cleanup_label(45), "45 сек (свое из /cleanup)");
     }
 }
