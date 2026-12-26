@@ -34,14 +34,14 @@ Telegram-бот для групповых чатов. Хранит статис�
 
 ## Текущее состояние
 
-Релиз v1.13.0 выпущен 2026-12-26 поверх v1.12.2 (выпущен 2026-12-25). В `main` после `v1.13.0` вошли изменения к `v1.14.0`:
+Релиз v1.14.0 выпущен 2026-12-27 поверх v1.13.0 (выпущен 2026-12-26). В него вошли:
 
-- PR #69 по задаче #62 добавил ремарки Словобота к историям вечерней сводки и полный учет токенов и стоимости (`migrations/0035_summary_remarks_and_tokens.sql`, `src/features/ai_summary.rs`, `src/bot/schedulers.rs`).
-- PR #70 по задаче #61 (этап 1) расширил межчатовый inline-режим (`migrations/0036_inline_public_media.sql`, `src/bot/inline.rs`, `src/db/media_pool.rs`): явная публикация и отзыв `/gif pub|unpub` и `/sticker pub|unpub`, выбор `CachedGif`, `CachedMpeg4Gif` или `CachedSticker`, HMAC-пагинация `next_offset`, лимитер на пользователя, личные QuotLy-стикеры в личке (`/q <текст>`, `/start qinline_<token>`), маршрут callback по `inline_message_id`, доставка `guest_message` и opt-in `chosen_inline_result` через webhook.
+- PR #69 (часть задачи #62) добавил ремарки Словобота к историям вечерней сводки и полный учет токенов и стоимости (`migrations/0035_summary_remarks_and_tokens.sql`, `src/features/ai_summary.rs`, `src/bot/schedulers.rs`).
+- PR #70 (часть задачи #61, этап 1) расширил межчатовый inline-режим (`migrations/0036_inline_public_media.sql`, `src/bot/inline.rs`, `src/db/media_pool.rs`): явная публикация и отзыв `/gif pub|unpub` и `/sticker pub|unpub`, выбор `CachedGif`, `CachedMpeg4Gif` или `CachedSticker`, HMAC-пагинация `next_offset`, лимитер на пользователя, личные QuotLy-стикеры в личке (`/q <текст>`, `/start qinline_<token>`), маршрут callback по `inline_message_id`, доставка `guest_message` и opt-in `chosen_inline_result` через webhook.
 - PR #71 закрыл задачу #68 и сделал фоновый бэкфилл достижений возобновляемым (`v1.14.0-mvp20-resumable`, фенсинг прогресса в `pg_locks`, догон по `chat_migrations`, отсутствие ретро-уведомлений).
 - PR #72 (часть задачи #61) добавил fail-closed список доверенных чатов `inline_publish_chat_ids` (пустой список оставляет доступ владельцу бота, `none` в переменной окружения сбрасывает список из TOML, наследование по `chat_migrations`, отзыв владельцем из лички по `file_unique_id`) и настраиваемый диалог отправки карточки `/me` и достижений в Mini App (`<dialog>`, LRU-кеш JPEG на 64 МиБ в `axum::body::Bytes`, откат в `article`, приватность по умолчанию, гейт версии `8.0+`, логи `warn!` на ошибках БД и рендера).
-- PR #73 обновляет продуктовый дашборд Grafana (колонки `analytics.ai_summary_runs_v`, панель Zabbix по inline и гостям, график токенов вечернего саммари по дням), `deploy/monitoring/README.md`, `docs/USER_GUIDE.md`, `docs/ADMIN_GUIDE.md`, `README.md`, `scripts/build-site.py` и `site/` (версия остается `1.13.0` до релизного тега).
+- PR #73 обновил продуктовый дашборд Grafana (колонки `analytics.ai_summary_runs_v`, панель Zabbix по inline и гостям, гистограмма токенов вечернего саммари по дням, `DS_ZABBIX`), `deploy/monitoring/README.md`, `docs/USER_GUIDE.md`, `docs/ADMIN_GUIDE.md`, `README.md`, `scripts/build-site.py` и `site/`.
 
-## Планы на v1.14+
+## Планы на v1.15+
 
-Релизный тег `v1.14.0` (повышение версии в `Cargo.toml`, `CHANGELOG.md`, `scripts/build-site.py` и синхронизация OSS-экосистемы), ручная проверка inline-режима и настроек `@BotFather` на отдельном тестовом боте на iOS и Desktop (остаток задачи #61), сравнение промптов, замеры задержек и проверка таймаута 180 секунд на тестовом чате (#62), новые игровые режимы Mini App и короткие интерактивные демо на лендинге.
+Ручная проверка inline-режима и настроек `@BotFather` на отдельном тестовом боте на iOS и Desktop (остаток задачи #61), сравнение промптов, замеры задержек и проверка таймаута 180 секунд на тестовом чате (#62), новые игровые режимы Mini App и короткие интерактивные демо на лендинге.
