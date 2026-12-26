@@ -34,6 +34,10 @@ rich_messages = false
 # Bot API 10.5 setMySettings (supports_inline_queries, inline_query_placeholder,
 # inline_feedback_share_denominator). The bot never changes those settings automatically on startup.
 inline_feedback_enabled = false
+# Trusted group/supergroup chat IDs allowed to publish and unpublish
+# global inline media via /gif pub|unpub and /sticker pub|unpub
+# (env: TELEGRAM_INLINE_PUBLISH_CHAT_IDS). Empty list means bot owner only (fail-closed).
+inline_publish_chat_ids = []
 
 [telegram.buttons]
 # Bot API 10.5 inline button styling preset: "default" | "minimal" | "off"

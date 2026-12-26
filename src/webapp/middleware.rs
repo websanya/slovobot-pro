@@ -8,6 +8,7 @@ use axum::http::{HeaderName, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use moka::future::Cache as MokaFutureCache;
+use moka::policy::EvictionPolicy;
 use moka::sync::Cache as MokaSyncCache;
 use serde_json::json;
 use teloxide::prelude::*;
@@ -20,6 +21,8 @@ use crate::webapp::auth::{InitDataUser, verify_init_data};
 const INIT_DATA_MAX_AGE_SECS: i64 = 86_400;
 const RATE_LIMIT_CAPACITY: f64 = 30.0;
 const RATE_LIMIT_REFILL_PER_SEC: f64 = 3.0;
+const SHARE_BUCKET_CAPACITY: f64 = 6.0;
+const SHARE_BUCKET_REFILL_PER_SEC: f64 = 6.0 / 60.0;
 const MEMBER_CACHE_MAX_CAPACITY: u64 = 20_000;
 const MEMBER_CACHE_TTL_SECS: u64 = 90;
 const RATE_LIMITER_MAX_CAPACITY: u64 = 10_000;
@@ -70,6 +73,36 @@ impl TokenBucket {
     }
 }
 
+/// Separate token bucket for `/api/v1/stats/me/share` (6 requests/minute per user).
+#[derive(Debug)]
+pub struct ShareRateBucket {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+impl ShareRateBucket {
+    fn new() -> Self {
+        Self {
+            tokens: SHARE_BUCKET_CAPACITY,
+            last_refill: Instant::now(),
+        }
+    }
+
+    fn try_take(&mut self) -> bool {
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last_refill).as_secs_f64();
+        self.tokens =
+            (self.tokens + elapsed * SHARE_BUCKET_REFILL_PER_SEC).min(SHARE_BUCKET_CAPACITY);
+        self.last_refill = now;
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// Shared runtime for all Mini App HTTP handlers and middleware.
 pub struct WebAppRuntime {
     pub bot: AppBot,
@@ -81,6 +114,10 @@ pub struct WebAppRuntime {
     pub rate_limiter: MokaSyncCache<i64, Arc<Mutex<TokenBucket>>>,
     /// Short-TTL cache for 90-day 7x24 activity heatmaps (keyed by `chat_id`).
     pub heatmap_cache: MokaFutureCache<i64, serde_json::Value>,
+    /// Rendered share-card JPEGs keyed by random 32-hex + ".jpg" keys (fetched by Telegram).
+    pub shared_cards: MokaSyncCache<String, axum::body::Bytes>,
+    /// Per-user token buckets for `/api/v1/stats/me/share`.
+    pub share_rate_limiter: MokaSyncCache<i64, Arc<Mutex<ShareRateBucket>>>,
 }
 
 impl WebAppRuntime {
@@ -96,6 +133,18 @@ impl WebAppRuntime {
             .time_to_live(Duration::from_secs(60))
             .max_capacity(1_000)
             .build();
+        let shared_cards = MokaSyncCache::builder()
+            .eviction_policy(EvictionPolicy::lru())
+            .weigher(|_k: &String, v: &axum::body::Bytes| {
+                u32::try_from(v.len()).unwrap_or(u32::MAX)
+            })
+            .max_capacity(64 * 1024 * 1024)
+            .time_to_live(Duration::from_secs(600))
+            .build();
+        let share_rate_limiter = MokaSyncCache::builder()
+            .max_capacity(RATE_LIMITER_MAX_CAPACITY)
+            .time_to_idle(Duration::from_secs(600))
+            .build();
         Self {
             bot,
             state,
@@ -104,6 +153,8 @@ impl WebAppRuntime {
             member_cache,
             rate_limiter,
             heatmap_cache,
+            shared_cards,
+            share_rate_limiter,
         }
     }
 
@@ -111,6 +162,16 @@ impl WebAppRuntime {
         let bucket = self
             .rate_limiter
             .get_with(user_id, || Arc::new(Mutex::new(TokenBucket::new())));
+        match bucket.lock() {
+            Ok(mut guard) => guard.try_take(),
+            Err(_) => false,
+        }
+    }
+
+    pub fn check_share_rate_limit(&self, user_id: i64) -> bool {
+        let bucket = self
+            .share_rate_limiter
+            .get_with(user_id, || Arc::new(Mutex::new(ShareRateBucket::new())));
         match bucket.lock() {
             Ok(mut guard) => guard.try_take(),
             Err(_) => false,
@@ -133,6 +194,9 @@ fn normalize_webapp_route(path: &str) -> &'static str {
     }
     if path.starts_with("/api/v1/quiz/") {
         return "quiz";
+    }
+    if path.starts_with("/api/v1/share-cards/") {
+        return "share_card";
     }
     if path.starts_with("/api/v1/stats/") {
         return "stats";
@@ -529,6 +593,10 @@ mod tests {
         assert_eq!(
             normalize_webapp_route("/api/v1/chats/-100123/games/reg"),
             "games"
+        );
+        assert_eq!(
+            normalize_webapp_route("/api/v1/share-cards/0123456789abcdef0123456789abcdef.jpg"),
+            "share_card"
         );
     }
 }

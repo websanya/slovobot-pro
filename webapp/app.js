@@ -867,19 +867,9 @@ async function renderStatsTab() {
       meCard.appendChild(
         el('button', {
           class: 'btn',
-          text: '📤 Поделиться статистикой',
-          onClick: async () => {
-            try {
-              const res = await apiJson('/api/v1/stats/me/share', {
-                method: 'POST',
-                body: { chat_id: state.chatId },
-              });
-              if (tg?.shareMessage) tg.shareMessage(res.prepared_message_id);
-              else showToast('Карточка готова для отправки.');
-            } catch (err) {
-              showToast(err.message);
-            }
-          },
+          type: 'button',
+          text: '📤 Настроить и поделиться',
+          onClick: () => openMeShareDialog('stats'),
         })
       );
       body.appendChild(meCard);
@@ -1394,6 +1384,16 @@ async function renderAchievementsSubTab(gen) {
       })
     );
     $content.appendChild(muteCard);
+    if (state.modules.stats) {
+      $content.appendChild(
+        el('button', {
+          class: 'btn secondary',
+          type: 'button',
+          text: '📤 Поделиться достижениями',
+          onClick: () => openMeShareDialog('achievements'),
+        })
+      );
+    }
   } catch (err) {
     if (gen !== state.viewGen) return;
     card.textContent = err.message;
@@ -2669,5 +2669,242 @@ $btnSettings.addEventListener('click', () => {
   syncTabs();
   renderActiveTab();
 });
+
+const $meShareDialog = document.getElementById('me-share-dialog');
+const $meShareSend = document.getElementById('me-share-send');
+const $meShareCancel = document.getElementById('me-share-cancel');
+const $meSharePreviewStatus = document.getElementById('me-share-preview-status');
+const $meSharePreviewImg = document.getElementById('me-share-preview-img');
+const $meShareError = document.getElementById('me-share-error');
+
+const ME_SHARE_IDS = [
+  'me-share-chat-title',
+  'me-share-messages',
+  'me-share-lexicon',
+  'me-share-reputation',
+  'me-share-achievements',
+  'me-share-top-words',
+];
+
+let sharePreviewGen = 0;
+let sharePreviewTimer = null;
+let sharePreviewAbort = null;
+let meSharePreviewUrl = null;
+let meShareSending = false;
+let meShareSessionGen = 0;
+
+function meShareChecks() {
+  const get = (id) => document.getElementById(id);
+  return {
+    show_chat_title: get('me-share-chat-title').checked,
+    show_messages: get('me-share-messages').checked,
+    show_lexicon: get('me-share-lexicon').checked,
+    show_reputation: get('me-share-reputation').checked,
+    show_achievements: get('me-share-achievements').checked,
+    show_top_words: get('me-share-top-words').checked,
+  };
+}
+
+function meShareHasAnyMetric(c) {
+  return c.show_messages || c.show_lexicon || c.show_reputation
+    || c.show_achievements || c.show_top_words;
+}
+
+function revokeMeSharePreview() {
+  if (meSharePreviewUrl) {
+    URL.revokeObjectURL(meSharePreviewUrl);
+    meSharePreviewUrl = null;
+  }
+}
+
+function clearSharePreview() {
+  if (sharePreviewTimer) {
+    clearTimeout(sharePreviewTimer);
+    sharePreviewTimer = null;
+  }
+  if (sharePreviewAbort) {
+    sharePreviewAbort.abort();
+    sharePreviewAbort = null;
+  }
+  sharePreviewGen += 1;
+  revokeMeSharePreview();
+  $meSharePreviewImg.src = '';
+  $meSharePreviewImg.classList.add('hidden');
+}
+
+function refreshMeSharePreview(immediate = false) {
+  const c = meShareChecks();
+  if (!meShareHasAnyMetric(c)) {
+    clearSharePreview();
+    $meSharePreviewStatus.classList.add('hidden');
+    $meShareError.textContent = 'Выберите хотя бы один показатель.';
+    $meShareError.classList.remove('hidden');
+    if (!meShareSending) $meShareSend.disabled = true;
+    return;
+  }
+  $meShareError.classList.add('hidden');
+  if (!meShareSending) $meShareSend.disabled = false;
+
+  clearSharePreview();
+  const gen = sharePreviewGen;
+  $meSharePreviewStatus.classList.remove('hidden');
+  $meSharePreviewStatus.textContent = 'Собираем превью...';
+
+  const runFetch = () => {
+    sharePreviewTimer = null;
+    const controller = new AbortController();
+    sharePreviewAbort = controller;
+    const params = new URLSearchParams({
+      chat_id: String(state.chatId ?? ''),
+      show_chat_title: String(c.show_chat_title),
+      show_messages: String(c.show_messages),
+      show_lexicon: String(c.show_lexicon),
+      show_reputation: String(c.show_reputation),
+      show_achievements: String(c.show_achievements),
+      show_top_words: String(c.show_top_words),
+    });
+    fetch('/api/v1/stats/me/card?' + params.toString(), {
+      headers: authHeaders(),
+      signal: controller.signal,
+    })
+      .then((r) => {
+        if (!r.ok) throw new Error('preview http ' + r.status);
+        return r.blob();
+      })
+      .then((blob) => {
+        if (gen !== sharePreviewGen) return;
+        sharePreviewAbort = null;
+        meSharePreviewUrl = URL.createObjectURL(blob);
+        $meSharePreviewImg.src = meSharePreviewUrl;
+        $meSharePreviewImg.classList.remove('hidden');
+        $meSharePreviewStatus.classList.add('hidden');
+      })
+      .catch((err) => {
+        if (err && err.name === 'AbortError') return;
+        if (gen !== sharePreviewGen) return;
+        sharePreviewAbort = null;
+        $meSharePreviewStatus.textContent = 'Превью недоступно.';
+      });
+  };
+
+  if (immediate) {
+    runFetch();
+  } else {
+    sharePreviewTimer = setTimeout(runFetch, 150);
+  }
+}
+
+function openMeShareDialog(preset) {
+  const hasReputation = Boolean(state.modules && state.modules.reputation);
+  const hasArchive = Boolean(state.archiveTexts);
+  const defaults = {
+    'me-share-chat-title': false,
+    'me-share-messages': true,
+    'me-share-lexicon': true,
+    'me-share-reputation': hasReputation,
+    'me-share-achievements': true,
+    'me-share-top-words': false,
+  };
+  if (preset === 'achievements') {
+    defaults['me-share-messages'] = false;
+    defaults['me-share-lexicon'] = false;
+    defaults['me-share-reputation'] = false;
+    defaults['me-share-top-words'] = false;
+  }
+  for (const id of ME_SHARE_IDS) {
+    const input = document.getElementById(id);
+    input.checked = defaults[id];
+    input.disabled = false;
+  }
+  document.getElementById('me-share-reputation').disabled = !hasReputation;
+  document.getElementById('me-share-top-words').disabled = !hasArchive;
+
+  meShareSessionGen += 1;
+  meShareSending = false;
+  clearSharePreview();
+  $meShareError.textContent = '';
+  $meShareError.classList.add('hidden');
+
+  $meShareDialog.returnValue = '';
+  $meShareDialog.showModal();
+  refreshMeSharePreview(true);
+  haptic('impact', 'light');
+  if (preset === 'achievements') {
+    document.getElementById('me-share-achievements').focus();
+  }
+}
+
+if ($meShareDialog) {
+  $meShareCancel.addEventListener('click', () => $meShareDialog.close());
+
+  $meShareDialog.addEventListener('close', () => {
+    meShareSessionGen += 1;
+    meShareSending = false;
+    clearSharePreview();
+    $meShareDialog.returnValue = '';
+  });
+
+  for (const id of ME_SHARE_IDS) {
+    document.getElementById(id).addEventListener('change', () => refreshMeSharePreview(false));
+  }
+
+  $meShareSend.addEventListener('click', async () => {
+    if (meShareSending) return;
+    if (!(tg?.isVersionAtLeast?.('8.0') && typeof tg?.shareMessage === 'function')) {
+      $meShareError.textContent = 'Обновите Telegram, чтобы отправить карточку в чат.';
+      $meShareError.classList.remove('hidden');
+      return;
+    }
+    const c = meShareChecks();
+    if (!meShareHasAnyMetric(c)) return;
+    const mySession = meShareSessionGen;
+    meShareSending = true;
+    $meShareSend.disabled = true;
+    $meShareError.classList.add('hidden');
+    try {
+      const res = await apiJson('/api/v1/stats/me/share', {
+        method: 'POST',
+        body: {
+          chat_id: state.chatId,
+          show_chat_title: c.show_chat_title,
+          show_messages: c.show_messages,
+          show_lexicon: c.show_lexicon,
+          show_reputation: c.show_reputation,
+          show_achievements: c.show_achievements,
+          show_top_words: c.show_top_words,
+        },
+      });
+      if (mySession !== meShareSessionGen || !$meShareDialog.open) return;
+      tg.shareMessage(res.prepared_message_id, (sent) => {
+        if (sent) showToast('Карточка отправлена.');
+      });
+      $meShareDialog.close();
+    } catch (err) {
+      if (mySession !== meShareSessionGen || !$meShareDialog.open) return;
+      $meShareError.textContent = err?.message || 'Не удалось подготовить карточку.';
+      $meShareError.classList.remove('hidden');
+    } finally {
+      meShareSending = false;
+      $meShareSend.disabled = !meShareHasAnyMetric(meShareChecks());
+    }
+  });
+}
+
+if (typeof HTMLDialogElement !== 'undefined' && !('closedBy' in HTMLDialogElement.prototype)) {
+  const outside = (e, dialog) => {
+    const r = dialog.getBoundingClientRect();
+    return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+  };
+  for (const dialog of document.querySelectorAll('dialog[closedby="any"]')) {
+    let pressedOutside = false;
+    dialog.addEventListener('pointerdown', (e) => { pressedOutside = outside(e, dialog); });
+    dialog.addEventListener('click', (e) => {
+      if (pressedOutside && e.target === dialog && outside(e, dialog) && dialog.open) {
+        pressedOutside = false;
+        dialog.close();
+      }
+    });
+  }
+}
 
 bootstrap();

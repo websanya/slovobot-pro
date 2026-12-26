@@ -1,25 +1,28 @@
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use image::RgbaImage;
+use rand::RngExt;
 use serde::Deserialize;
 use serde_json::json;
 use teloxide::payloads::SavePreparedInlineMessageSetters;
 use teloxide::prelude::*;
 use teloxide::types::{
     InlineKeyboardButton, InlineKeyboardMarkup, InlineQueryResult, InlineQueryResultArticle,
-    InlineQueryResultCachedSticker, InputMessageContent, InputMessageContentText, ParseMode,
-    UserId,
+    InlineQueryResultCachedSticker, InlineQueryResultPhoto, InputMessageContent,
+    InputMessageContentText, ParseMode, UserId,
 };
 use tracing::warn;
 
 use crate::bot::avatar::fetch_user_avatar;
 use crate::bot::modules::FeatureModule;
 use crate::db::stats::{self as db_stats, StatsPeriod};
+use crate::features::achievements::{ACHIEVEMENTS, find_achievement};
 use crate::features::text::{capitalize_first, escape_html, format_number, plural_ru};
 use crate::render::StatCardInput;
 use crate::webapp::auth::LaunchTab;
@@ -42,8 +45,37 @@ pub struct ChatOnlyQuery {
 }
 
 #[derive(Debug, Deserialize)]
+pub struct MeCardQuery {
+    pub chat_id: i64,
+    #[serde(default)]
+    pub show_chat_title: Option<bool>,
+    #[serde(default)]
+    pub show_messages: Option<bool>,
+    #[serde(default)]
+    pub show_lexicon: Option<bool>,
+    #[serde(default)]
+    pub show_top_words: Option<bool>,
+    #[serde(default)]
+    pub show_reputation: Option<bool>,
+    #[serde(default)]
+    pub show_achievements: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
 pub struct ShareMeRequest {
     pub chat_id: i64,
+    #[serde(default)]
+    pub show_chat_title: Option<bool>,
+    #[serde(default)]
+    pub show_messages: Option<bool>,
+    #[serde(default)]
+    pub show_lexicon: Option<bool>,
+    #[serde(default)]
+    pub show_top_words: Option<bool>,
+    #[serde(default)]
+    pub show_reputation: Option<bool>,
+    #[serde(default)]
+    pub show_achievements: Option<bool>,
 }
 
 #[derive(Debug, sqlx::FromRow)]
@@ -66,6 +98,7 @@ pub fn stats_routes() -> axum::Router<Arc<WebAppRuntime>> {
         .route("/api/v1/stats/me", get(me_handler))
         .route("/api/v1/stats/me/card", get(me_card_handler))
         .route("/api/v1/stats/me/share", post(me_share_handler))
+        .route("/api/v1/share-cards/{key}", get(share_card_handler))
         .route("/api/v1/stats/categories", get(categories_handler))
         .route("/api/v1/quotes/search", get(quotes_search_handler))
         .route("/api/v1/quotes/share", post(quotes_share_handler))
@@ -284,75 +317,400 @@ async fn me_handler(
     })))
 }
 
-async fn me_card_handler(
-    user: VerifiedWebAppUser,
-    Query(query): Query<ChatOnlyQuery>,
-    State(rt): State<Arc<WebAppRuntime>>,
-) -> Result<Response, ApiError> {
-    verify_chat_member(&rt, query.chat_id, user.user.id).await?;
-    require_module(&rt, query.chat_id, FeatureModule::Stats).await?;
-    let pool = rt.state.db.pool();
+/// Strict key format: exactly 32 lowercase hex chars plus `.jpg` (36 total).
+fn is_valid_card_key(key: &str) -> bool {
+    let Some(rest) = key.strip_suffix(".jpg") else {
+        return false;
+    };
+    rest.len() == 32
+        && rest
+            .bytes()
+            .all(|b| (b'a'..=b'f').contains(&b) || b.is_ascii_digit())
+}
 
-    let stat = db_stats::get_user_chat_stats(pool, query.chat_id, user.user.id)
+async fn share_card_handler(
+    Path(key): Path<String>,
+    State(rt): State<Arc<WebAppRuntime>>,
+) -> Response {
+    if !is_valid_card_key(&key) {
+        return (StatusCode::NOT_FOUND, "Not Found").into_response();
+    }
+    match rt.shared_cards.get(&key) {
+        Some(jpeg) => {
+            let mut resp = (StatusCode::OK, jpeg).into_response();
+            resp.headers_mut()
+                .insert(CONTENT_TYPE, HeaderValue::from_static("image/jpeg"));
+            resp.headers_mut().insert(
+                CACHE_CONTROL,
+                HeaderValue::from_static("private, max-age=300"),
+            );
+            resp
+        }
+        None => (StatusCode::NOT_FOUND, "Not Found").into_response(),
+    }
+}
+
+fn is_loopback_host(url: &url::Url) -> bool {
+    matches!(
+        url.host_str(),
+        Some("127.0.0.1") | Some("localhost") | Some("::1") | Some("[::1]")
+    )
+}
+
+fn is_loopback_url(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw) else {
+        return false;
+    };
+    matches!(url.scheme(), "http" | "https") && is_loopback_host(&url)
+}
+
+fn is_loopback_http_url(raw: &str) -> bool {
+    let Ok(url) = url::Url::parse(raw) else {
+        return false;
+    };
+    url.scheme() == "http" && is_loopback_host(&url)
+}
+
+/// Public base URL for share-card photos, or `None` to fall back to `InlineQueryResultArticle`.
+fn resolved_share_photo_base(cfg: &crate::config::AppConfig) -> Option<String> {
+    let base = cfg
+        .webapp
+        .public_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .trim_end_matches('/');
+    let Ok(parsed) = url::Url::parse(base) else {
+        return None;
+    };
+    if parsed.scheme() == "https" && !is_loopback_host(&parsed) {
+        return Some(base.to_owned());
+    }
+    // Allow loopback HTTP strictly when targeting a loopback/mock Telegram API server.
+    if is_loopback_http_url(base) && cfg.telegram.api_url.as_deref().is_some_and(is_loopback_url) {
+        return Some(base.to_owned());
+    }
+    None
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_owned()
+    } else {
+        s.chars().take(max_chars).collect()
+    }
+}
+
+fn strip_simple_b_tags(s: &str) -> String {
+    s.replace("<b>", "").replace("</b>", "")
+}
+
+type CardFieldSelection = (
+    Option<bool>,
+    Option<bool>,
+    Option<bool>,
+    Option<bool>,
+    Option<bool>,
+    Option<bool>,
+);
+
+async fn build_personal_card_data(
+    pool: &sqlx::PgPool,
+    chat_id: i64,
+    uid: i64,
+    display_name: String,
+    avatar_rgba: Option<Arc<RgbaImage>>,
+    preview: bool,
+    sel: CardFieldSelection,
+) -> Result<(StatCardInput, String), ApiError> {
+    let (q_title, q_messages, q_lexicon, q_words, q_rep, q_ach) = sel;
+
+    let chat_row: Option<(Option<String>, bool, bool)> = sqlx::query_as(
+        "SELECT title, archive_texts, module_reputation FROM chats WHERE chat_id = $1",
+    )
+    .bind(chat_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|err| {
+        warn!(chat_id, error = %err, "personal card chat lookup failed");
+        api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "db_error",
+            "Не удалось загрузить данные чата.",
+        )
+    })?;
+    let (chat_title, archive_texts, rep_enabled) = match chat_row {
+        Some((t, arch, rep)) => (
+            t.filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "Групповой чат".to_owned()),
+            arch,
+            rep,
+        ),
+        None => ("Групповой чат".to_owned(), false, false),
+    };
+
+    let show_chat_title = q_title.unwrap_or(preview);
+    let show_messages = q_messages.unwrap_or(true);
+    let show_lexicon = q_lexicon.unwrap_or(true);
+    let mut show_top_words = q_words.unwrap_or(preview);
+    let show_reputation = q_rep.unwrap_or(true) && rep_enabled;
+    let show_achievements = q_ach.unwrap_or(true);
+
+    if !archive_texts {
+        show_top_words = false;
+    }
+
+    if !(show_messages || show_lexicon || show_top_words || show_reputation || show_achievements) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "no_fields_selected",
+            "Выберите хотя бы один показатель для карточки.",
+        ));
+    }
+
+    let stat = db_stats::get_user_chat_stats(pool, chat_id, uid)
         .await
-        .map_err(|_| {
+        .map_err(|err| {
+            warn!(chat_id, error = %err, "personal card stats query failed");
             api_error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "db_error",
-                "Не удалось загрузить данные для карточки.",
-            )
-        })?
-        .ok_or_else(|| {
-            api_error(
-                StatusCode::NOT_FOUND,
-                "no_stats",
-                "В этом чате пока недостаточно сообщений для карточки.",
+                "Не удалось загрузить статистику.",
             )
         })?;
 
-    let chat_title: String = sqlx::query_scalar("SELECT title FROM chats WHERE chat_id = $1")
-        .bind(query.chat_id)
-        .fetch_optional(pool)
+    let stat = match stat {
+        Some(s) => Some(s),
+        None if show_reputation || show_achievements => None,
+        None => {
+            return Err(api_error(
+                StatusCode::NOT_FOUND,
+                "no_stats",
+                "Пока недостаточно данных для карточки.",
+            ));
+        }
+    };
+
+    let share_pct = stat
+        .as_ref()
+        .map(|s| {
+            if s.chat_messages > 0 {
+                (s.user_messages as f64 / s.chat_messages as f64) * 100.0
+            } else {
+                0.0
+            }
+        })
+        .unwrap_or(0.0);
+
+    let rep_balance: i64 = if show_reputation {
+        sqlx::query_scalar(
+            "SELECT COALESCE((SELECT balance FROM rep_balances WHERE chat_id = $1 AND user_id = $2), 0)",
+        )
+        .bind(chat_id)
+        .bind(uid)
+        .fetch_one(pool)
         .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| "Групповой чат".to_owned());
+        .map_err(|err| {
+            warn!(chat_id, error = %err, "personal card reputation query failed");
+            api_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "db_error",
+                "Не удалось загрузить репутацию.",
+            )
+        })?
+    } else {
+        0
+    };
+
+    let (unlocked_count, unlocked_titles) = if show_achievements {
+        let badges = crate::db::achievements::load_user_unlocked_badges(pool, chat_id, uid)
+            .await
+            .map_err(|err| {
+                warn!(chat_id, error = %err, "personal card achievements query failed");
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "db_error",
+                    "Не удалось загрузить достижения.",
+                )
+            })?;
+        let mut seen = std::collections::HashSet::new();
+        let mut count = 0usize;
+        let mut titles = Vec::new();
+        for b in badges {
+            if b.level <= 0 || !seen.insert(b.achievement_id.clone()) {
+                continue;
+            }
+            if let Some(def) = find_achievement(&b.achievement_id) {
+                count += 1;
+                if titles.len() < 5 {
+                    titles.push(format!("{} {}", def.emoji, def.title));
+                }
+            }
+        }
+        (count, titles)
+    } else {
+        (0, Vec::new())
+    };
+
+    let mut metrics: Vec<(String, String)> = Vec::new();
+    if let Some(s) = &stat {
+        if show_messages {
+            metrics.push((
+                "Сообщений".to_owned(),
+                format!("{} ({share_pct:.1}%)", format_number(s.user_messages)),
+            ));
+        }
+        if show_lexicon {
+            metrics.push((
+                "Словарный запас".to_owned(),
+                format!(
+                    "{} {}",
+                    format_number(s.lexicon_size),
+                    plural_ru(s.lexicon_size, "слово", "слова", "слов")
+                ),
+            ));
+        }
+    }
+    if show_reputation {
+        metrics.push(("Репутация".to_owned(), format_number(rep_balance)));
+    }
+    if show_achievements {
+        metrics.push((
+            "Достижения".to_owned(),
+            format!("{unlocked_count}/{}", ACHIEVEMENTS.len()),
+        ));
+    }
+
+    let top_words: Vec<String> = if show_top_words {
+        stat.as_ref()
+            .map(|s| {
+                s.top_words
+                    .iter()
+                    .take(5)
+                    .map(|w| truncate_chars(&capitalize_first(&w.word), 32))
+                    .collect()
+            })
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let (pills_caption, pills): (Option<String>, Vec<String>) = if !top_words.is_empty() {
+        (Some("Частые слова:".to_owned()), top_words)
+    } else if show_achievements && !unlocked_titles.is_empty() {
+        (Some("Достижения:".to_owned()), unlocked_titles)
+    } else {
+        (None, Vec::new())
+    };
+
+    let subtitle = if show_chat_title {
+        format!("В чате «{chat_title}»")
+    } else {
+        "Личная карточка участника".to_owned()
+    };
+
+    let card = StatCardInput {
+        user_id: uid,
+        display_name,
+        subtitle,
+        avatar_rgba,
+        metrics,
+        pills_caption,
+        top_words: pills.clone(),
+    };
+
+    let mut lines: Vec<String> = Vec::new();
+    lines.push(if show_chat_title {
+        format!(
+            "📊 <b>Личная карточка</b> в чате «{}»",
+            escape_html(&chat_title)
+        )
+    } else {
+        "📊 <b>Личная карточка участника</b>".to_owned()
+    });
+    if let Some(s) = &stat {
+        if show_messages {
+            lines.push(format!(
+                "• Сообщений: <b>{}</b> ({share_pct:.1}% чата)",
+                format_number(s.user_messages)
+            ));
+        }
+        if show_lexicon {
+            lines.push(format!(
+                "• Словарный запас: <b>{}</b> {}",
+                format_number(s.lexicon_size),
+                plural_ru(s.lexicon_size, "слово", "слова", "слов")
+            ));
+        }
+    }
+    if show_reputation {
+        lines.push(format!(
+            "• Репутация: <b>{}</b>",
+            format_number(rep_balance)
+        ));
+    }
+    if show_achievements {
+        lines.push(format!(
+            "• Достижения: <b>{unlocked_count}/{}</b>",
+            ACHIEVEMENTS.len()
+        ));
+    }
+    if !pills.is_empty() {
+        let label = card
+            .pills_caption
+            .as_deref()
+            .unwrap_or("Частые слова:")
+            .trim_end_matches(':');
+        let joined = pills
+            .iter()
+            .map(|w| escape_html(w).into_owned())
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!("• {label}: {joined}"));
+    }
+
+    // Enforce Telegram's 1024-char photo caption limit by dropping whole trailing lines.
+    const CAPTION_VISIBLE_BUDGET: usize = 1000;
+    let mut visible: usize = lines
+        .iter()
+        .map(|l| strip_simple_b_tags(l).chars().count())
+        .sum::<usize>()
+        + lines.len().saturating_sub(1);
+    while visible > CAPTION_VISIBLE_BUDGET && lines.len() > 1 {
+        if let Some(last) = lines.pop() {
+            visible = visible.saturating_sub(strip_simple_b_tags(&last).chars().count() + 1);
+        }
+    }
+
+    Ok((card, lines.join("\n")))
+}
+
+async fn me_card_handler(
+    user: VerifiedWebAppUser,
+    Query(q): Query<MeCardQuery>,
+    State(rt): State<Arc<WebAppRuntime>>,
+) -> Result<Response, ApiError> {
+    verify_chat_member(&rt, q.chat_id, user.user.id).await?;
+    require_module(&rt, q.chat_id, FeatureModule::Stats).await?;
+    let pool = rt.state.db.pool();
 
     let avatar = fetch_user_avatar(&rt.bot, &rt.state, user.user.id).await;
-    let share_pct = if stat.chat_messages > 0 {
-        (stat.user_messages as f64 / stat.chat_messages as f64) * 100.0
-    } else {
-        0.0
-    };
-    let top_word = stat
-        .top_words
-        .first()
-        .map(|w| capitalize_first(&w.word))
-        .unwrap_or_else(|| "Пока мало данных".to_owned());
-
-    let card_input = StatCardInput {
-        display_name: user.user.display_name(),
-        user_id: user.user.id,
-        subtitle: format!("В чате «{chat_title}»"),
-        avatar_rgba: avatar,
-        metric_1_label: "Сообщений".to_owned(),
-        metric_1_value: format_number(stat.user_messages),
-        metric_2_label: "Вклад в чат".to_owned(),
-        metric_2_value: format!("{share_pct:.1}%"),
-        metric_3_label: "Словарный запас".to_owned(),
-        metric_3_value: format!(
-            "{} {}",
-            format_number(stat.lexicon_size),
-            plural_ru(stat.lexicon_size, "слово", "слова", "слов")
+    let (card_input, _caption_html) = build_personal_card_data(
+        pool,
+        q.chat_id,
+        user.user.id,
+        user.user.display_name(),
+        avatar,
+        true,
+        (
+            q.show_chat_title,
+            q.show_messages,
+            q.show_lexicon,
+            q.show_top_words,
+            q.show_reputation,
+            q.show_achievements,
         ),
-        metric_4_label: "Главное слово".to_owned(),
-        metric_4_value: top_word,
-        top_words: stat
-            .top_words
-            .iter()
-            .map(|w| capitalize_first(&w.word))
-            .collect(),
-    };
+    )
+    .await?;
 
     let png = {
         let Ok(_permit) = rt.state.renderer.try_admit() else {
@@ -366,7 +724,8 @@ async fn me_card_handler(
             .renderer
             .render_stat_card(card_input)
             .await
-            .map_err(|_| {
+            .map_err(|err| {
+                warn!(chat_id = q.chat_id, error = %err, "personal stat card PNG render failed");
                 api_error(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "render_error",
@@ -392,79 +751,14 @@ async fn me_share_handler(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     verify_chat_member(&rt, req.chat_id, user.user.id).await?;
     require_module(&rt, req.chat_id, FeatureModule::Stats).await?;
-    let pool = rt.state.db.pool();
-
-    let stat = db_stats::get_user_chat_stats(pool, req.chat_id, user.user.id)
-        .await
-        .map_err(|_| {
-            api_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "db_error",
-                "Не удалось загрузить статистику.",
-            )
-        })?
-        .ok_or_else(|| {
-            api_error(
-                StatusCode::NOT_FOUND,
-                "no_stats",
-                "Пока недостаточно данных для шаринга.",
-            )
-        })?;
-
-    let chat_title: String = sqlx::query_scalar("SELECT title FROM chats WHERE chat_id = $1")
-        .bind(req.chat_id)
-        .fetch_optional(pool)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or_else(|| "Групповой чат".to_owned());
-
-    let share_pct = if stat.chat_messages > 0 {
-        (stat.user_messages as f64 / stat.chat_messages as f64) * 100.0
-    } else {
-        0.0
-    };
-    let words = stat
-        .top_words
-        .iter()
-        .take(5)
-        .map(|w| escape_html(&capitalize_first(&w.word)).into_owned())
-        .collect::<Vec<_>>()
-        .join(", ");
-    let html = format!(
-        "📊 <b>Мой вклад в чате «{}»</b>\n\n\
-         • Сообщений: <b>{}</b> ({share_pct:.1}% чата)\n\
-         • Словарный запас: <b>{}</b> {}\n\
-         • Любимые слова: {}",
-        escape_html(&chat_title),
-        format_number(stat.user_messages),
-        format_number(stat.lexicon_size),
-        plural_ru(stat.lexicon_size, "слово", "слова", "слов"),
-        if words.is_empty() {
-            "пока мало данных".to_owned()
-        } else {
-            words
-        }
-    );
-
-    let link = build_direct_link(
-        &rt.state.bot_username,
-        rt.state.cfg.webapp.short_name.trim(),
-        &rt.signing_secret,
-        req.chat_id,
-        LaunchTab::Stats,
-    );
-    let mut article = InlineQueryResultArticle::new(
-        format!("stat_{}_{}", req.chat_id, user.user.id),
-        "Моя статистика чата",
-        InputMessageContent::Text(InputMessageContentText::new(html).parse_mode(ParseMode::Html)),
-    );
-    if let Ok(parsed_url) = url::Url::parse(&link) {
-        article = article.reply_markup(InlineKeyboardMarkup::new(vec![vec![
-            InlineKeyboardButton::url("📊 Открыть статистику чата", parsed_url),
-        ]]));
+    if !rt.check_share_rate_limit(user.user.id) {
+        return Err(api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limited",
+            "Слишком частые попытки поделиться. Попробуйте через минуту.",
+        ));
     }
-
+    let pool = rt.state.db.pool();
     let uid = u64::try_from(user.user.id).map_err(|_| {
         api_error(
             StatusCode::BAD_REQUEST,
@@ -472,11 +766,125 @@ async fn me_share_handler(
             "Некорректный ID пользователя.",
         )
     })?;
+
+    let avatar = fetch_user_avatar(&rt.bot, &rt.state, user.user.id).await;
+    let (card_input, caption_html) = build_personal_card_data(
+        pool,
+        req.chat_id,
+        user.user.id,
+        user.user.display_name(),
+        avatar,
+        false,
+        (
+            req.show_chat_title,
+            req.show_messages,
+            req.show_lexicon,
+            req.show_top_words,
+            req.show_reputation,
+            req.show_achievements,
+        ),
+    )
+    .await?;
+
+    // Direct link embeds chat_id inside startapp; include it ONLY when show_chat_title is explicitly true.
+    let show_chat_title = req.show_chat_title.unwrap_or(false);
+    let direct_markup = if show_chat_title {
+        let link = build_direct_link(
+            &rt.state.bot_username,
+            rt.state.cfg.webapp.short_name.trim(),
+            &rt.signing_secret,
+            req.chat_id,
+            LaunchTab::Stats,
+        );
+        url::Url::parse(&link).ok().map(|parsed_url| {
+            InlineKeyboardMarkup::new(vec![vec![InlineKeyboardButton::url(
+                "📊 Открыть статистику чата",
+                parsed_url,
+            )]])
+        })
+    } else {
+        None
+    };
+
+    let mut rid_raw = [0u8; 16];
+    rand::rng().fill(&mut rid_raw);
+    let result_id = format!("statcard_{}", hex::encode(rid_raw));
+    let result = if let Some(base_url) = resolved_share_photo_base(&rt.state.cfg) {
+        let (jpeg, width, height) = {
+            let Ok(_permit) = rt.state.renderer.try_admit() else {
+                return Err(api_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "renderer_busy",
+                    "Рендерер занят, попробуйте через пару секунд.",
+                ));
+            };
+            rt.state
+                .renderer
+                .render_stat_card_jpeg(card_input)
+                .await
+                .map_err(|err| {
+                    warn!(chat_id = req.chat_id, error = %err, "personal stat card JPEG render failed");
+                    api_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "render_error",
+                        "Не удалось собрать JPEG-карточку.",
+                    )
+                })?
+        };
+
+        let mut raw = [0u8; 16];
+        rand::rng().fill(&mut raw);
+        let key = format!("{}.jpg", hex::encode(raw));
+        rt.shared_cards
+            .insert(key.clone(), axum::body::Bytes::from(jpeg));
+
+        let photo_url = format!("{base_url}/api/v1/share-cards/{key}");
+        let mut photo = InlineQueryResultPhoto::new(
+            result_id,
+            url::Url::parse(&photo_url).map_err(|_| {
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "bad_photo_url",
+                    "Некорректный адрес карточки.",
+                )
+            })?,
+            url::Url::parse(&photo_url).map_err(|_| {
+                api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "bad_photo_url",
+                    "Некорректный адрес превью.",
+                )
+            })?,
+        )
+        .photo_width(width)
+        .photo_height(height)
+        .title("Личная карточка")
+        .caption(caption_html)
+        .parse_mode(ParseMode::Html);
+        if let Some(kb) = direct_markup {
+            photo = photo.reply_markup(kb);
+        }
+        InlineQueryResult::Photo(photo)
+    } else {
+        let mut article = InlineQueryResultArticle::new(
+            result_id,
+            "Личная карточка",
+            InputMessageContent::Text(
+                InputMessageContentText::new(caption_html).parse_mode(ParseMode::Html),
+            ),
+        );
+        if let Some(kb) = direct_markup {
+            article = article.reply_markup(kb);
+        }
+        InlineQueryResult::Article(article)
+    };
+
     let prepared = rt
         .bot
-        .save_prepared_inline_message(UserId(uid), InlineQueryResult::Article(article))
+        .save_prepared_inline_message(UserId(uid), result)
         .allow_group_chats(true)
         .allow_user_chats(true)
+        .allow_channel_chats(true)
         .await
         .map_err(|err| {
             rt.state.metrics.record_telegram_error(&err);

@@ -547,25 +547,38 @@ pub(in crate::bot::handlers) async fn handle_me_card_callback(
             display_name,
             subtitle: msg.chat.title().unwrap_or("Статистика в чате").to_owned(),
             avatar_rgba,
-            metric_1_label: "Сообщений в чате".to_owned(),
-            metric_1_value: format!(
-                "{} ({share_pct}%)",
-                crate::features::text::format_number(stat.user_messages)
-            ),
-            metric_2_label: "Словарный запас".to_owned(),
-            metric_2_value: format!(
-                "{} {}",
-                crate::features::text::format_number(stat.lexicon_size),
-                crate::features::text::plural_ru(stat.lexicon_size, "слово", "слова", "слов")
-            ),
-            metric_3_label: "Любимый формат".to_owned(),
-            metric_3_value: if fav_clean.is_empty() {
-                "Текст".to_owned()
-            } else {
-                fav_clean
-            },
-            metric_4_label: "Главное слово".to_owned(),
-            metric_4_value: top_word,
+            metrics: vec![
+                (
+                    "Сообщений в чате".to_owned(),
+                    format!(
+                        "{} ({share_pct}%)",
+                        crate::features::text::format_number(stat.user_messages)
+                    ),
+                ),
+                (
+                    "Словарный запас".to_owned(),
+                    format!(
+                        "{} {}",
+                        crate::features::text::format_number(stat.lexicon_size),
+                        crate::features::text::plural_ru(
+                            stat.lexicon_size,
+                            "слово",
+                            "слова",
+                            "слов"
+                        )
+                    ),
+                ),
+                (
+                    "Любимый формат".to_owned(),
+                    if fav_clean.is_empty() {
+                        "Текст".to_owned()
+                    } else {
+                        fav_clean
+                    },
+                ),
+                ("Главное слово".to_owned(), top_word),
+            ],
+            pills_caption: None,
             top_words: stat
                 .top_words
                 .iter()
@@ -600,18 +613,31 @@ pub(in crate::bot::handlers) async fn handle_me_card_callback(
                 crate::features::text::plural_ru(stat.common_chats, "чат", "чата", "чатов")
             ),
             avatar_rgba,
-            metric_1_label: "Всего сообщений".to_owned(),
-            metric_1_value: crate::features::text::format_number(stat.total_messages),
-            metric_2_label: "Словарный запас".to_owned(),
-            metric_2_value: format!(
-                "{} {}",
-                crate::features::text::format_number(stat.lexicon_size),
-                crate::features::text::plural_ru(stat.lexicon_size, "слово", "слова", "слов")
-            ),
-            metric_3_label: "Средняя длина".to_owned(),
-            metric_3_value: format!("{avg_words} слов/сообщ."),
-            metric_4_label: "Главное слово".to_owned(),
-            metric_4_value: top_word,
+            metrics: vec![
+                (
+                    "Всего сообщений".to_owned(),
+                    crate::features::text::format_number(stat.total_messages),
+                ),
+                (
+                    "Словарный запас".to_owned(),
+                    format!(
+                        "{} {}",
+                        crate::features::text::format_number(stat.lexicon_size),
+                        crate::features::text::plural_ru(
+                            stat.lexicon_size,
+                            "слово",
+                            "слова",
+                            "слов"
+                        )
+                    ),
+                ),
+                (
+                    "Средняя длина".to_owned(),
+                    format!("{avg_words} слов/сообщ."),
+                ),
+                ("Главное слово".to_owned(), top_word),
+            ],
+            pills_caption: None,
             top_words: stat
                 .top_words
                 .iter()

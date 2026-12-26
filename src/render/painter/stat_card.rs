@@ -102,49 +102,66 @@ pub fn paint_stat_card(input: &StatCardInput) -> AppResult<RgbaImage> {
         &mut emoji_cache,
     );
 
-    // 4 KPI glass tiles in a 2x2 grid
+    // KPI glass tiles: up to 4 metrics, layout adapts so empty frames are never drawn.
     let grid_x = card_x + 30.0;
     let grid_y = header_y + avatar_size + 26.0;
     let gap = 16.0;
-    let tile_w = (card_w - 60.0 - gap) * 0.5;
+    let full_w = card_w - 60.0;
+    let tile_w = (full_w - gap) * 0.5;
     let tile_h = 98.0;
-
-    let tiles = [
-        (
-            &input.metric_1_label,
-            &input.metric_1_value,
-            (120, 200, 255),
-        ),
-        (
-            &input.metric_2_label,
-            &input.metric_2_value,
-            (186, 152, 255),
-        ),
-        (
-            &input.metric_3_label,
-            &input.metric_3_value,
-            (112, 232, 178),
-        ),
-        (
-            &input.metric_4_label,
-            &input.metric_4_value,
-            (255, 198, 112),
-        ),
+    let accents: [(u8, u8, u8); 4] = [
+        (120, 200, 255),
+        (186, 152, 255),
+        (112, 232, 178),
+        (255, 198, 112),
     ];
 
-    for (idx, (label, value, accent)) in tiles.iter().enumerate() {
-        let col = (idx % 2) as f32;
-        let row = (idx / 2) as f32;
-        let tx = grid_x + col * (tile_w + gap);
-        let ty = grid_y + row * (tile_h + gap);
-        draw_glass_box(&mut pixmap, tx, ty, tile_w, tile_h, 18.0, 145, 28);
+    let n = input.metrics.len().min(4);
+    let mut placed: Vec<(f32, f32, f32, f32, usize)> = Vec::with_capacity(n);
+    let grid_h: f32 = match n {
+        0 => 0.0,
+        1 => {
+            placed.push((grid_x, grid_y + 38.0, full_w, 112.0, 0));
+            38.0 + 112.0
+        }
+        2 => {
+            placed.push((grid_x, grid_y + 38.0, tile_w, 112.0, 0));
+            placed.push((grid_x + tile_w + gap, grid_y + 38.0, tile_w, 112.0, 1));
+            38.0 + 112.0
+        }
+        3 => {
+            placed.push((grid_x, grid_y, tile_w, tile_h, 0));
+            placed.push((grid_x + tile_w + gap, grid_y, tile_w, tile_h, 1));
+            placed.push((grid_x, grid_y + tile_h + gap, full_w, 112.0, 2));
+            tile_h + gap + 112.0
+        }
+        _ => {
+            for idx in 0..4usize {
+                let col = (idx % 2) as f32;
+                let row = (idx / 2) as f32;
+                placed.push((
+                    grid_x + col * (tile_w + gap),
+                    grid_y + row * (tile_h + gap),
+                    tile_w,
+                    tile_h,
+                    idx,
+                ));
+            }
+            tile_h * 2.0 + gap
+        }
+    };
+
+    for &(tx, ty, tw, th, idx) in &placed {
+        let (label, value) = &input.metrics[idx];
+        let accent = accents[idx % accents.len()];
+        draw_glass_box(&mut pixmap, tx, ty, tw, th, 18.0, 145, 28);
 
         let label_buf = make_plain_buffer(
             font_system,
             &truncate_single_line(label, 28),
             15.0,
             20.0,
-            tile_w - 32.0,
+            tw - 32.0,
             Weight::MEDIUM,
             CtColor::rgba(176, 194, 222, 230),
             false,
@@ -166,7 +183,7 @@ pub fn paint_stat_card(input: &StatCardInput) -> AppResult<RgbaImage> {
             &truncate_single_line(value, 26),
             26.0,
             32.0,
-            tile_w - 32.0,
+            tw - 32.0,
             Weight::BOLD,
             CtColor::rgba(accent.0, accent.1, accent.2, 255),
             false,
@@ -184,15 +201,16 @@ pub fn paint_stat_card(input: &StatCardInput) -> AppResult<RgbaImage> {
         );
     }
 
-    // Bottom section: Top words pills + subtle footer brand
-    let pills_y = grid_y + tile_h * 2.0 + gap + 22.0;
+    // Bottom section: pills (caption comes from input) + subtle footer brand pinned near bottom.
+    let pills_y = (grid_y + grid_h + 22.0).max(card_y + card_h - 92.0);
     let mut cursor_x = grid_x;
     let max_pills_x = card_x + card_w - 140.0;
 
     if !input.top_words.is_empty() {
+        let caption = input.pills_caption.as_deref().unwrap_or("Частые слова:");
         let cap_buf = make_plain_buffer(
             font_system,
-            "Частые слова:",
+            caption,
             15.0,
             20.0,
             140.0,

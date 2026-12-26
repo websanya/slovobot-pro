@@ -134,6 +134,10 @@ pub struct TelegramConfig {
     /// Does not call `setMySettings` or modify BotFather automatically on startup.
     #[serde(default)]
     pub inline_feedback_enabled: bool,
+    /// Trusted group/supergroup chat IDs allowed to publish/unpublish global inline media
+    /// (`/gif pub|unpub`, `/sticker pub|unpub`) by chat admins. Empty = bot owner only (fail-closed).
+    #[serde(default)]
+    pub inline_publish_chat_ids: Vec<i64>,
 }
 
 const fn default_auto_cleanup_secs() -> u64 {
@@ -161,6 +165,7 @@ impl Default for TelegramConfig {
             buttons: tg_raw::ButtonTheme::default(),
             rich_messages: false,
             inline_feedback_enabled: false,
+            inline_publish_chat_ids: Vec::new(),
         }
     }
 }
@@ -186,6 +191,7 @@ impl fmt::Debug for TelegramConfig {
             .field("collapse_max_chars", &self.collapse_max_chars)
             .field("collapse_max_lines", &self.collapse_max_lines)
             .field("inline_feedback_enabled", &self.inline_feedback_enabled)
+            .field("inline_publish_chat_ids", &self.inline_publish_chat_ids)
             .finish()
     }
 }
@@ -1176,6 +1182,10 @@ impl AppConfig {
         if let Some(v) = parse_bool_env("TELEGRAM_INLINE_FEEDBACK_ENABLED")? {
             self.telegram.inline_feedback_enabled = v;
         }
+        if let Some(raw) = non_empty_env("TELEGRAM_INLINE_PUBLISH_CHAT_IDS") {
+            self.telegram.inline_publish_chat_ids =
+                parse_chat_id_list(&raw).context("invalid TELEGRAM_INLINE_PUBLISH_CHAT_IDS")?;
+        }
         if let Some(v) = parse_env::<u64>("TELEGRAM_ADMIN_CACHE_TTL_SECS")? {
             self.telegram.admin_cache_ttl_secs = v;
         }
@@ -1340,6 +1350,13 @@ impl AppConfig {
             self.telegram.admin_cache_ttl_secs
         );
         self.quotes.badges.validate()?;
+        anyhow::ensure!(
+            self.telegram
+                .inline_publish_chat_ids
+                .iter()
+                .all(|&id| id < 0),
+            "telegram.inline_publish_chat_ids must contain only negative group/supergroup chat IDs"
+        );
         if let Some(api_url) = self.telegram.api_url.as_deref() {
             validate_http_url("telegram.api_url", api_url)?;
         }
@@ -1594,6 +1611,24 @@ where
             .map_err(|err| anyhow::anyhow!("invalid value for {key}={raw:?}: {err}")),
         None => Ok(None),
     }
+}
+
+fn parse_chat_id_list(raw: &str) -> Result<Vec<i64>> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("none") || trimmed == "[]" {
+        return Ok(Vec::new());
+    }
+    let mut ids = Vec::new();
+    for part in trimmed
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+    {
+        match part.parse::<i64>() {
+            Ok(id) => ids.push(id),
+            Err(err) => anyhow::bail!("invalid chat ID {part:?} in {raw:?}: {err}"),
+        }
+    }
+    Ok(ids)
 }
 
 fn parse_bool_env(key: &str) -> Result<Option<bool>> {
@@ -2018,5 +2053,26 @@ mod tests {
             cfg.resolve_colors("member", Some("#FF6B6B")),
             ([0xFF, 0x6B, 0x6B, 0xFF], [0xFF, 0x6B, 0x6B, 0x2A])
         );
+    }
+
+    #[test]
+    fn parses_and_validates_inline_publish_chat_ids() {
+        assert_eq!(
+            parse_chat_id_list("-100123, -100456 -555").unwrap(),
+            vec![-100123, -100456, -555]
+        );
+        assert!(parse_chat_id_list("none").unwrap().is_empty());
+        assert!(parse_chat_id_list("[]").unwrap().is_empty());
+        assert!(parse_chat_id_list("abc").is_err());
+
+        let mut cfg = AppConfig::default();
+        cfg.telegram.token = "test-token".to_owned();
+        cfg.database.url = "postgres://user:pass@localhost/db".to_owned();
+        cfg.telegram.inline_publish_chat_ids = vec![-100123];
+        assert!(cfg.validate_for_runtime().is_ok());
+        cfg.telegram.inline_publish_chat_ids = vec![0];
+        assert!(cfg.validate_for_runtime().is_err());
+        cfg.telegram.inline_publish_chat_ids = vec![123456];
+        assert!(cfg.validate_for_runtime().is_err());
     }
 }

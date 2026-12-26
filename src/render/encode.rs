@@ -4,8 +4,9 @@ use fast_image_resize::images::{Image, ImageRef};
 use fast_image_resize::{
     FilterType as FirFilterType, PixelType, ResizeAlg, ResizeOptions, Resizer,
 };
+use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
-use image::{ExtendedColorType, ImageEncoder, RgbaImage};
+use image::{ExtendedColorType, ImageEncoder, RgbImage, RgbaImage};
 use tiny_skia::Pixmap;
 
 use crate::error::{AppError, AppResult};
@@ -128,6 +129,36 @@ pub fn encode_png(img: &RgbaImage) -> AppResult<Vec<u8>> {
             ExtendedColorType::Rgba8,
         )
         .map_err(|err| AppError::Render(format!("PNG encode failed: {err}")))?;
+    Ok(buf)
+}
+
+/// Encode as JPEG for Telegram `InlineQueryResultPhoto`.
+/// JPEG has no alpha channel, so composite the RGBA card over the opaque
+/// dark card background `[15, 18, 26]` first.
+pub fn encode_jpeg(img: &RgbaImage, quality: u8) -> AppResult<Vec<u8>> {
+    let bg = [15u8, 18, 26];
+    let mut rgb = RgbImage::new(img.width(), img.height());
+    for (src, dst) in img.pixels().zip(rgb.pixels_mut()) {
+        let [r, g, b, a] = src.0;
+        let blend = |c: u8, bg: u8| {
+            div_255(u32::from(c) * u32::from(a) + u32::from(bg) * u32::from(255 - a)) as u8
+        };
+        dst.0 = [blend(r, bg[0]), blend(g, bg[1]), blend(b, bg[2])];
+    }
+
+    let est = (img.width() as usize)
+        .saturating_mul(img.height() as usize)
+        .clamp(4096, 2 * 1024 * 1024);
+    let mut buf = Vec::with_capacity(est);
+    let encoder = JpegEncoder::new_with_quality(&mut buf, quality);
+    encoder
+        .write_image(
+            rgb.as_raw(),
+            img.width(),
+            img.height(),
+            ExtendedColorType::Rgb8,
+        )
+        .map_err(|err| AppError::Render(format!("JPEG encode failed: {err}")))?;
     Ok(buf)
 }
 
