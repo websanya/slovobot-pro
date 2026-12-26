@@ -26,7 +26,7 @@ macro_rules! admin_settings_columns {
         "module_stats, module_reputation, module_quotes, module_daily, \
          module_challenges, module_fun, module_miniapp, \
          archive_texts, delete_archive_on_leave, auto_cleanup_secs, \
-         delete_trigger_commands, weekly_digest_enabled, daily_summary_enabled, \
+         delete_trigger_commands, weekly_digest_enabled, daily_summary_enabled, daily_summary_remarks_enabled, \
          rating_enabled, nofuck_hardcore, release_notifications, \
          quiz_profanity_filter, achievement_delivery, home_thread_id, \
          mat_weekly_quiz_enabled, taboo_admin_only, tag_votes_enabled, \
@@ -130,6 +130,7 @@ struct AdminSettingsRow {
     delete_trigger_commands: bool,
     weekly_digest_enabled: bool,
     daily_summary_enabled: bool,
+    daily_summary_remarks_enabled: bool,
     rating_enabled: bool,
     nofuck_hardcore: bool,
     release_notifications: bool,
@@ -1139,6 +1140,7 @@ async fn get_admin_settings_handler(
         "delete_trigger_commands": row.delete_trigger_commands,
         "weekly_digest_enabled": row.weekly_digest_enabled,
         "daily_summary_enabled": row.daily_summary_enabled,
+        "daily_summary_remarks_enabled": row.daily_summary_remarks_enabled,
         "rating_enabled": row.rating_enabled,
         "nofuck_hardcore": row.nofuck_hardcore,
         "release_notifications": row.release_notifications,
@@ -1189,6 +1191,7 @@ struct PatchAdminSettings {
     delete_trigger_commands: Option<bool>,
     weekly_digest_enabled: Option<bool>,
     daily_summary_enabled: Option<bool>,
+    daily_summary_remarks_enabled: Option<bool>,
     rating_enabled: Option<bool>,
     nofuck_hardcore: Option<bool>,
     release_notifications: Option<bool>,
@@ -1304,6 +1307,7 @@ async fn patch_admin_settings_handler(
             tag_vote_duration_mins = COALESCE($25::INT4, tag_vote_duration_mins),
             daily_autodraw_enabled = COALESCE($26, daily_autodraw_enabled),
             daily_autodraw_hour = COALESCE($27::INT4, daily_autodraw_hour),
+            daily_summary_remarks_enabled = COALESCE($28, daily_summary_remarks_enabled),
             updated_at = NOW()
          WHERE chat_id = $1
          RETURNING ",
@@ -1336,6 +1340,7 @@ async fn patch_admin_settings_handler(
         .bind(body.tag_vote_duration_mins.map(i32::from))
         .bind(body.daily_autodraw_enabled)
         .bind(body.daily_autodraw_hour.map(i32::from))
+        .bind(body.daily_summary_remarks_enabled)
         .fetch_one(rt.state.db.pool())
         .await
         .map_err(|err| {
@@ -1356,6 +1361,9 @@ async fn patch_admin_settings_handler(
         // Fork 4B: `major = true` only for modules and archive retention; everything else
         // goes into the shared 15s debounced audit queue as a minor change.
         let mut audit_entries: Vec<(bool, String)> = Vec::new();
+        if let Some(v) = body.daily_summary_remarks_enabled {
+            audit_entries.push((false, format!("Ремарки Словобота: {}", on_off(v))));
+        }
         if let Some(v) = body.module_stats {
             audit_entries.push((true, format!("Модуль «Статистика»: {}", on_off(v))));
         }

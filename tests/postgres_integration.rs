@@ -4373,3 +4373,349 @@ async fn achievements_v1_13_lifecycle_and_privacy() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn summary_remarks_migration_0035_and_budget_telemetry_roundtrip() {
+    use slovobot_pro::db::archive::migrate_chat_id;
+    use slovobot_pro::db::llm_cost::{LlmCallUsage, LlmCostTracker, month_start, record_llm_call};
+
+    let Some(db) = maybe_test_db().await else {
+        return;
+    };
+    let pool = db.pool();
+
+    let chat_id = -1_009_935_001_i64;
+    let old_chat_id = -1_009_935_002_i64;
+    let new_chat_id = -1_009_935_003_i64;
+    let legacy_chat_id = -1_009_935_004_i64;
+    let summary_date = chrono::Utc::now().date_naive();
+    let prev_date = summary_date - chrono::Duration::days(1);
+    let budget_test_day = summary_date + chrono::Duration::days(30);
+    let budget_test_month = month_start(budget_test_day);
+
+    // Очистка перед стартом (идемпотентный повторный прогон).
+    for cid in [chat_id, old_chat_id, new_chat_id, legacy_chat_id] {
+        sqlx::query("DELETE FROM analytics.ai_summary_runs WHERE chat_id = $1")
+            .bind(cid)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM analytics.llm_usage_chat_monthly WHERE chat_id = $1")
+            .bind(cid)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM chats WHERE chat_id = $1")
+            .bind(cid)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM chat_migrations WHERE old_chat_id = $1")
+            .bind(cid)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query("DELETE FROM analytics.llm_usage_daily WHERE day = $1")
+        .bind(budget_test_day)
+        .execute(pool)
+        .await
+        .unwrap();
+
+    // 1. Дефолт флага daily_summary_remarks_enabled - FALSE.
+    sqlx::query("INSERT INTO chats (chat_id, chat_type, title) VALUES ($1, 'supergroup', $2)")
+        .bind(chat_id)
+        .bind("Тест 0035: чат с remark-флагом")
+        .execute(pool)
+        .await
+        .unwrap();
+    let default_flag: bool =
+        sqlx::query_scalar("SELECT daily_summary_remarks_enabled FROM chats WHERE chat_id = $1")
+            .bind(chat_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert!(
+        !default_flag,
+        "дефолт daily_summary_remarks_enabled должен быть FALSE"
+    );
+
+    // 2. Обновление флага.
+    sqlx::query("UPDATE chats SET daily_summary_remarks_enabled = TRUE WHERE chat_id = $1")
+        .bind(chat_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    let updated_flag: bool =
+        sqlx::query_scalar("SELECT daily_summary_remarks_enabled FROM chats WHERE chat_id = $1")
+            .bind(chat_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert!(updated_flag);
+
+    // 3. Перенос флага через migrate_chat_id.
+    sqlx::query("INSERT INTO chats (chat_id, chat_type, title) VALUES ($1, 'group', $2)")
+        .bind(old_chat_id)
+        .bind("Тест 0035: старый чат")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE chats SET daily_summary_remarks_enabled = TRUE WHERE chat_id = $1")
+        .bind(old_chat_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    migrate_chat_id(pool, old_chat_id, new_chat_id, 5)
+        .await
+        .unwrap();
+    let migrated_flag: bool =
+        sqlx::query_scalar("SELECT daily_summary_remarks_enabled FROM chats WHERE chat_id = $1")
+            .bind(new_chat_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert!(
+        migrated_flag,
+        "migrate_chat_id должен переносить daily_summary_remarks_enabled"
+    );
+
+    // 4. ai_summary_runs: запись и чтение nullable-колонок и cost-колонок.
+    sqlx::query(
+        "INSERT INTO analytics.ai_summary_runs (summary_date, chat_id, provider, model, effort, status, messages_considered, tokens_in, tokens_out, latency_ms, error_class, cached_tokens, reasoning_tokens, visible_output_tokens, billed_tokens_in, billed_tokens_out, attempts_count, shadow_cost_musd, cash_cost_musd) VALUES ($1, $2, 'openai', 'gpt-test-0035', 'low', 'failed', 10, 120, 300, 42, 'invalid_json', NULL, 260, 40, 420, 500, 2, 11, 13)",
+    )
+    .bind(summary_date)
+    .bind(chat_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    let row = sqlx::query_as::<
+        _,
+        (
+            Option<i32>,
+            Option<i32>,
+            Option<i32>,
+            Option<i64>,
+            Option<i64>,
+            Option<i16>,
+            Option<i64>,
+            Option<i64>,
+        ),
+    >(
+        "SELECT cached_tokens, reasoning_tokens, visible_output_tokens, billed_tokens_in, billed_tokens_out, attempts_count, shadow_cost_musd, cash_cost_musd FROM analytics.ai_summary_runs WHERE chat_id = $1 AND summary_date = $2",
+    )
+    .bind(chat_id)
+    .bind(summary_date)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(row.0, None);
+    assert_eq!(row.1, Some(260));
+    assert_eq!(row.2, Some(40));
+    assert_eq!(row.3, Some(420));
+    assert_eq!(row.4, Some(500));
+    assert_eq!(row.5, Some(2));
+    assert_eq!(row.6, Some(11));
+    assert_eq!(row.7, Some(13));
+
+    // Вторая строка: reasoning/visible пропущены (NULL), как при day_type=empty.
+    sqlx::query(
+        "INSERT INTO analytics.ai_summary_runs (summary_date, chat_id, provider, model, effort, status, messages_considered, tokens_in, tokens_out, latency_ms, error_class, cached_tokens, reasoning_tokens, visible_output_tokens, billed_tokens_in, billed_tokens_out, attempts_count, shadow_cost_musd, cash_cost_musd) VALUES ($1, $2, 'openai', 'gpt-test-0035', 'low', 'ok', 5, 80, 100, 9, NULL, NULL, NULL, NULL, 80, 100, 1, 0, 0)",
+    )
+    .bind(prev_date)
+    .bind(chat_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    let row2 = sqlx::query_as::<
+        _,
+        (
+            Option<i32>,
+            Option<i32>,
+            Option<i32>,
+            Option<i64>,
+            Option<i64>,
+            Option<i16>,
+            Option<i64>,
+            Option<i64>,
+        ),
+    >(
+        "SELECT cached_tokens, reasoning_tokens, visible_output_tokens, billed_tokens_in, billed_tokens_out, attempts_count, shadow_cost_musd, cash_cost_musd FROM analytics.ai_summary_runs WHERE chat_id = $1 AND summary_date = $2",
+    )
+    .bind(chat_id)
+    .bind(prev_date)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(row2.0, None);
+    assert_eq!(row2.1, None);
+    assert_eq!(row2.2, None);
+    assert_eq!(row2.3, Some(80));
+    assert_eq!(row2.4, Some(100));
+    assert_eq!(row2.5, Some(1));
+    assert_eq!(row2.6, Some(0));
+    assert_eq!(row2.7, Some(0));
+
+    // 4b. Строка pre-0035: INSERT без всех 8 новых колонок, все они должны
+    //     остаться NULL при чтении из таблицы и из представления.
+    sqlx::query("INSERT INTO chats (chat_id, chat_type, title) VALUES ($1, 'supergroup', $2)")
+        .bind(legacy_chat_id)
+        .bind("Тест 0035: чат до миграции")
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO analytics.ai_summary_runs (summary_date, chat_id, provider, model, effort, status, messages_considered, tokens_in, tokens_out, latency_ms, error_class) VALUES ($1, $2, 'openai', 'gpt-test-0035', 'low', 'ok', 3, 50, 60, 7, NULL)",
+    )
+    .bind(prev_date)
+    .bind(legacy_chat_id)
+    .execute(pool)
+    .await
+    .unwrap();
+    let legacy_row = sqlx::query_as::<
+        _,
+        (
+            Option<i32>,
+            Option<i32>,
+            Option<i32>,
+            Option<i64>,
+            Option<i64>,
+            Option<i16>,
+            Option<i64>,
+            Option<i64>,
+        ),
+    >(
+        "SELECT cached_tokens, reasoning_tokens, visible_output_tokens, billed_tokens_in, billed_tokens_out, attempts_count, shadow_cost_musd, cash_cost_musd FROM analytics.ai_summary_runs WHERE chat_id = $1 AND summary_date = $2",
+    )
+    .bind(legacy_chat_id)
+    .bind(prev_date)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(legacy_row, (None, None, None, None, None, None, None, None));
+    let legacy_view_row = sqlx::query_as::<
+        _,
+        (
+            Option<i32>,
+            Option<i32>,
+            Option<i32>,
+            Option<i64>,
+            Option<i64>,
+            Option<i16>,
+            Option<i64>,
+            Option<i64>,
+            Option<String>,
+        ),
+    >(
+        "SELECT cached_tokens, reasoning_tokens, visible_output_tokens, billed_tokens_in, billed_tokens_out, attempts_count, shadow_cost_musd, cash_cost_musd, chat_title FROM analytics.ai_summary_runs_v WHERE chat_id = $1 AND summary_date = $2",
+    )
+    .bind(legacy_chat_id)
+    .bind(prev_date)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        legacy_view_row,
+        (
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("Тест 0035: чат до миграции".to_owned()),
+        )
+    );
+
+    // 5. То же через представление analytics.ai_summary_runs_v.
+    let view_row = sqlx::query_as::<
+        _,
+        (
+            Option<i32>,
+            Option<i32>,
+            Option<i32>,
+            Option<i64>,
+            Option<i64>,
+            Option<i16>,
+            Option<i64>,
+            Option<i64>,
+            Option<String>,
+        ),
+    >(
+        "SELECT cached_tokens, reasoning_tokens, visible_output_tokens, billed_tokens_in, billed_tokens_out, attempts_count, shadow_cost_musd, cash_cost_musd, chat_title FROM analytics.ai_summary_runs_v WHERE chat_id = $1 AND summary_date = $2",
+    )
+    .bind(chat_id)
+    .bind(summary_date)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(view_row.1, Some(260));
+    assert_eq!(view_row.2, Some(40));
+    assert_eq!(view_row.3, Some(420));
+    assert_eq!(view_row.4, Some(500));
+    assert_eq!(
+        view_row.8,
+        Some("Тест 0035: чат с remark-флагом".to_owned())
+    );
+
+    // 6. LlmCostTracker::load + record_llm_call + is_budget_exceeded_for.
+    let tracker = LlmCostTracker::load(pool, 1.0).await;
+    let usage = LlmCallUsage {
+        day: budget_test_day,
+        chat_id,
+        feature: "summary",
+        provider: "gemini",
+        model: "gemini-4-neon",
+        outcome: "error",
+        plan: "free",
+        input_tokens: 1_000_000,
+        cached_tokens: 0,
+        output_tokens: 100_000,
+        latency_ms: 10,
+    };
+    let (shadow, cash) = record_llm_call(pool, &tracker, usage)
+        .await
+        .expect("record_llm_call");
+    assert!(shadow > 1_000_000 && cash == shadow);
+
+    // Metered-модель блокируется при превышении дневного лимита; subscription-модель нет.
+    assert!(tracker.is_budget_exceeded_for(budget_test_day, "gemini", "gemini-4-neon"));
+    assert!(!tracker.is_budget_exceeded_for(budget_test_day, "zai", "glm-5.3"));
+
+    // 7. Полная очистка тестовых строк.
+    sqlx::query("DELETE FROM analytics.llm_usage_daily WHERE day = $1")
+        .bind(budget_test_day)
+        .execute(pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM analytics.llm_usage_chat_monthly WHERE month = $1 AND chat_id = $2")
+        .bind(budget_test_month)
+        .bind(chat_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    for cid in [chat_id, old_chat_id, new_chat_id, legacy_chat_id] {
+        sqlx::query("DELETE FROM analytics.ai_summary_runs WHERE chat_id = $1")
+            .bind(cid)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM analytics.llm_usage_chat_monthly WHERE chat_id = $1")
+            .bind(cid)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM chats WHERE chat_id = $1")
+            .bind(cid)
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM chat_migrations WHERE old_chat_id = $1")
+            .bind(cid)
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+}

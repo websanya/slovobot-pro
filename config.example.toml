@@ -112,6 +112,12 @@ effort = "low"
 # busy_model = "gemini-4-neon"
 busy_min_messages = 200
 # busy_effort = "high"
+# Stage 1 max output tokens override, clamped to 512..=65536 (env: SUMMARY_MAX_OUTPUT_TOKENS)
+# max_output_tokens = 24576
+# Busy-day Stage 1 max output tokens override (env: SUMMARY_BUSY_MAX_OUTPUT_TOKENS)
+# busy_max_output_tokens = 24576
+# Fallback max output tokens override (env: SUMMARY_FALLBACK_MAX_OUTPUT_TOKENS)
+# fallback_max_output_tokens = 8192
 fallback_model = "glm-5.3"
 daily_openai_limit = 20
 max_input_chars = 120000

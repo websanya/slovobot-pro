@@ -2381,6 +2381,11 @@ async function renderAdminSettingsSubTab(gen) {
       syncDeliveryWarn();
     })
   );
+  cleanCard.appendChild(
+    toggleRow('Ремарки Словобота в итогах дня', !!s.daily_summary_remarks_enabled, async (v) => {
+      await savePatch({ daily_summary_remarks_enabled: v });
+    })
+  );
   const deliveryBlock = fieldBlock(
     '🏆 Анонсы достижений',
     selectControl(

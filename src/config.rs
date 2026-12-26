@@ -495,6 +495,15 @@ pub struct SummaryConfig {
     /// Busy-day reasoning effort override (falls back to `effort` when empty).
     #[serde(default)]
     pub busy_effort: Option<String>,
+    /// Stage 1 max output tokens override (clamped to 512..=65_536).
+    #[serde(default)]
+    pub max_output_tokens: Option<u32>,
+    /// Stage 1 max output tokens override for busy days (clamped to 512..=65_536).
+    #[serde(default)]
+    pub busy_max_output_tokens: Option<u32>,
+    /// Fallback (Stage 2) max output tokens override (clamped to 512..=65_536).
+    #[serde(default)]
+    pub fallback_max_output_tokens: Option<u32>,
 }
 
 impl SummaryConfig {
@@ -518,6 +527,50 @@ impl SummaryConfig {
             return (model, effort);
         }
         (self.model.as_str(), self.effort.as_str())
+    }
+
+    /// Picks the Stage 1 `max_output_tokens` from explicit config overrides only:
+    /// busy-day override when a non-empty `busy_model` is set and the day is busy
+    /// enough, else the primary override, else `None` (no explicit override set).
+    pub fn explicit_stage1_max_output_tokens(&self, message_count: usize) -> Option<u32> {
+        let busy_model = self
+            .busy_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(busy_tokens) = self.busy_max_output_tokens
+            && busy_model.is_some()
+            && message_count >= self.busy_min_messages
+        {
+            return Some(busy_tokens.clamp(512, 65_536));
+        }
+        self.max_output_tokens
+            .map(|tokens| tokens.clamp(512, 65_536))
+    }
+
+    /// Picks the Stage 1 `max_output_tokens`: explicit config override when set,
+    /// else the historical effort-based defaults.
+    pub fn select_stage1_max_output_tokens(
+        &self,
+        message_count: usize,
+        effective_effort: &str,
+    ) -> u32 {
+        self.explicit_stage1_max_output_tokens(message_count)
+            .unwrap_or_else(
+                || match effective_effort.trim().to_ascii_lowercase().as_str() {
+                    "high" | "xhigh" | "max" => 24_576,
+                    "medium" => 16_384,
+                    _ => 8_192,
+                },
+            )
+    }
+
+    /// Picks the fallback (Stage 2) `max_output_tokens`, clamped to 512..=65_536.
+    /// Falls back to 8_192 when unset.
+    pub fn select_fallback_max_output_tokens(&self) -> u32 {
+        self.fallback_max_output_tokens
+            .map(|v| v.clamp(512, 65_536))
+            .unwrap_or(8_192)
     }
 }
 
@@ -566,6 +619,9 @@ impl Default for SummaryConfig {
             busy_model: None,
             busy_min_messages: default_summary_busy_min_messages(),
             busy_effort: None,
+            max_output_tokens: None,
+            busy_max_output_tokens: None,
+            fallback_max_output_tokens: None,
         }
     }
 }
@@ -596,6 +652,12 @@ impl fmt::Debug for SummaryConfig {
             .field("model", &self.model)
             .field("effort", &self.effort)
             .field("fallback_model", &self.fallback_model)
+            .field("max_output_tokens", &self.max_output_tokens)
+            .field("busy_max_output_tokens", &self.busy_max_output_tokens)
+            .field(
+                "fallback_max_output_tokens",
+                &self.fallback_max_output_tokens,
+            )
             .field("daily_openai_limit", &self.daily_openai_limit)
             .field("max_input_chars", &self.max_input_chars)
             .field("min_messages", &self.min_messages)
@@ -1216,6 +1278,15 @@ impl AppConfig {
         }
         if let Some(v) = non_empty_env("SUMMARY_BUSY_EFFORT") {
             self.summary.busy_effort = Some(v);
+        }
+        if let Some(v) = parse_env::<u32>("SUMMARY_MAX_OUTPUT_TOKENS")? {
+            self.summary.max_output_tokens = Some(v.clamp(512, 65_536));
+        }
+        if let Some(v) = parse_env::<u32>("SUMMARY_BUSY_MAX_OUTPUT_TOKENS")? {
+            self.summary.busy_max_output_tokens = Some(v.clamp(512, 65_536));
+        }
+        if let Some(v) = parse_env::<u32>("SUMMARY_FALLBACK_MAX_OUTPUT_TOKENS")? {
+            self.summary.fallback_max_output_tokens = Some(v.clamp(512, 65_536));
         }
         if let Some(v) = parse_env::<u64>("SUMMARY_TIMEOUT_SECS")? {
             self.summary.timeout_secs = v.clamp(10, 300);
