@@ -5323,6 +5323,11 @@ async fn achievements_v1_14_resumable_backfill_and_fencing() {
     }
 
     // 8. Deleted chat encountered during run_achievements_backfill_with_hook does not stall cursor.
+    sqlx::query("DELETE FROM messages WHERE chat_id = $1")
+        .bind(CHAT_DEL)
+        .execute(pool)
+        .await
+        .unwrap();
     archive::upsert_chat(
         pool,
         CHAT_DEL,
@@ -5334,7 +5339,7 @@ async fn achievements_v1_14_resumable_backfill_and_fencing() {
     )
     .await
     .unwrap();
-    seed_day_messages(pool, CHAT_DEL, ALICE, 1, 1, 1).await;
+    seed_day_messages(pool, CHAT_DEL, ALICE, 1, 1, 10).await;
     set_progress(pool, CHAT_DEL - 1, false, ACHIEVEMENTS_BACKFILL_FINGERPRINT).await;
     let p_del_run = pool.clone();
     let del_run_hit = Arc::new(AtomicBool::new(false));
