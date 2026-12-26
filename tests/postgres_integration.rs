@@ -4423,7 +4423,7 @@ async fn summary_remarks_migration_0035_and_budget_telemetry_roundtrip() {
         .unwrap();
 
     // 1. Дефолт флага daily_summary_remarks_enabled - FALSE.
-    sqlx::query("INSERT INTO chats (chat_id, title) VALUES ($1, $2)")
+    sqlx::query("INSERT INTO chats (chat_id, chat_type, title) VALUES ($1, 'supergroup', $2)")
         .bind(chat_id)
         .bind("Тест 0035: чат с remark-флагом")
         .execute(pool)
@@ -4455,7 +4455,7 @@ async fn summary_remarks_migration_0035_and_budget_telemetry_roundtrip() {
     assert!(updated_flag);
 
     // 3. Перенос флага через migrate_chat_id.
-    sqlx::query("INSERT INTO chats (chat_id, title) VALUES ($1, $2)")
+    sqlx::query("INSERT INTO chats (chat_id, chat_type, title) VALUES ($1, 'group', $2)")
         .bind(old_chat_id)
         .bind("Тест 0035: старый чат")
         .execute(pool)
@@ -4558,7 +4558,7 @@ async fn summary_remarks_migration_0035_and_budget_telemetry_roundtrip() {
 
     // 4b. Строка pre-0035: INSERT без всех 8 новых колонок, все они должны
     //     остаться NULL при чтении из таблицы и из представления.
-    sqlx::query("INSERT INTO chats (chat_id, title) VALUES ($1, $2)")
+    sqlx::query("INSERT INTO chats (chat_id, chat_type, title) VALUES ($1, 'supergroup', $2)")
         .bind(legacy_chat_id)
         .bind("Тест 0035: чат до миграции")
         .execute(pool)
