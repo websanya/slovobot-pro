@@ -1303,10 +1303,12 @@ async fn mat_send_rich_message_fallback_and_guest_query_e2e() {
 
     // Seed an approved group-scoped GIF in `media_pool`, then verify:
     // (a) with `gif_pool_scope = "chat"`, guest `gif` query returns safe empty article (no cross-chat leak);
-    // (b) with `gif_pool_scope = "global"`, guest `gif` query returns the approved cached GIF.
+    // (b) with `gif_pool_scope = "global"` and `inline_public = FALSE`, still blocked;
+    // (c) once explicitly approved (`inline_public = TRUE`), guest `gif` returns the cached GIF.
+    // Query with a unique tag to stay isolated from parallel E2E tests sharing PostgreSQL.
     sqlx::query(
-        "INSERT INTO media_pool (pool_kind, file_unique_id, file_id, source_chat_id, status)
-         VALUES ('gif', 'guest_priv_gif_uid', 'guest_priv_gif_fid', $1, 'approved')",
+        "INSERT INTO media_pool (pool_kind, file_unique_id, file_id, source_chat_id, status, inline_tags)
+         VALUES ('gif', 'guest_priv_gif_uid', 'guest_priv_gif_fid', $1, 'approved', 'guest_iso_tag')",
     )
     .bind(GROUP)
     .execute(ctx.state.db.pool())
@@ -1321,7 +1323,7 @@ async fn mat_send_rich_message_fallback_and_guest_query_e2e() {
             "guest_message": {
                 "guest_query_id": "gq_test_gif_chat",
                 "from": user(USER),
-                "text": "@e2etestbot gif"
+                "text": "@e2etestbot gif guest_iso_tag"
             }
         })),
     };
@@ -1345,7 +1347,7 @@ async fn mat_send_rich_message_fallback_and_guest_query_e2e() {
             "guest_message": {
                 "guest_query_id": "gq_test_gif_global_blocked",
                 "from": user(USER),
-                "text": "@e2etestbot gif"
+                "text": "@e2etestbot gif guest_iso_tag"
             }
         })),
     };
@@ -1372,7 +1374,7 @@ async fn mat_send_rich_message_fallback_and_guest_query_e2e() {
             "guest_message": {
                 "guest_query_id": "gq_test_gif_global",
                 "from": user(USER),
-                "text": "@e2etestbot gif"
+                "text": "@e2etestbot gif guest_iso_tag"
             }
         })),
     };

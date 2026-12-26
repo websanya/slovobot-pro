@@ -329,8 +329,8 @@ async fn inline_migration_0036_defaults_and_gold_pool_isolation() {
 
     // Gold Pool sticker cannot be published to global inline.
     let pack_id: i64 = sqlx::query_scalar(
-        "INSERT INTO sticker_packs (chat_id, owner_user_id, pack_name, pack_title) \
-         VALUES ($1, $2, 'inl_e2e_gold_pack', 'Gold Pack E2E') RETURNING id",
+        "INSERT INTO sticker_packs (chat_id, owner_user_id, pack_name, pack_title, pack_index) \
+         VALUES ($1, $2, 'inl_e2e_gold_pack', 'Gold Pack E2E', 1) RETURNING id",
     )
     .bind(chat_id)
     .bind(admin)
@@ -770,9 +770,12 @@ async fn inline_personal_quotes_dm_sticker_and_privacy() {
     let f = last_inline_fields(&ctx);
     assert!(as_bool_loose(&f["is_personal"]));
     assert_eq!(as_num(&f["cache_time"]), 0);
-    let html_blob = f.to_string();
-    assert!(html_blob.contains("&lt;script&gt;&amp;"));
-    assert!(!html_blob.contains("<script>"));
+    let results = embedded(&f["results"]);
+    let msg_html = results[0]["input_message_content"]["message_text"]
+        .as_str()
+        .unwrap_or("");
+    assert!(msg_html.contains("&lt;script&gt;&amp;"));
+    assert!(!msg_html.contains("<script>"));
 
     // qst привет does NOT render/sendSticker on keystroke; returns HTML fallback + qinline_ button.
     ctx.mock.take_requests();
