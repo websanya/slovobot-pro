@@ -287,7 +287,7 @@
               <li><code>/anek</code> supports <code>fresh</code>, <code>best</code>, <code>old</code>, <code>month</code>, <code>year</code>, specific years like <code>2004</code>, and keyword search, with a Next button on every post.</li>
               <li><code>/ia</code> generates a joke on your topic when an OpenAI-compatible API key is configured. Everything else works without external AI keys.</li>
               <li><code>/gif</code> (and <code>/gif new</code> for rating) shares a server-wide GIF pool by default (<code>GIF_POOL_SCOPE=global</code>), while <code>/sticker</code> and <code>/sticker top</code> stay isolated per chat.</li>
-              <li>Inline mode (<code>@slovobot_pro_bot gif</code>, <code>anek</code>, or <code>q &lt;text&gt;</code>) lets you drop approved GIFs, jokes, or instant formatted quotes from any chat input box.</li>
+              <li>Inline mode (<code>@slovobot_pro_bot gif</code>, <code>sticker</code>, <code>anek</code>, or <code>q &lt;text&gt;</code>) works in any chat input and renders personal QuotLy stickers only in DM (<code>/q &lt;text&gt;</code>). Group <code>/gif pub|unpub</code> and <code>/sticker pub|unpub</code> stay behind <code>inline_publish_chat_ids</code>, and the bot owner always has access including DM revocation.</li>
             </ul>
             <details class="module-admin-note">
               <summary><span>Admin controls for this module</span></summary>
@@ -303,6 +303,7 @@
             <ul class="plain-list">
               <li>Five tabs (Home, Stats, Play, Quotes, More) bring stats, reputation, daily games, <code>/nomat</code>, quote search, <code>/privacy</code>, and the admin settings section into one native HUD.</li>
               <li>The Achievements subtab shows chat achievements and lets each member turn off announcements of their own achievements.</li>
+              <li>A customizable <code>/me</code> and achievements share dialog uses <code>savePreparedInlineMessage</code> and <code>Telegram.WebApp.shareMessage</code> (<code>8.0+</code>), with privacy defaults that hide the chat title, top words, and the Direct Link.</li>
               <li>Daily 5-quote rounds use the same deterministic seed for every member, with speed bonus, streaks, 50/50 hints, and anti-copy QuotLy glass cards.</li>
               <li>Party mode adds unlimited 3-life runs with Gold Pool (stickerpack quotes, available even with <code>archive_texts = FALSE</code>), Fresh, and Archaeology filters.</li>
               <li>Privacy stays fail-closed: <code>initData</code> HMAC verification, live <code>getChatMember</code> checks, <code>/quiz_off</code> opt-out, and <code>/forget_me</code> scrubbing after a two-step confirmation (including quote sticker contexts).</li>

@@ -286,7 +286,7 @@
               <li><code>/anek</code> понимает категории <code>fresh</code>, <code>best</code>, <code>old</code>, <code>month</code>, <code>year</code>, конкретный год вроде <code>2004</code> и поиск по теме.</li>
               <li><code>/ia</code> придумывает анекдот по теме, если задан ключ OpenAI-совместимого API. Все остальное работает без внешних нейросетей.</li>
               <li><code>/gif</code> и <code>/gif new</code> берут гифки из общего пула сервера (<code>GIF_POOL_SCOPE=global</code>), а <code>/sticker</code> и <code>/sticker top</code> остаются отдельными для каждого чата.</li>
-              <li>Inline-режим (<code>@slovobot_pro_bot gif</code>, <code>anek</code> или <code>q &lt;текст&gt;</code>) позволяет отправлять одобренные гифки, анекдоты и мгновенные цитаты из любого чата.</li>
+              <li>Inline-режим (<code>@slovobot_pro_bot gif</code>, <code>sticker</code>, <code>anek</code> или <code>q &lt;текст&gt;</code>) работает в поле ввода любого чата и рендерит личные стикеры QuotLy только в личке (<code>/q &lt;текст&gt;</code>). Групповые команды <code>/gif pub|unpub</code> и <code>/sticker pub|unpub</code> ограничены списком <code>inline_publish_chat_ids</code>, а владелец бота сохраняет доступ, включая отзыв из лички.</li>
             </ul>
             <details class="module-admin-note">
               <summary><span>Команды для администраторов модуля</span></summary>
@@ -302,6 +302,7 @@
             <ul class="plain-list">
               <li>Пять вкладок («Сегодня», «Статистика», «Игры», «Цитаты», «Еще») собирают статистику, репутацию, <code>/nomat</code>, игры дня, цитаты, <code>/privacy</code> и раздел настроек администратора в одном нативном HUD.</li>
               <li>Подвкладка «Достижения» показывает чатовые достижения и позволяет каждому отключить объявления о своих достижениях.</li>
+              <li>Настраиваемая карточка <code>/me</code> и достижений отправляется через <code>savePreparedInlineMessage</code> и <code>Telegram.WebApp.shareMessage</code> (<code>8.0+</code>). По умолчанию скрыты название чата, частые слова и кнопка прямой ссылки.</li>
               <li>«Цитата дня» дает 5 общих вопросов на весь чат, бонусы за скорость и серии, подсказку 50/50 и карточки QuotLy без имени автора.</li>
               <li>Режим Пати работает на 3 жизни с фильтрами «Золотой фонд» (стикерпаки работают даже при выключенном архиве текстов), «Свежак» и «Археология».</li>
               <li>Доступ fail-closed: проверка <code>initData</code> по HMAC-SHA256, живой <code>getChatMember</code>, личный отказ <code>/quiz_off</code> и очистка по <code>/forget_me</code> после подтверждения в два шага (включая контекст цитат).</li>

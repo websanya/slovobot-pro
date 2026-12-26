@@ -24,6 +24,12 @@
 - `slovobot_runtime_tick_lag_ms` (histogram, джиттер планировщика Tokio на тике 250 мс)
 - `slovobot_db_pool_max` (gauge, потолок пула PostgreSQL для расчета saturation `in_use / max`)
 - `slovobot_ai_oauth_expiry_timestamp_seconds` (gauge, абсолютный unix-timestamp истечения OAuth access-токена)
+- `slovobot_inline_queries_total` (counter, Change per second, общее число inline-запросов)
+- `slovobot_inline_chosen_total` (counter, Change per second, opt-in счетчик `chosen_inline_result`; учитывается, когда включен `telegram.inline_feedback_enabled` и в `@BotFather` или через `setMySettings` настроен inline feedback)
+- `slovobot_guest_queries_total` (counter, Change per second, число запросов `guest_message`)
+- `slovobot_bot_capabilities_info{can_read_all_group_messages,supports_inline_queries,supports_guest_queries}` (gauge со значением `1` и флагами возможностей бота из `getMe`)
+
+Новые колонки `analytics.ai_summary_runs_v` из миграции `0035_summary_remarks_and_tokens.sql` (`cached_tokens`, `reasoning_tokens`, `visible_output_tokens`, `billed_tokens_in`, `billed_tokens_out`, `attempts_count`, `shadow_cost_musd`, `cash_cost_musd`) открыты роли `grafana_ro` и выведены в панелях 19 и 26 продуктового дашборда `grafana-slovobot-product-dashboard.json`.
 
 ## Подключение PostgreSQL `grafana_ro` в Grafana
 
