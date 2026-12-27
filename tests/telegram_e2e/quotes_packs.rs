@@ -784,3 +784,83 @@ async fn group_sticker_pack_lifecycle() {
     assert!(top.fields["text"].as_str().unwrap().contains("1 раз"));
     assert!(top.fields["reply_markup"]["inline_keyboard"].is_array());
 }
+
+#[cfg(feature = "quotes")]
+#[tokio::test]
+async fn v1_14_1_group_self_text_quote_renders_with_delete_button_only() {
+    const GROUP: i64 = -100_971_410_002;
+    const USER: i64 = 71_413;
+
+    let Some(ctx) = TestContext::new(&[GROUP], &[USER]).await else {
+        return;
+    };
+    ctx.enable_all_modules(&[GROUP]).await;
+
+    // У самоцитаты группы quote_ctx = None, поэтому в рендер передается command_msg_id
+    // и стикер выходит с единственной кнопкой удаления, а кнопок Gold Pool (qt:) быть не должно.
+    ctx.send(message(GROUP, 5, USER, "обычное сообщение перед цитатой"))
+        .await;
+    ctx.drain().await;
+    ctx.mock.take_requests();
+
+    // 1. `/q <текст>` в группе без реплая: рендер стикером, а не текстовой подсказкой.
+    ctx.send(message(GROUP, 10, USER, "/q тест без реплая"))
+        .await;
+    ctx.drain().await;
+
+    let stickers = ctx.mock.requests("sendSticker");
+    assert_eq!(stickers.len(), 1, "self-text quote must render one sticker");
+    assert!(
+        ctx.mock.requests("sendMessage").is_empty(),
+        "self-text quote must not answer with a text hint"
+    );
+    let markup = stickers[0].fields["reply_markup"].to_string();
+    assert!(
+        markup.contains("🗑 Удалить"),
+        "delete button missing: {markup}"
+    );
+    assert!(markup.contains("del:"), "delete callback missing: {markup}");
+    assert!(
+        !markup.contains("qt:"),
+        "gold pool buttons must not be rendered for a self-text quote: {markup}"
+    );
+    ctx.mock.take_requests();
+
+    // 2. Голое `/q 3` без реплая: только подсказка использования текстом.
+    ctx.send(message(GROUP, 11, USER, "/q 3")).await;
+    ctx.drain().await;
+
+    assert!(
+        ctx.mock.requests("sendSticker").is_empty(),
+        "bare /q flag without a reply must not render a sticker"
+    );
+    let hint = only_request(&ctx.mock, "sendMessage");
+    assert_eq!(hint.fields["chat_id"], GROUP);
+    assert!(
+        hint.fields["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("/q"),
+        "bare /q must answer with the usage hint: {hint:?}"
+    );
+    ctx.mock.take_requests();
+
+    // 3. `/q i love rust` без реплая: слова внутри фразы не флаги, рендер идет стикером.
+    ctx.send(message(GROUP, 12, USER, "/q i love rust")).await;
+    ctx.drain().await;
+
+    assert_eq!(
+        ctx.mock.requests("sendSticker").len(),
+        1,
+        "self-text quote with plain words must render exactly one sticker"
+    );
+    assert!(
+        ctx.mock.requests("sendPhoto").is_empty(),
+        "words like i must not switch the output to a photo card"
+    );
+    assert!(
+        ctx.mock.requests("sendMessage").is_empty(),
+        "self-text quote must not answer with a text hint"
+    );
+    ctx.mock.take_requests();
+}

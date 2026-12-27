@@ -2252,3 +2252,158 @@ async fn v1_14_miniapp_personal_card_share_and_privacy() {
     server1.abort();
     server2.abort();
 }
+
+#[cfg(feature = "reputation")]
+#[tokio::test]
+async fn v1_14_1_tag_and_untag_work_on_non_forum_root_replies_and_retry_thread_not_found() {
+    use teloxide::types::ThreadId;
+
+    const GROUP: i64 = -100_971_410_001;
+    const ADMIN: i64 = 71_411;
+    const BOB: i64 = 71_412;
+
+    let Some(ctx) = TestContext::new(&[GROUP], &[ADMIN, BOB]).await else {
+        return;
+    };
+    ctx.enable_all_modules(&[GROUP]).await;
+
+    // Супергруппа без тем (is_forum = FALSE): корневое сообщение имеет message_thread_id,
+    // и Telegram кладет тот же id в reply к reply_to_message. Бот не имеет права
+    // пробрасывать message_thread_id в ответные sendMessage, иначе получаем
+    // «Bad Request: message thread not found».
+    ctx.send(message(GROUP, 1, ADMIN, "шапка ветки")).await;
+    let root = message(GROUP, 2, BOB, "корень ветки");
+    ctx.send(root.clone()).await;
+    ctx.drain().await;
+
+    // 1. `/tag` в ответ на корень: голосование открывается, poll уходит без thread id.
+    ctx.mock.set_response(
+        "getChatMember",
+        json!({
+            "status": "member",
+            "user": user(BOB),
+            "can_manage_tags": true,
+        }),
+    );
+    ctx.mock
+        .set_response("sendMessage", message(GROUP, 50, BOT_ID, "poll"));
+    ctx.mock.take_requests();
+
+    let mut tag_cmd = message(GROUP, 10, ADMIN, "/tag Тесттег");
+    tag_cmd["is_topic_message"] = json!(false);
+    tag_cmd["message_thread_id"] = json!(2);
+    ctx.send(reply(tag_cmd, root.clone())).await;
+    ctx.drain().await;
+
+    let poll_req = only_request(&ctx.mock, "sendMessage");
+    assert_eq!(poll_req.fields["chat_id"], GROUP);
+    assert!(
+        poll_req.fields["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Тесттег"),
+        "tag vote poll must carry the tag: {poll_req:?}"
+    );
+    assert!(
+        poll_req.fields.get("message_thread_id").is_none(),
+        "non-forum supergroup must not forward message_thread_id into the poll"
+    );
+    let open_votes: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM tag_votes WHERE chat_id = $1 AND status = 'open'")
+            .bind(GROUP)
+            .fetch_one(ctx.pool())
+            .await
+            .unwrap();
+    assert!(open_votes >= 1, "tag vote must be stored: {open_votes}");
+
+    // Закрываем голосование шага 1 в БД, чтобы /untag в шаге 2 не упал в guard
+    // уже открытого голосования.
+    sqlx::query("UPDATE tag_votes SET status = 'rejected' WHERE chat_id = $1")
+        .bind(GROUP)
+        .execute(ctx.pool())
+        .await
+        .unwrap();
+
+    // 2. `/untag` в ответ на корень: тот же путь, тоже без message_thread_id.
+    let tagged = json!({
+        "status": "member",
+        "user": user(BOB),
+        "tag": "Старый",
+        "can_manage_tags": true,
+    });
+    ctx.mock.set_response("getChatMember", tagged);
+    ctx.mock.take_requests();
+
+    let mut untag_cmd = message(GROUP, 11, ADMIN, "/untag");
+    untag_cmd["is_topic_message"] = json!(false);
+    untag_cmd["message_thread_id"] = json!(2);
+    ctx.send(reply(untag_cmd, root)).await;
+    ctx.drain().await;
+
+    let set_tag_reqs = ctx.mock.requests("setChatMemberTag");
+    let untag_msgs = ctx.mock.requests("sendMessage");
+    let applied = set_tag_reqs
+        .iter()
+        .any(|req| req.fields["chat_id"] == GROUP && req.fields["tag"].as_str() == Some(""));
+    let open_removal: Option<(String, Option<String>)> = sqlx::query_as(
+        "SELECT proposed_tag, previous_tag FROM tag_votes WHERE chat_id = $1 AND status = 'open'",
+    )
+    .bind(GROUP)
+    .fetch_optional(ctx.pool())
+    .await
+    .unwrap();
+    let voted = open_removal.as_ref().is_some_and(|(proposed, previous)| {
+        proposed.is_empty() && previous.as_deref() == Some("Старый")
+    }) && untag_msgs.iter().any(|req| {
+        req.fields["text"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Старый")
+    });
+    assert!(
+        applied || voted,
+        "/untag on a root reply must apply directly or open a vote, msgs: {untag_msgs:?}"
+    );
+    for req in set_tag_reqs.iter().chain(untag_msgs.iter()) {
+        assert!(
+            req.fields.get("message_thread_id").is_none(),
+            "untag on a root reply must not carry message_thread_id: {req:?}"
+        );
+    }
+
+    // 3. send_user_only_html ретраит «message thread not found» без thread id.
+    ctx.mock.take_requests();
+    ctx.mock
+        .enqueue_error("sendMessage", 400, "Bad Request: message thread not found");
+    ctx.mock
+        .enqueue_ok("sendMessage", message(GROUP, 60, BOT_ID, "подсказка"));
+    let sent = slovobot_pro::bot::telegram::send_user_only_html(
+        &ctx.bot,
+        &ctx.state,
+        ChatId(GROUP),
+        Some(ThreadId(MessageId(999))),
+        ADMIN as u64,
+        "подсказка",
+        None,
+    )
+    .await;
+    assert!(
+        sent.is_ok(),
+        "thread-not-found must be retried, got {sent:?}"
+    );
+    assert!(
+        sent.unwrap().is_some(),
+        "retry must deliver the hint message"
+    );
+
+    let thread_msgs = ctx.mock.requests("sendMessage");
+    assert_eq!(thread_msgs.len(), 2, "one failed and one retried attempt");
+    assert_eq!(thread_msgs[0].fields["message_thread_id"], json!(999));
+    assert!(
+        thread_msgs[1].fields.get("message_thread_id").is_none(),
+        "retry must drop message_thread_id: {:?}",
+        thread_msgs[1]
+    );
+    assert_eq!(thread_msgs[1].fields["text"], json!("подсказка"));
+    ctx.mock.take_requests();
+}

@@ -1450,7 +1450,12 @@ fn daily_summary_instructions(remarks_enabled: bool) -> String {
              РЕМАРКИ СЛОВОБОТА (НЕОБЯЗАТЕЛЬНОЕ ПОЛЕ commentary ВНУТРИ КАЖДОЙ ИСТОРИИ)\n\
              - В каждую историю (topic) можно добавить необязательный объект commentary с полями kind, text и evidence_ids (или null, если добавить нечего).\n\
              - kind принимает одно из значений \"answer\", \"counterpoint\" или \"wry\".\n\
-             - Приоритет у полезной ремарки, а не у шутки любой ценой. При открытом вопросе давай конкретный ответ или способ разобраться, не выдумывай факты, цены, версии и ссылки; при нехватке данных прямо скажи об этом.\n\
+             - Приоритет у полезной ремарки, а не у шутки любой ценой.\n\
+             - Если открытый вопрос держится на внешних фактах, актуальных ценах, версиях или ссылках, которых нет в логе чата, нейтрально запиши этот открытый вопрос в текст истории и верни commentary null.\n\
+             - Не пиши пустую ремарку о том, что в логе нет данных или что выдумывать факты запрещено. Ремарку давай только когда предлагаешь конкретный практический или инженерный способ проверки без угадывания.\n\
+             - Не вешай ремарку на каждую историю подряд. В тихий день обычно уместна 0-1 ремарка, в обычный и шумный день 1-2 самые сильные, а для ясных организационных тем и самодостаточных новостей возвращай null.\n\
+             - Не пересказывай шутку участника своими словами в роли ремарки бота.\n\
+             - Утверждения вида «никто не учел» или «забыли обсудить» проверяй по всему логу дня перед написанием ремарки.\n\
              - Мнение, ирония и оценка бота живут строго внутри commentary, в title и text выразись нейтрально, без авторских вердиктов.\n\
              - В тупиковом споре отмечай пропущенное условие, контраргумент или точный вопрос, не объявляй победителя по числу сообщений.\n\
              - В забавной истории допустима сухая ирония по ситуации (иногда от лица кота), без шуток про внешность, здоровье или личные особенности и без повторения одной формулы в каждом абзаце.\n\
@@ -1699,7 +1704,7 @@ fn parse_topic_commentary(
     }
     let truncated = truncate_at_sentence_or_word(&clean, MAX_REMARK_TEXT_CHARS);
     let escaped = escape_html(&truncated);
-    Some(format!("<i>🐾 Мяу от Словобота. {escaped}</i>"))
+    Some(format!("<i>🐾 Словобот. {escaped}</i>"))
 }
 
 #[cfg(test)]
@@ -4603,7 +4608,7 @@ mod tests {
             )
             .unwrap();
             assert!(html.contains("Кот на чердаке"));
-            assert!(!html.contains("Мяу от Словобота"));
+            assert!(!html.contains("🐾 Словобот."));
         }
 
         // Невалидная ремарка отбрасывается, но история сохраняется.
@@ -4627,7 +4632,7 @@ mod tests {
                 "история должна сохраниться: {raw}"
             );
             assert!(
-                !html.contains("Мяу от Словобота"),
+                !html.contains("🐾 Словобот."),
                 "ремарка должна быть отброшена: {raw}"
             );
         }
@@ -4637,11 +4642,11 @@ mod tests {
         let html =
             render_structured_summary_html(valid, &pack, chat_id, true, MAX_SUMMARY_RENDERED_UTF16)
                 .unwrap();
-        assert!(html.contains("<i>🐾 Мяу от Словобота."));
+        assert!(html.contains("<i>🐾 Словобот."));
         assert!(!html.contains("<script>"));
         assert!(!html.contains('ё'));
         assert!(!html.contains('—'));
-        let marker = "<i>🐾 Мяу от Словобота. ";
+        let marker = "<i>🐾 Словобот. ";
         let start = html.find(marker).expect("ремарка отрендерилась");
         let tail = &html[start + marker.len()..];
         let end = tail.find("</i>").expect("ремарка закрыта");
@@ -4660,7 +4665,7 @@ mod tests {
         )
         .unwrap();
         assert!(html.contains("Кот на чердаке"));
-        assert!(!html.contains("Мяу от Словобота"));
+        assert!(!html.contains("🐾 Словобот."));
     }
 
     #[test]
@@ -4692,7 +4697,7 @@ mod tests {
             render_structured_summary_html(&raw, &pack, chat_id, true, MAX_SUMMARY_RENDERED_UTF16)
                 .unwrap();
         assert!(html.contains("Вчерашний созвон"));
-        let marker = "<i>🐾 Мяу от Словобота. ";
+        let marker = "<i>🐾 Словобот. ";
         let start = html.find(marker).expect("ремарка отрендерилась");
         let tail = &html[start + marker.len()..];
         let end = tail.find("</i>").expect("ремарка закрыта");
@@ -4734,7 +4739,7 @@ mod tests {
                 "все 5 историй должны сохраниться, потеряна история {i}"
             );
         }
-        let remarks = html.matches("Мяу от Словобота").count();
+        let remarks = html.matches("🐾 Словобот.").count();
         assert!(remarks >= 1, "хотя бы одна ремарка должна выжить в бюджете");
         assert!(
             remarks < 5,
@@ -5547,7 +5552,7 @@ mod tests {
             classify_and_render_summary_output(&defang_day, &pack, -1001987654321, true, 1000)
                 .expect("should render")
                 .expect("non-empty html");
-        assert!(html.contains("Мяу от Словобота"));
+        assert!(html.contains("🐾 Словобот."));
         assert!(!html.contains("t.me/x"));
         assert!(!html.contains("evil.ru"));
         assert!(!html.contains("tg://"));

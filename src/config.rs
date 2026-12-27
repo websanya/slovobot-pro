@@ -608,7 +608,7 @@ const fn default_summary_busy_min_messages() -> usize {
     200
 }
 const fn default_summary_timeout_secs() -> u64 {
-    120
+    180
 }
 
 impl Default for SummaryConfig {

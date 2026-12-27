@@ -1812,7 +1812,11 @@ async fn run_command(
                 .reply_to_message()
                 .filter(|r| !(msg.is_topic_message && Some(r.id.0) == msg.thread_id.map(|t| t.0.0)))
                 .is_some();
-            let will_render = has_real_reply || (msg.chat.is_private() && !args.trim().is_empty());
+            let will_render = has_real_reply
+                || (msg.chat.is_private() && !args.trim().is_empty())
+                || (is_group_chat(&msg.chat)
+                    && crate::bot::commands::should_render_group_self_quote(args)
+                    && (msg.from.is_some() || msg.sender_chat.is_some()));
             if will_render && !acquire_command_cooldown(bot, state, msg, cmd).await? {
                 return Ok(());
             }
