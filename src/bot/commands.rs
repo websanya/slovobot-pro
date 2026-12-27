@@ -541,6 +541,58 @@ pub fn parse_quote_flags(args: &str, defaults: &QuoteSettings, max_messages: usi
     flags
 }
 
+/// Whether a single `/q` argument token is a recognized flag: a nonzero number, a
+/// keyword, or a compact combination with an optional `nr` prefix. Mirrors the
+/// token recognition logic of [`parse_quote_flags`].
+fn is_quote_flag_token(tok: &str) -> bool {
+    let tok = tok.trim().to_lowercase();
+    if tok.is_empty() {
+        return false;
+    }
+    if let Ok(n) = tok.parse::<i32>()
+        && n != 0
+    {
+        return true;
+    }
+    match tok.as_str() {
+        "r" | "reply" | "nr" | "noreply" | "no_reply" | "m" | "media" | "t" | "text" | "c"
+        | "crop" | "i" | "img" | "image" | "webp" | "sticker" | "glass" | "classic" | "aurora"
+        | "mesh" | "doodle" => true,
+        other => {
+            let compact = other.strip_prefix("nr").unwrap_or(other);
+            let chars: Vec<char> = compact.chars().collect();
+            other.len() >= 2
+                && other.len() <= 6
+                && chars
+                    .iter()
+                    .all(|c| matches!(c, 'r' | 'm' | 'c' | 'i' | 't'))
+                && chars
+                    .iter()
+                    .enumerate()
+                    .all(|(idx, c)| !chars[idx + 1..].contains(c))
+        }
+    }
+}
+
+/// True when every whitespace-separated token of `args` is a recognized `/q` flag
+/// and there is at least one token. Free text (e.g. `/q скрипыч`) returns false.
+pub fn is_pure_quote_flags(args: &str) -> bool {
+    let mut found = false;
+    for tok in args.split_whitespace() {
+        found = true;
+        if !is_quote_flag_token(tok) {
+            return false;
+        }
+    }
+    found
+}
+
+/// True when a group `/q` message carries its own text that must be rendered as a
+/// quote instead of being answered with a usage hint.
+pub fn should_render_group_self_quote(args: &str) -> bool {
+    !args.trim().is_empty() && !is_pure_quote_flags(args)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -659,5 +711,25 @@ mod tests {
         let nri = parse_quote_flags("nri", &defaults, 10);
         assert!(!nri.include_reply);
         assert_eq!(nri.output_mode, QuoteFlagOutput::BackdropPhoto);
+    }
+
+    #[test]
+    fn is_pure_quote_flags_recognizes_only_flag_tokens() {
+        for args in ["3", "-2", "i", "t", "nri", "3 glass"] {
+            assert!(is_pure_quote_flags(args), "{args:?}");
+        }
+        for args in [
+            "",
+            "   ",
+            "хуй во лбу",
+            "скрипыч",
+            "t привет",
+            "0",
+            "i love rust",
+            "glass of water",
+            "critic",
+        ] {
+            assert!(!is_pure_quote_flags(args), "{args:?}");
+        }
     }
 }

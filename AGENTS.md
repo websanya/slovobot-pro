@@ -34,7 +34,11 @@ Telegram-бот для групповых чатов. Хранит статис�
 
 ## Текущее состояние
 
-Релиз v1.14.0 выпущен 2026-12-27 поверх v1.13.0 (выпущен 2026-12-26). В него вошли:
+Релиз v1.14.1 выпущен 2026-12-27 поверх v1.14.0 (выпущен 2026-12-27). В v1.14.1 вошли:
+
+- PR #75 (закрывает задачу #62) починил `/tag` и `/untag` на ответах к корневым сообщениям не-форумных супергрупп (`src/bot/tag_votes.rs`, `src/bot/telegram/rich.rs`), поднял `Tag` и `Untag` выше `Taboo` в `GROUP_COMMANDS` (`src/bot/modules.rs`), добавил рендер группового `/q <текст>` без реплая с кнопкой удаления и без кнопок Золотого фонда (`is_pure_quote_flags` в `src/bot/commands.rs`, `src/bot/quote_handler/render.rs`, `src/bot/handlers/commands/mod.rs`), сменил подпись ремарок на `<i>🐾 Словобот. ...</i>`, уточнил промпт ремарок и поднял дефолт `SUMMARY_TIMEOUT_SECS` до `180` секунд.
+
+В v1.14.0 вошли:
 
 - PR #69 (часть задачи #62) добавил ремарки Словобота к историям вечерней сводки и полный учет токенов и стоимости (`migrations/0035_summary_remarks_and_tokens.sql`, `src/features/ai_summary.rs`, `src/bot/schedulers.rs`).
 - PR #70 (часть задачи #61, этап 1) расширил межчатовый inline-режим (`migrations/0036_inline_public_media.sql`, `src/bot/inline.rs`, `src/db/media_pool.rs`): явная публикация и отзыв `/gif pub|unpub` и `/sticker pub|unpub`, выбор `CachedGif`, `CachedMpeg4Gif` или `CachedSticker`, HMAC-пагинация `next_offset`, лимитер на пользователя, личные QuotLy-стикеры в личке (`/q <текст>`, `/start qinline_<token>`), маршрут callback по `inline_message_id`, доставка `guest_message` и opt-in `chosen_inline_result` через webhook.

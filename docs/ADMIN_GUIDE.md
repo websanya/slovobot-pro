@@ -210,7 +210,7 @@ Inline-режим и передача `chosen_inline_result` настраива�
 | `SUMMARY_BUSY_MIN_MESSAGES` | `summary.busy_min_messages` | `200` | Порог общего числа сообщений за день (`daily_msgs`) для переключения на `SUMMARY_BUSY_MODEL` (`1..=100000`) |
 | `SUMMARY_BUSY_EFFORT` | `summary.busy_effort` | наследует `SUMMARY_EFFORT` | Переопределение `reasoning_effort` для шумных чатов |
 | `SUMMARY_MAX_INPUT_CHARS` | `summary.max_input_chars` | `120000` | Лимит символов входного транскрипта саммари (`2000..=200000`) |
-| `SUMMARY_TIMEOUT_SECS` | `summary.timeout_secs` | `120` | Таймаут HTTP-запроса Stage 1 саммари в секундах (`10..=300`). Ремарки к историям включаются отдельно для каждого чата флагом `daily_summary_remarks_enabled` в `/settings` и Mini App (по умолчанию выключены) |
+| `SUMMARY_TIMEOUT_SECS` | `summary.timeout_secs` | `180` | Таймаут HTTP-запроса Stage 1 саммари в секундах (`10..=300`). Ремарки к историям включаются отдельно для каждого чата флагом `daily_summary_remarks_enabled` в `/settings` и Mini App (по умолчанию выключены) |
 | `WEBAPP_ENABLED` | `webapp.enabled` | `false` | Включает встроенный HTTP-сервер Telegram Mini App (`/app`, `/quiz_off`) и webhook-эндпоинт `/telegram/webhook` |
 | `TELEGRAM_WEBHOOK_URL` | `telegram.webhook_url` | пусто | Опциональный HTTPS-адрес webhook. Если `TELEGRAM_WEBHOOK_SECRET` не задан, секрет вычисляется автоматически через HMAC-SHA256 от токена бота |
 | `TELEGRAM_WEBHOOK_SECRET` | `telegram.webhook_secret` | авто | Опциональный явный секрет webhook (`1..=256` символов `[A-Za-z0-9_-]`) |

@@ -79,29 +79,44 @@ pub async fn send_user_only_html(
         return Ok(Some(sent.id));
     }
 
-    let mut req = bot
-        .send_ephemeral_message(
-            EphemeralMessageParameters::for_user(UserId(receiver_user_id)),
-            html,
-        )
-        .chat_id(chat_id)
-        .parse_mode(ParseMode::Html)
-        .link_preview_options(LinkPreviewOptions {
-            is_disabled: true,
-            url: None,
-            prefer_small_media: false,
-            prefer_large_media: false,
-            show_above_text: false,
-        })
-        .timeout(EPHEMERAL_REQUEST_TIMEOUT);
-    if let Some(tid) = thread_id {
-        req = req.message_thread_id(tid);
-    }
-    if let Some(kb) = markup.clone() {
-        req = req.reply_markup(kb);
-    }
+    let build = |tid: Option<ThreadId>| {
+        let mut req = bot
+            .send_ephemeral_message(
+                EphemeralMessageParameters::for_user(UserId(receiver_user_id)),
+                html,
+            )
+            .chat_id(chat_id)
+            .parse_mode(ParseMode::Html)
+            .link_preview_options(LinkPreviewOptions {
+                is_disabled: true,
+                url: None,
+                prefer_small_media: false,
+                prefer_large_media: false,
+                show_above_text: false,
+            })
+            .timeout(EPHEMERAL_REQUEST_TIMEOUT);
+        if let Some(tid) = tid {
+            req = req.message_thread_id(tid);
+        }
+        if let Some(kb) = markup.clone() {
+            req = req.reply_markup(kb);
+        }
+        req
+    };
 
-    match req.await {
+    let result = match build(thread_id).await {
+        Err(err) if thread_id.is_some() && super::is_thread_not_found(&err.request_error) => {
+            state.metrics.record_telegram_error(&err.request_error);
+            debug!(
+                chat_id = chat_id.0,
+                "retrying ephemeral sendMessage without message_thread_id"
+            );
+            build(None).await
+        }
+        other => other,
+    };
+
+    match result {
         Ok(msg) => {
             let id = msg
                 .ephemeral_message_id

@@ -131,7 +131,7 @@ fallback_model = "glm-5.3"
 daily_openai_limit = 20
 max_input_chars = 120000
 min_messages = 15
-timeout_secs = 120
+timeout_secs = 180
 
 [reputation]
 # Allowed explicit delta range: [-max_delta .. +max_delta]

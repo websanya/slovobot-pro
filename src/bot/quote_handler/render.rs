@@ -316,6 +316,106 @@ pub async fn handle_quote_command(
             let _ = handle_personal_inline_quote_sticker(bot, state, msg, args).await?;
             return Ok(());
         }
+        if is_group_chat(&msg.chat)
+            && crate::bot::commands::should_render_group_self_quote(args)
+            && (msg.from.is_some() || msg.sender_chat.is_some())
+        {
+            let Ok(_permit) = state.renderer.try_admit() else {
+                return send_ephemeral_html(
+                    bot,
+                    state,
+                    chat_id,
+                    thread_id,
+                    Some(msg.id),
+                    QUOTE_BUSY,
+                )
+                .await;
+            };
+
+            let settings = quotes::get_or_default_settings(
+                state.db.pool(),
+                chat_id.0,
+                state.cfg.quotes.default_scale,
+            )
+            .await?;
+            let flags = parse_quote_flags("", &settings, state.cfg.quotes.max_messages);
+
+            let clean_text: String = args.trim().chars().take(500).collect();
+            if !clean_text.is_empty() {
+                let mut self_msg = message_to_archived(msg);
+                self_msg.text = Some(clean_text);
+                self_msg.entities = None;
+                self_msg.reply_to_message_id = None;
+                self_msg.media_type = "text".to_owned();
+                self_msg.file_id = None;
+                self_msg.file_unique_id = None;
+                self_msg.media_group_id = None;
+                self_msg.special_payload = None;
+                self_msg.forward_origin = None;
+
+                let (bubbles, _avatar_user_ids) = hydrate_bubbles_with_avatars(
+                    bot,
+                    state,
+                    &[self_msg],
+                    HydrateOptions {
+                        include_reply: false,
+                        include_media: false,
+                        text_only: true,
+                        allow_album_collage: false,
+                        fetch_albums_from_db: false,
+                        show_role_badge: settings.show_role_badge,
+                        show_topic_badge: settings.show_topic_badge,
+                        first_quote_override: None,
+                    },
+                )
+                .await;
+
+                let output_format = match flags.output_mode {
+                    QuoteFlagOutput::Sticker => QuoteOutputFormat::WebpSticker {
+                        exact_512_edge: false,
+                    },
+                    QuoteFlagOutput::BackdropPhoto => QuoteOutputFormat::BackdropPhoto {
+                        backdrop: flags.backdrop,
+                    },
+                };
+
+                let linked_cleanup_scheduled = state
+                    .chat_settings()
+                    .auto_cleanup_secs(chat_id.0)
+                    .await
+                    .unwrap_or(0)
+                    > 0;
+
+                let sent_ok = render_and_send_quote(
+                    bot,
+                    state,
+                    chat_id,
+                    thread_id,
+                    None,
+                    bubbles,
+                    flags.style,
+                    output_format,
+                    settings.show_role_badge,
+                    settings.show_topic_badge,
+                    false,
+                    None,
+                    Some(msg.id),
+                )
+                .await?;
+
+                if sent_ok
+                    && !linked_cleanup_scheduled
+                    && state
+                        .chat_settings()
+                        .delete_trigger_commands(chat_id.0)
+                        .await
+                        .unwrap_or(false)
+                {
+                    let _ = bot.delete_message(chat_id, msg.id).await;
+                }
+                return Ok(());
+            }
+        }
         let messages = &state.cfg.messages;
         let intro = if msg.chat.is_private() {
             &messages.quote_private_intro
@@ -656,15 +756,39 @@ pub(super) async fn render_and_send_quote(
                 )
                 .await?;
             } else {
-                let sent = send_webp_sticker(
-                    bot,
-                    &state.metrics,
-                    chat_id,
-                    thread_id,
-                    reply_to,
-                    rendered.bytes,
-                )
-                .await?;
+                let group_with_trigger = chat_id.0 < 0 && command_msg_id.is_some();
+                let owner_uid = if group_with_trigger {
+                    lookup_command_owner(state, chat_id, command_msg_id)
+                } else {
+                    None
+                };
+                let sent = if group_with_trigger {
+                    let markup = Some(delete_button_markup(owner_uid.unwrap_or(0), None));
+                    send_webp_sticker_with_markup(
+                        bot,
+                        &state.metrics,
+                        chat_id,
+                        thread_id,
+                        reply_to,
+                        rendered.bytes,
+                        markup,
+                    )
+                    .await?
+                } else {
+                    send_webp_sticker(
+                        bot,
+                        &state.metrics,
+                        chat_id,
+                        thread_id,
+                        reply_to,
+                        rendered.bytes,
+                    )
+                    .await?
+                };
+                if group_with_trigger {
+                    record_bot_message_owner(state, chat_id, sent.id, owner_uid);
+                    record_bot_message_trigger(state, chat_id, sent.id, command_msg_id);
+                }
                 let _ = crate::bot::telegram::schedule_content_message_cleanup(
                     bot,
                     state,

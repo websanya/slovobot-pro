@@ -411,6 +411,7 @@ async fn open_tag_vote(
 ) -> AppResult<()> {
     let chat_id = msg.chat.id.0;
     let target_id = target_user.id.0 as i64;
+    let forum_thread_id = msg.thread_id.filter(|_| msg.is_topic_message);
     let existing: Option<(i64,)> = sqlx::query_as(
         "SELECT id FROM tag_votes WHERE chat_id = $1 AND target_user_id = $2 AND status = 'open' LIMIT 1",
     )
@@ -423,7 +424,7 @@ async fn open_tag_vote(
             bot,
             state,
             msg.chat.id,
-            msg.thread_id,
+            forum_thread_id,
             Some(msg.id),
             "По этому участнику уже идет активное голосование за тег.",
         )
@@ -434,7 +435,7 @@ async fn open_tag_vote(
     let quorum = settings.tag_vote_quorum.clamp(2, 10);
     let duration_mins = settings.tag_vote_duration_mins.clamp(1, 1440);
     let expires_at = Utc::now() + chrono::Duration::minutes(i64::from(duration_mins));
-    let thread_i32 = msg.thread_id.map(|t| t.0.0);
+    let thread_i32 = forum_thread_id.map(|t| t.0.0);
 
     let inserted: Option<(i64,)> = sqlx::query_as(
         r#"
@@ -462,7 +463,7 @@ async fn open_tag_vote(
             bot,
             state,
             msg.chat.id,
-            msg.thread_id,
+            forum_thread_id,
             Some(msg.id),
             "По этому участнику уже идет активное голосование за тег.",
         )
@@ -487,16 +488,38 @@ async fn open_tag_vote(
 
     let initial_kb = poll_keyboard(vote_id, 0, 0);
     let mut req = bot
-        .send_message(msg.chat.id, html)
+        .send_message(msg.chat.id, &html)
         .parse_mode(ParseMode::Html)
         .reply_markup(initial_kb.clone())
         .reply_parameters(ReplyParameters::new(msg.id).allow_sending_without_reply());
-    if let Some(tid) = msg.thread_id {
+    if let Some(tid) = forum_thread_id {
         req = req.message_thread_id(tid);
     }
-    let sent = req.await?;
+    let mut retried_without_thread = false;
+    let sent = match req.await {
+        Ok(sent) => sent,
+        Err(err)
+            if forum_thread_id.is_some() && crate::bot::telegram::is_thread_not_found(&err) =>
+        {
+            state.metrics.record_telegram_error(&err);
+            retried_without_thread = true;
+            bot.send_message(msg.chat.id, &html)
+                .parse_mode(ParseMode::Html)
+                .reply_markup(initial_kb.clone())
+                .reply_parameters(ReplyParameters::new(msg.id).allow_sending_without_reply())
+                .await?
+        }
+        Err(err) => return Err(err.into()),
+    };
 
-    let _ = sqlx::query("UPDATE tag_votes SET poll_message_id = $1 WHERE id = $2")
+    // Поллинг ушел в корень чата, поэтому гасим message_thread_id, иначе expiry и
+    // resolution будут бить по уже удаленной теме.
+    let update_poll_sql = if retried_without_thread {
+        "UPDATE tag_votes SET poll_message_id = $1, message_thread_id = NULL WHERE id = $2"
+    } else {
+        "UPDATE tag_votes SET poll_message_id = $1 WHERE id = $2"
+    };
+    let _ = sqlx::query(update_poll_sql)
         .bind(sent.id.0)
         .bind(vote_id)
         .execute(state.db.pool())
@@ -512,20 +535,46 @@ async fn reply_user_only_or_ephemeral(
     user_id: u64,
     html: &str,
 ) {
-    match send_user_only_html(bot, state, msg.chat.id, msg.thread_id, user_id, html, None).await {
+    let forum_thread_id = msg.thread_id.filter(|_| msg.is_topic_message);
+    match send_user_only_html(
+        bot,
+        state,
+        msg.chat.id,
+        forum_thread_id,
+        user_id,
+        html,
+        None,
+    )
+    .await
+    {
         Ok(Some(_)) => {}
         Ok(None) => {
             state.outbound.enqueue_ephemeral_html(
                 bot,
                 state,
                 msg.chat.id,
-                msg.thread_id,
+                forum_thread_id,
                 Some(msg.id),
                 html.to_owned(),
             );
         }
         Err(err) => {
             warn!(chat_id = msg.chat.id.0, error = %err, "ephemeral /tag hint failed");
+            // Сетевой таймаут не считаем потерей подсказки: она могла уже дойти до
+            // чата, и публичная копия только удвоила бы ее.
+            if !matches!(
+                err,
+                crate::error::AppError::Telegram(teloxide::RequestError::Network(_))
+            ) {
+                state.outbound.enqueue_ephemeral_html(
+                    bot,
+                    state,
+                    msg.chat.id,
+                    forum_thread_id,
+                    Some(msg.id),
+                    html.to_owned(),
+                );
+            }
         }
     }
 }
@@ -537,12 +586,13 @@ pub async fn handle_tag_command(
     msg: &Message,
     args: &str,
 ) -> AppResult<()> {
+    let forum_thread_id = msg.thread_id.filter(|_| msg.is_topic_message);
     if msg.chat.is_private() {
         send_content_html(
             bot,
             state,
             msg.chat.id,
-            msg.thread_id,
+            forum_thread_id,
             Some(msg.id),
             "Команда /tag работает только в групповых чатах.",
         )
@@ -556,7 +606,7 @@ pub async fn handle_tag_command(
             bot,
             state,
             msg.chat.id,
-            msg.thread_id,
+            forum_thread_id,
             Some(msg.id),
             "Голосование за теги отключено администратором в /settings.",
         )
@@ -567,10 +617,10 @@ pub async fn handle_tag_command(
     let Some(proposer) = msg.from.as_ref() else {
         return Ok(());
     };
-    let Some(reply) = msg
-        .reply_to_message()
-        .filter(|r| r.forum_topic_created().is_none() && msg.thread_id.map(|t| t.0) != Some(r.id))
-    else {
+    let Some(reply) = msg.reply_to_message().filter(|r| {
+        r.forum_topic_created().is_none()
+            && !(msg.is_topic_message && msg.thread_id.map(|t| t.0) == Some(r.id))
+    }) else {
         reply_user_only_or_ephemeral(
             bot,
             state,
@@ -644,7 +694,7 @@ pub async fn handle_tag_command(
             bot,
             state,
             msg.chat.id,
-            msg.thread_id,
+            forum_thread_id,
             Some(msg.id),
             &format!(
                 "У участника уже стоит тег «<code>{}</code>».",
@@ -670,12 +720,13 @@ pub async fn handle_tag_command(
 
 /// `/untag` (in reply to a message): immediate removal for chat admins, or removal vote for members.
 pub async fn handle_untag_command(bot: &AppBot, state: &AppState, msg: &Message) -> AppResult<()> {
+    let forum_thread_id = msg.thread_id.filter(|_| msg.is_topic_message);
     if msg.chat.is_private() {
         send_content_html(
             bot,
             state,
             msg.chat.id,
-            msg.thread_id,
+            forum_thread_id,
             Some(msg.id),
             "Команда /untag работает только в групповых чатах.",
         )
@@ -685,15 +736,15 @@ pub async fn handle_untag_command(bot: &AppBot, state: &AppState, msg: &Message)
     let Some(caller) = msg.from.as_ref() else {
         return Ok(());
     };
-    let Some(reply) = msg
-        .reply_to_message()
-        .filter(|r| r.forum_topic_created().is_none() && msg.thread_id.map(|t| t.0) != Some(r.id))
-    else {
+    let Some(reply) = msg.reply_to_message().filter(|r| {
+        r.forum_topic_created().is_none()
+            && !(msg.is_topic_message && msg.thread_id.map(|t| t.0) == Some(r.id))
+    }) else {
         send_content_html(
             bot,
             state,
             msg.chat.id,
-            msg.thread_id,
+            forum_thread_id,
             Some(msg.id),
             "Ответьте командой <code>/untag</code> на сообщение участника, чтобы снять его тег.",
         )
@@ -708,7 +759,7 @@ pub async fn handle_untag_command(bot: &AppBot, state: &AppState, msg: &Message)
             bot,
             state,
             msg.chat.id,
-            msg.thread_id,
+            forum_thread_id,
             Some(msg.id),
             "У ботов теги не снимаются.",
         )
@@ -736,7 +787,7 @@ pub async fn handle_untag_command(bot: &AppBot, state: &AppState, msg: &Message)
             bot,
             state,
             msg.chat.id,
-            msg.thread_id,
+            forum_thread_id,
             Some(msg.id),
             "У этого участника сейчас нет тега.",
         )
@@ -755,7 +806,7 @@ pub async fn handle_untag_command(bot: &AppBot, state: &AppState, msg: &Message)
                     bot,
                     state,
                     msg.chat.id,
-                    msg.thread_id,
+                    forum_thread_id,
                     Some(msg.id),
                     &format!(
                         "🏷 Тег участника <b>{}</b> снят администратором.",
@@ -770,7 +821,7 @@ pub async fn handle_untag_command(bot: &AppBot, state: &AppState, msg: &Message)
                     bot,
                     state,
                     msg.chat.id,
-                    msg.thread_id,
+                    forum_thread_id,
                     Some(msg.id),
                     "Не удалось снять тег: Telegram отклонил запрос (проверьте право «Управление тегами»).",
                 )
@@ -786,7 +837,7 @@ pub async fn handle_untag_command(bot: &AppBot, state: &AppState, msg: &Message)
             bot,
             state,
             msg.chat.id,
-            msg.thread_id,
+            forum_thread_id,
             Some(msg.id),
             "Снять уже выданный тег может администратор (/untag) или другой участник через голосование.",
         )
@@ -800,7 +851,7 @@ pub async fn handle_untag_command(bot: &AppBot, state: &AppState, msg: &Message)
             bot,
             state,
             msg.chat.id,
-            msg.thread_id,
+            forum_thread_id,
             Some(msg.id),
             "Голосование за теги отключено администратором в /settings.",
         )
