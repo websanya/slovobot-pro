@@ -2266,6 +2266,12 @@ async fn v1_14_1_tag_and_untag_work_on_non_forum_root_replies_and_retry_thread_n
         return;
     };
     ctx.enable_all_modules(&[GROUP]).await;
+    // Длинная длительность, чтобы параллельный expiry tick (now + 30 мин) в v1_7 не захватил строку.
+    sqlx::query("UPDATE chats SET tag_vote_duration_mins = 120 WHERE chat_id = $1")
+        .bind(GROUP)
+        .execute(ctx.pool())
+        .await
+        .unwrap();
 
     // Супергруппа без тем (is_forum = FALSE): корневое сообщение имеет message_thread_id,
     // и Telegram кладет тот же id в reply к reply_to_message. Бот не имеет права
@@ -2370,6 +2376,11 @@ async fn v1_14_1_tag_and_untag_work_on_non_forum_root_replies_and_retry_thread_n
             "untag on a root reply must not carry message_thread_id: {req:?}"
         );
     }
+    sqlx::query("DELETE FROM tag_votes WHERE chat_id = $1")
+        .bind(GROUP)
+        .execute(ctx.pool())
+        .await
+        .unwrap();
 
     // 3. send_user_only_html ретраит «message thread not found» без thread id.
     ctx.mock.take_requests();
