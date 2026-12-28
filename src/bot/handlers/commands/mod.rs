@@ -37,6 +37,8 @@ use crate::bot::cooldowns::{
     CooldownTargetUser, ReplyTargetKind, format_chat_cooldown_notice, format_cooldown_settings,
     parse_cooldown_args,
 };
+#[cfg(feature = "fun")]
+use crate::bot::minjust;
 use crate::bot::modules::{self, ChatModules, HelpPage};
 #[cfg(feature = "quotes")]
 use crate::bot::quote_handler::{
@@ -1289,6 +1291,55 @@ async fn run_command(
                 );
                 Ok(())
             });
+        }
+        #[cfg(feature = "fun")]
+        BotCommand::Achtung => {
+            let pool = state.db.pool();
+            let not_loaded = "Список Минюста еще не загружен. Попробуйте чуть позже.";
+            let notice = match args.to_lowercase().as_str() {
+                "" => {
+                    if !acquire_command_cooldown(bot, state, msg, cmd).await? {
+                        return Ok(());
+                    }
+                    if let Some(material) = minjust::random_material(pool).await? {
+                        state.outbound.enqueue_collapsible_html(
+                            bot,
+                            state,
+                            chat_id,
+                            thread_id,
+                            Some(msg.id),
+                            material,
+                            Some("Материал:"),
+                            collapse_thresholds(state),
+                        );
+                        return Ok(());
+                    }
+                    not_loaded
+                }
+                "on" | "off" if !is_group => "Рассылка работает только в группах.",
+                "on" | "off" if !is_message_from_chat_admin_cached(bot, state, msg).await => {
+                    "Только администраторы группы могут переключать рассылку."
+                }
+                "on" if minjust::subscribe(pool, chat_id).await? => {
+                    "Новые материалы из списка Минюста будут приходить в этот чат. Отключить: <code>/achtung off</code>"
+                }
+                "on" => not_loaded,
+                "off" => {
+                    minjust::unsubscribe(pool, chat_id).await?;
+                    "Рассылка новых материалов выключена."
+                }
+                _ => {
+                    "<code>/achtung</code> случайный материал, <code>/achtung on</code> и <code>/achtung off</code> переключают рассылку новых."
+                }
+            };
+            state.outbound.enqueue_ephemeral_html(
+                bot,
+                state,
+                chat_id,
+                thread_id,
+                Some(msg.id),
+                notice,
+            );
         }
         #[cfg(feature = "fun")]
         BotCommand::AiAnek => {

@@ -22,7 +22,7 @@ use crate::observability::{AnekdotOutcome, AnekdotSource, Metrics, record_span_e
 pub const ANEKDOT_BASE_URL: &str = "https://www.anekdot.ru";
 const ANEKDOT_MONTH_PATH: &str = "/release/anekdot/month/";
 const ANEKDOT_YEAR_PATH: &str = "/release/anekdot/year/";
-const ANEKDOT_USER_AGENT: &str = concat!(
+pub(crate) const USER_AGENT: &str = concat!(
     "slovobot-pro/",
     env!("CARGO_PKG_VERSION"),
     " (+https://github.com/websanya/slovobot-pro)"
@@ -414,7 +414,7 @@ async fn fetch_anekdot_page(
 ) -> AppResult<Vec<(String, Option<String>)>> {
     let mut req = http
         .get(format!("{}{path}", base_url.trim_end_matches('/')))
-        .header(reqwest::header::USER_AGENT, ANEKDOT_USER_AGENT)
+        .header(reqwest::header::USER_AGENT, USER_AGENT)
         .timeout(Duration::from_secs(12));
     let jokes_only = query.is_some();
     if let Some(query) = query {

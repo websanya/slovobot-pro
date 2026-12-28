@@ -19,6 +19,8 @@ use slovobot_pro::bot::handlers::{
     handle_message_reaction_count, handle_my_chat_member,
 };
 use slovobot_pro::bot::inline::handle_inline_query;
+#[cfg(feature = "fun")]
+use slovobot_pro::bot::minjust;
 use slovobot_pro::bot::outbound::OutboundSender;
 #[cfg(feature = "quotes")]
 use slovobot_pro::bot::quote_handler::flush_all_dm_batches;
@@ -917,6 +919,31 @@ async fn async_main(action: CliAction) -> Result<()> {
             }
         }
     });
+    #[cfg(feature = "fun")]
+    {
+        let bot = bot_for_shutdown.clone();
+        let state = state_for_shutdown.clone();
+        tasks.spawn(async move {
+            loop {
+                let refreshed = tokio::select! {
+                    _ = state.shutdown.cancelled() => break,
+                    result = minjust::refresh(state.db.pool(), &state.http) => result,
+                };
+                // Not raced with shutdown: a claimed post would be lost if cancelled.
+                let result = match refreshed {
+                    Ok(()) => minjust::announce_new(&bot, &state).await,
+                    Err(error) => Err(error),
+                };
+                if let Err(error) = result {
+                    warn!(error = %error, "could not update the minjust list");
+                }
+                tokio::select! {
+                    _ = state.shutdown.cancelled() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(3600)) => {}
+                }
+            }
+        });
+    }
     let shutdown_for_drain = shutdown.clone();
     let polling_metrics = Arc::clone(&metrics);
     let gif_cleanup = state_for_shutdown.gif_cleanup.clone();

@@ -12,6 +12,8 @@ pub mod handlers;
 pub mod inline;
 #[cfg(feature = "stats")]
 pub mod mat;
+#[cfg(feature = "fun")]
+pub mod minjust;
 pub mod modules;
 pub mod outbound;
 #[cfg(feature = "quotes")]

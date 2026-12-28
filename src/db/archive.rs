@@ -806,7 +806,7 @@ pub async fn migrate_chat_id(
             tag_votes_enabled, tag_vote_quorum, tag_vote_duration_mins, taboo_admin_only,
             daily_summary_enabled, daily_summary_last_sent_date, release_notification_command_id,
             mat_weekly_quiz_enabled, mat_weekly_quiz_last_week, achievement_delivery,
-            daily_summary_remarks_enabled
+            daily_summary_remarks_enabled, minjust_last_id
         )
         SELECT $2, 'supergroup', title, username, is_forum,
                rating_enabled, gif_enabled, nofuck_hardcore, custom_rep_triggers, command_cooldowns,
@@ -820,7 +820,7 @@ pub async fn migrate_chat_id(
                tag_votes_enabled, tag_vote_quorum, tag_vote_duration_mins, taboo_admin_only,
                daily_summary_enabled, daily_summary_last_sent_date, NULL,
                mat_weekly_quiz_enabled, mat_weekly_quiz_last_week, achievement_delivery,
-               daily_summary_remarks_enabled
+               daily_summary_remarks_enabled, minjust_last_id
         FROM chats
         WHERE chat_id = $1
         ON CONFLICT (chat_id) DO UPDATE SET
@@ -869,6 +869,7 @@ pub async fn migrate_chat_id(
             mat_weekly_quiz_enabled = EXCLUDED.mat_weekly_quiz_enabled,
             mat_weekly_quiz_last_week = COALESCE(chats.mat_weekly_quiz_last_week, EXCLUDED.mat_weekly_quiz_last_week),
             daily_summary_remarks_enabled = EXCLUDED.daily_summary_remarks_enabled,
+            minjust_last_id = COALESCE(chats.minjust_last_id, EXCLUDED.minjust_last_id),
             achievement_delivery = CASE WHEN chats.achievement_delivery = 'summary'
                                         THEN EXCLUDED.achievement_delivery
                                         ELSE chats.achievement_delivery END,

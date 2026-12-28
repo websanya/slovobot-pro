@@ -19,6 +19,7 @@ pub enum BotCommand {
     RatingSwitch,
     Anek,
     AiAnek,
+    Achtung,
     Gif,
     GifOff,
     Sticker,
@@ -56,7 +57,7 @@ pub enum BotCommand {
 }
 
 impl BotCommand {
-    pub const ALL: [Self; 48] = [
+    pub const ALL: [Self; 49] = [
         Self::Start,
         Self::Help,
         Self::Stat,
@@ -71,6 +72,7 @@ impl BotCommand {
         Self::RatingSwitch,
         Self::Anek,
         Self::AiAnek,
+        Self::Achtung,
         Self::Gif,
         Self::GifOff,
         Self::Sticker,
@@ -133,9 +135,12 @@ impl BotCommand {
             | Self::WordsTop
             | Self::WordsDict
             | Self::Taboo => FeatureModule::Challenges,
-            Self::Anek | Self::AiAnek | Self::Gif | Self::Sticker | Self::GifOff => {
-                FeatureModule::Fun
-            }
+            Self::Anek
+            | Self::AiAnek
+            | Self::Achtung
+            | Self::Gif
+            | Self::Sticker
+            | Self::GifOff => FeatureModule::Fun,
             Self::QuizOff => FeatureModule::MiniApp,
             Self::Start
             | Self::Help
@@ -192,6 +197,7 @@ impl BotCommand {
             Self::RatingSwitch => "rating_switch",
             Self::Anek => "anek",
             Self::AiAnek => "ia",
+            Self::Achtung => "achtung",
             Self::Gif => "gif",
             Self::GifOff => "gif_off",
             Self::Sticker => "sticker",
@@ -247,6 +253,7 @@ impl BotCommand {
             "rating_switch" => Self::RatingSwitch,
             "anek" => Self::Anek,
             "ia" => Self::AiAnek,
+            "achtung" => Self::Achtung,
             "gif" => Self::Gif,
             "gif_off" => Self::GifOff,
             "sticker" => Self::Sticker,
@@ -302,6 +309,7 @@ impl BotCommand {
                 | Self::RatingCommands
                 | Self::Anek
                 | Self::AiAnek
+                | Self::Achtung
                 | Self::Gif
                 | Self::Sticker
                 | Self::Quote

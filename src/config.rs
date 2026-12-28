@@ -1555,6 +1555,7 @@ pub fn canonical_cooldown_command(raw: &str) -> Option<&'static str> {
         "ia" | "ianek" | "iianek" | "iianekdot" | "иа" | "ианек" | "иианек" | "иианекдот" => {
             Some("ia")
         }
+        "achtung" => Some("achtung"),
         "gif" | "gfi" => Some("gif"),
         "sticker" | "sfi" | "sif" => Some("sticker"),
         "q" => Some("q"),

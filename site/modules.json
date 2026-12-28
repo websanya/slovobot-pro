@@ -196,6 +196,10 @@
           "admin_only": false
         },
         {
+          "name": "achtung",
+          "admin_only": false
+        },
+        {
           "name": "gif",
           "admin_only": false
         },

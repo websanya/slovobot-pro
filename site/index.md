@@ -156,6 +156,7 @@ Try it · Open `/help` for the module menu with quick-launch buttons, `/app` for
 | `/taboo` | Challenges | Everyone | Start a timed no-banned-words round (bound to its own topic on forums). |
 | `/anek` | Jokes & Memes | Everyone | Fetch a Russian joke from anekdot.ru by category, year, or search. |
 | `/ia` | Jokes & Memes | Everyone | Generate a joke with an optional OpenAI-compatible API. |
+| `/achtung` | Jokes & Memes | Everyone | Show a random entry from the Russian federal list of extremist materials; admins can turn on posts about new entries (`/achtung on`). |
 | `/gif` | Jokes & Memes | Everyone | Send an approved GIF from the shared server pool (`/gif new` for unrated voting). |
 | `/gif_off` | Jokes & Memes | Admin | Disable or re-enable GIF commands in the group. |
 | `/sticker` | Jokes & Memes | Everyone | Send a sticker from the chat pool (`/sticker top` for frequent stickers). |

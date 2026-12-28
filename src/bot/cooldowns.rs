@@ -691,7 +691,7 @@ pub fn format_cooldown_settings(
         "{prefix}<b>Кулдауны команд</b>\n\n\
          Личный (на участника): {}\n\
          Общий (на чат): {}\n\
-         Команды по умолчанию: /anek, /ia, /gif, /sticker, /q, /qtop, /stat, /me, /top, /toxic, /nomat, /rating, /rating_commands, /help, /settings, /changelog\n\
+         Команды по умолчанию: /anek, /ia, /achtung, /gif, /sticker, /q, /qtop, /stat, /me, /top, /toxic, /nomat, /rating, /rating_commands, /help, /settings, /changelog\n\
          {overrides_block}{users_block}\n\
          <b>Управление (только администраторы)</b>\n\
          Личный: <code>/cooldown user 15</code> (или <code>0</code> / <code>2m</code>)\n\

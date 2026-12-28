@@ -1635,6 +1635,12 @@ async fn full_postgres_integration_suite() {
         );
     }
 
+    sqlx::query("UPDATE chats SET minjust_last_id = 7 WHERE chat_id = $1")
+        .bind(old_group_id)
+        .execute(pool)
+        .await
+        .unwrap();
+
     // Perform atomic group -> supergroup migration
     assert!(
         archive::migrate_chat_id(pool, old_group_id, new_supergroup_id, 3)
@@ -1675,6 +1681,14 @@ async fn full_postgres_integration_suite() {
         !release_notifications,
         "migration must preserve an explicit opt-out"
     );
+
+    let minjust_last_id: Option<i32> =
+        sqlx::query_scalar("SELECT minjust_last_id FROM chats WHERE chat_id = $1")
+            .bind(new_supergroup_id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert_eq!(minjust_last_id, Some(7));
 
     // Chat settings & chat_members FK survived migration
     let targets: Vec<i64> = sqlx::query_scalar(

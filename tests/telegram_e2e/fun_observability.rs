@@ -1103,3 +1103,92 @@ async fn outbound_sender_isolates_sibling_chats_and_enforces_ia_daily_budget() {
     );
     llm_task.abort();
 }
+
+#[tokio::test]
+async fn achtung_shows_materials_and_posts_new_ones_to_subscribed_groups() {
+    use slovobot_pro::bot::minjust::announce_new;
+
+    const GROUP: i64 = -1008883701;
+    const OTHER_GROUP: i64 = -1008883702;
+    const NEW_GROUP: i64 = -1008883703;
+    const ADMIN: i64 = 883704;
+    let Some(ctx) = TestContext::new(&[GROUP, OTHER_GROUP, NEW_GROUP], &[ADMIN]).await else {
+        return;
+    };
+    ctx.enable_all_modules(&[GROUP, OTHER_GROUP]).await;
+    let text = |ctx: &TestContext| {
+        let request = only_request(&ctx.mock, "sendMessage");
+        ctx.mock.take_requests();
+        request.fields["text"].as_str().unwrap().to_owned()
+    };
+    sqlx::query("DELETE FROM extremist_materials")
+        .execute(ctx.pool())
+        .await
+        .unwrap();
+    ctx.mock
+        .set_response("getChatMember", member(ADMIN, "administrator"));
+    ctx.send(message(GROUP, 1, ADMIN, "/achtung on")).await;
+    assert!(text(&ctx).contains("еще не загружен"));
+
+    sqlx::query("INSERT INTO extremist_materials VALUES (1, 'Альбом <А>')")
+        .execute(ctx.pool())
+        .await
+        .unwrap();
+    ctx.send(message(OTHER_GROUP, 1, ADMIN, "/achtung")).await;
+    assert_eq!(text(&ctx), "<b>№ 1</b>\nАльбом &lt;А&gt;");
+    ctx.send(message(GROUP, 2, ADMIN, "/achtung on")).await;
+    assert!(text(&ctx).contains("будут приходить"));
+    announce_new(&ctx.bot, &ctx.state).await.unwrap();
+    assert!(
+        ctx.mock.take_requests().is_empty(),
+        "old entries stay quiet"
+    );
+
+    sqlx::query("INSERT INTO extremist_materials VALUES (2, 'Книга'), (3, 'Сайт')")
+        .execute(ctx.pool())
+        .await
+        .unwrap();
+    announce_new(&ctx.bot, &ctx.state).await.unwrap();
+    let post = only_request(&ctx.mock, "sendMessage");
+    assert_eq!(post.fields["chat_id"].as_i64(), Some(GROUP));
+    assert!(text(&ctx).ends_with("<b>№ 2</b>\nКнига\n\n<b>№ 3</b>\nСайт"));
+    announce_new(&ctx.bot, &ctx.state).await.unwrap();
+    assert!(ctx.mock.take_requests().is_empty(), "posted only once");
+
+    ctx.send(message(GROUP, 3, ADMIN, "/achtung off")).await;
+    assert!(text(&ctx).contains("выключена"));
+    ctx.mock
+        .set_response("getChatMember", member(ADMIN, "member"));
+    ctx.send(message(OTHER_GROUP, 2, ADMIN, "/achtung on"))
+        .await;
+    assert!(text(&ctx).contains("Только администраторы"));
+    sqlx::query("INSERT INTO extremist_materials VALUES (4, 'Листовка')")
+        .execute(ctx.pool())
+        .await
+        .unwrap();
+    announce_new(&ctx.bot, &ctx.state).await.unwrap();
+    assert!(ctx.mock.take_requests().is_empty());
+
+    // An undelivered post follows the group to its new supergroup ID.
+    sqlx::query("UPDATE chats SET minjust_last_id = 3 WHERE chat_id = $1")
+        .bind(GROUP)
+        .execute(ctx.pool())
+        .await
+        .unwrap();
+    ctx.mock.enqueue(
+        "sendMessage",
+        400,
+        json!({
+            "ok": false,
+            "error_code": 400,
+            "description": "Bad Request: group chat was upgraded to a supergroup chat",
+            "parameters": {"migrate_to_chat_id": NEW_GROUP}
+        }),
+    );
+    announce_new(&ctx.bot, &ctx.state).await.unwrap();
+    ctx.mock.take_requests();
+    announce_new(&ctx.bot, &ctx.state).await.unwrap();
+    let post = only_request(&ctx.mock, "sendMessage");
+    assert_eq!(post.fields["chat_id"].as_i64(), Some(NEW_GROUP));
+    assert!(text(&ctx).ends_with("<b>№ 4</b>\nЛистовка"));
+}
