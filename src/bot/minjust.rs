@@ -84,8 +84,26 @@ pub async fn refresh(pool: &PgPool, http: &reqwest::Client) -> AppResult<()> {
     Ok(())
 }
 
+/// `<code>` stops Telegram from turning addresses in the text into links. It is closed on every
+/// line, and lines stay below the message limit, because long messages are split between lines.
 fn format_material((id, body): &(i32, String)) -> String {
-    format!("<b>№ {id}</b>\n{}", escape_html(body))
+    const MAX_LINE_UTF16: usize = 3500;
+    let mut html = format!("<b>№ {id}</b>\n<code>");
+    let mut line_utf16 = 0;
+    for ch in body.chars() {
+        if ch == '\n' || line_utf16 >= MAX_LINE_UTF16 {
+            html.push_str("</code>\n<code>");
+            line_utf16 = 0;
+        }
+        if ch != '\n' {
+            let mut buf = [0; 4];
+            let escaped = escape_html(ch.encode_utf8(&mut buf));
+            line_utf16 += escaped.encode_utf16().count();
+            html.push_str(&escaped);
+        }
+    }
+    html.push_str("</code>");
+    html
 }
 
 pub async fn random_material(pool: &PgPool) -> AppResult<Option<String>> {
@@ -217,6 +235,23 @@ pub async fn announce_new(bot: &AppBot, state: &AppState) -> AppResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bot::telegram::format_telegram_html_chunks;
+
+    #[test]
+    fn long_materials_keep_code_tags_balanced_in_every_message() {
+        let body = format!("example.com\n{}", "\"ы<".repeat(3000));
+        let html = format_material(&(7, body));
+        assert!(html.starts_with("<b>№ 7</b>\n<code>example.com</code>\n<code>&quot;ы&lt;"));
+        let chunks = format_telegram_html_chunks(&html, 4096);
+        assert!(chunks.len() > 1);
+        for chunk in chunks {
+            assert!(chunk.encode_utf16().count() <= 4096);
+            assert_eq!(
+                chunk.matches("<code>").count(),
+                chunk.matches("</code>").count()
+            );
+        }
+    }
 
     #[test]
     fn parses_feed_items_and_skips_malformed_ones() {

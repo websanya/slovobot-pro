@@ -1135,7 +1135,7 @@ async fn achtung_shows_materials_and_posts_new_ones_to_subscribed_groups() {
         .await
         .unwrap();
     ctx.send(message(OTHER_GROUP, 1, ADMIN, "/achtung")).await;
-    assert_eq!(text(&ctx), "<b>№ 1</b>\nАльбом &lt;А&gt;");
+    assert_eq!(text(&ctx), "<b>№ 1</b>\n<code>Альбом &lt;А&gt;</code>");
     ctx.send(message(GROUP, 2, ADMIN, "/achtung on")).await;
     assert!(text(&ctx).contains("будут приходить"));
     announce_new(&ctx.bot, &ctx.state).await.unwrap();
@@ -1151,7 +1151,9 @@ async fn achtung_shows_materials_and_posts_new_ones_to_subscribed_groups() {
     announce_new(&ctx.bot, &ctx.state).await.unwrap();
     let post = only_request(&ctx.mock, "sendMessage");
     assert_eq!(post.fields["chat_id"].as_i64(), Some(GROUP));
-    assert!(text(&ctx).ends_with("<b>№ 2</b>\nКнига\n\n<b>№ 3</b>\nСайт"));
+    assert!(
+        text(&ctx).ends_with("<b>№ 2</b>\n<code>Книга</code>\n\n<b>№ 3</b>\n<code>Сайт</code>")
+    );
     announce_new(&ctx.bot, &ctx.state).await.unwrap();
     assert!(ctx.mock.take_requests().is_empty(), "posted only once");
 
@@ -1190,5 +1192,5 @@ async fn achtung_shows_materials_and_posts_new_ones_to_subscribed_groups() {
     announce_new(&ctx.bot, &ctx.state).await.unwrap();
     let post = only_request(&ctx.mock, "sendMessage");
     assert_eq!(post.fields["chat_id"].as_i64(), Some(NEW_GROUP));
-    assert!(text(&ctx).ends_with("<b>№ 4</b>\nЛистовка"));
+    assert!(text(&ctx).ends_with("<b>№ 4</b>\n<code>Листовка</code>"));
 }
