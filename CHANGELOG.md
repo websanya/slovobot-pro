@@ -2,6 +2,20 @@
 
 Изменения разложены по версиям. Формат опирается на [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), номера версий следуют [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [1.15.1] - 2026-12-29
+
+### Для пользователей
+
+- В меню поддержки доступны суммы 10 и 25 Stars наряду с 50, 100 и 250 Stars. Звезды поступают на баланс бота.
+
+### For users
+
+- The support menu adds 10 and 25 Stars alongside 50, 100 and 250 Stars. Stars are credited to the bot balance.
+
+### Технические изменения
+
+- Миграция `0038_star_tip_amounts.sql` расширяет допустимые суммы без изменения существующих чеков.
+
 ## [1.15.0] - 2026-12-29
 
 ### Для пользователей

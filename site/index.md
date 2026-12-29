@@ -215,7 +215,7 @@ The original idea of Slovobot and most of its mechanics belong to [Konstantin (L
 
 Contributors on GitHub include [imorte](https://github.com/imorte), [Konstantin (LuckyCoders, DevStorm)](https://github.com/LuckyCoders), [Dmitrii Kopenkin](https://github.com/kopenkinda), and [EdemBey](https://github.com/EdemBey).
 
-Every module stays free and open. Operators can enable optional one-time Telegram Stars tips in private chat. The Mini App stats card links to that chat. Check `/changelog` for releases.
+Every module stays free and open. Operators can enable optional one-time Telegram Stars tips in private chat. Stars are credited to the bot balance. The Mini App stats card links to that chat. Check `/changelog` for releases.
 
 ## Frequently asked questions
 
