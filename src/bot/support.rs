@@ -340,6 +340,43 @@ pub async fn reconcile_page(bot: &AppBot, state: &AppState, offset: u32) -> AppR
     })
 }
 
+async fn deliver_tip_alert(bot: &AppBot, state: &AppState, owner: i64) -> AppResult<bool> {
+    let pool = state.db.pool();
+    let bot_id = state.bot_user_id;
+    let Some((id, amount, lease, refunded)) = db::claim_tip_alert(pool, bot_id).await? else {
+        return Ok(false);
+    };
+    let status = if refunded {
+        " · уже возвращены"
+    } else {
+        ""
+    };
+    let text = format!("Словобот получил чаевые · {amount} ⭐{status}\nЧек №{id}");
+    bot.send_message(ChatId(owner), text).await?;
+    db::finish_tip_alert(pool, bot_id, id, lease).await
+}
+
+pub async fn notify_tips(bot: AppBot, state: AppState) {
+    let Some(owner) = state.cfg.telegram.owner_user_id.filter(|id| *id > 0) else {
+        return;
+    };
+    while !state.shutdown.is_cancelled() {
+        let attempt = deliver_tip_alert(&bot, &state, owner);
+        let delay = match timeout(Duration::from_secs(20), attempt).await {
+            Ok(Ok(true)) => 1,
+            Ok(Ok(false)) => 5,
+            _ => {
+                tracing::warn!("Owner tip alert failed, retrying after lease expiry");
+                60
+            }
+        };
+        tokio::select! {
+            _ = state.shutdown.cancelled() => return,
+            _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+        }
+    }
+}
+
 pub async fn reconcile_payments(bot: AppBot, state: AppState) {
     let mut offset = 0;
     loop {

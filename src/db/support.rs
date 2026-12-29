@@ -83,6 +83,7 @@ pub async fn mark_paid(
     let id = sqlx::query_scalar(
         "UPDATE support_star_tips
         SET telegram_payment_charge_id = $5, paid_at = COALESCE(paid_at, $6),
+            owner_alert_after = CASE WHEN paid_at IS NULL THEN now() ELSE owner_alert_after END,
             receipt_claimed_at = CASE WHEN $7 THEN now() END
         WHERE bot_id = $1 AND user_id = $2 AND amount = $3 AND payload = $4
           AND checkout_query_id IS NOT NULL AND refunded_at IS NULL AND refund_reserved_at IS NULL
@@ -107,6 +108,54 @@ pub async fn mark_paid(
         }
     }
     Ok(id)
+}
+
+/// Lease one due alert for this bot. A failed delivery becomes eligible again.
+pub async fn claim_tip_alert(
+    pool: &PgPool,
+    bot_id: i64,
+) -> AppResult<Option<(i64, i32, chrono::DateTime<chrono::Utc>, bool)>> {
+    let tip = sqlx::query_as(
+        "UPDATE support_star_tips
+         SET owner_alert_after = now() + interval '90 seconds'
+         WHERE id = (
+             SELECT id FROM support_star_tips
+             WHERE bot_id = $1
+               AND owner_alert_after IS NOT NULL
+               AND owner_alert_after <= now()
+               AND paid_at IS NOT NULL
+             ORDER BY owner_alert_after, id
+             LIMIT 1 FOR UPDATE SKIP LOCKED
+         )
+         RETURNING id, amount, owner_alert_after, refunded_at IS NOT NULL",
+    )
+    .bind(bot_id)
+    .fetch_optional(pool)
+    .await?;
+    Ok(tip)
+}
+
+/// Acknowledges a tip alert. Guarded by the lease value returned from
+/// `claim_tip_alert`: a stale ack (lease already replaced after expiry)
+/// is a no-op and reports false.
+pub async fn finish_tip_alert(
+    pool: &PgPool,
+    bot_id: i64,
+    id: i64,
+    lease: chrono::DateTime<chrono::Utc>,
+) -> AppResult<bool> {
+    let done = sqlx::query(
+        "UPDATE support_star_tips
+         SET owner_alert_after = NULL
+         WHERE bot_id = $1 AND id = $2 AND owner_alert_after = $3",
+    )
+    .bind(bot_id)
+    .bind(id)
+    .bind(lease)
+    .execute(pool)
+    .await?
+    .rows_affected();
+    Ok(done == 1)
 }
 
 pub async fn recent_receipts(

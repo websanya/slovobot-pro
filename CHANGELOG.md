@@ -2,6 +2,21 @@
 
 Изменения разложены по версиям. Формат опирается на [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), номера версий следуют [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [1.15.2] - 2026-12-29
+
+### Для пользователей
+
+- Словобот сообщает владельцу о новых чаевых в личке. В сообщении есть сумма и номер чека. Бот отмечает возврат, если уже успел его учесть. Данных плательщика в сообщении нет.
+
+### For users
+
+- Slovobot sends the bot owner a private message with the tip amount and receipt number. The message includes any refund already recorded by the bot and omits payer details.
+
+### Changed
+
+- Migration 0039 keeps pending alerts across restarts. Payments already recorded before the upgrade stay silent.
+- Tips recovered from Telegram history use the same notification as live payments. A retry can repeat an alert if Telegram accepted the message but the bot could not save the confirmation.
+
 ## [1.15.1] - 2026-12-29
 
 ### Для пользователей

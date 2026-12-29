@@ -43,6 +43,36 @@ fn payment(payload: &str, charge: &str, kind: &str) -> Value {
     m
 }
 
+async fn expect_tip_alert(ctx: &TestContext, payload: &str, amount: i32, status: &str) {
+    use slovobot_pro::bot::support::notify_tips;
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    ctx.mock.take_requests();
+    let mut state = ctx.state.clone();
+    state.shutdown = ctx.state.shutdown.child_token();
+    let shutdown = state.shutdown.clone();
+    let worker = tokio::spawn(notify_tips(ctx.bot.clone(), state));
+    let id: i64 = timeout(Duration::from_secs(8), async {
+        loop {
+            let delivered = sqlx::query_scalar("SELECT id FROM support_star_tips WHERE payload=$1 AND owner_alert_after IS NULL AND paid_at IS NOT NULL")
+                .bind(payload).fetch_optional(ctx.pool()).await.unwrap();
+            if let Some(id) = delivered {
+                break id;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    shutdown.cancel();
+    worker.await.unwrap();
+    let alert = only_request(&ctx.mock, "sendMessage").fields;
+    assert_eq!(alert["chat_id"], OWNER);
+    assert_eq!(
+        alert["text"],
+        format!("Словобот получил чаевые · {amount} ⭐{status}\nЧек №{id}")
+    );
+}
+
 async fn invoice(ctx: &TestContext) -> String {
     ctx.mock.take_requests();
     ctx.callback("good", USER, "tip:50", message(USER, 5, BOT_ID, "panel"))
@@ -170,6 +200,37 @@ async fn support_is_private_and_refunds_only_the_selected_charge_once() {
         .await
         .unwrap();
         assert!(paid);
+        if amount == 10 {
+            use slovobot_pro::bot::support::notify_tips;
+            use slovobot_pro::db::support::{claim_tip_alert, finish_tip_alert};
+            let mut state = ctx.state.clone();
+            Arc::make_mut(&mut state.cfg).telegram.owner_user_id = Some(GROUP);
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                notify_tips(ctx.bot.clone(), state),
+            )
+            .await
+            .unwrap();
+            assert!(
+                claim_tip_alert(ctx.pool(), BOT_ID + 1)
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            let (id, _, lease, _) = claim_tip_alert(ctx.pool(), BOT_ID).await.unwrap().unwrap();
+            assert!(claim_tip_alert(ctx.pool(), BOT_ID).await.unwrap().is_none());
+            sqlx::query("UPDATE support_star_tips SET owner_alert_after=now() WHERE id=$1")
+                .bind(id)
+                .execute(ctx.pool())
+                .await
+                .unwrap();
+            assert!(
+                !finish_tip_alert(ctx.pool(), BOT_ID, id, lease)
+                    .await
+                    .unwrap()
+            );
+        }
+        expect_tip_alert(&ctx, payload, amount as i32, "").await;
     }
     ctx.mock.take_requests();
 
@@ -297,6 +358,8 @@ async fn support_is_private_and_refunds_only_the_selected_charge_once() {
     assert!(!refunded().await.unwrap());
     ctx.send(payment(&second, "two", "refunded_payment")).await;
     assert!(refunded().await.unwrap());
+    expect_tip_alert(&ctx, &second, 50, " · уже возвращены").await;
+    expect_tip_alert(&ctx, &p, 50, " · уже возвращены").await;
     set_tips(&mut ctx, true);
     let lost = invoice(&ctx).await;
     assert!(checkout(&ctx, "lost", USER, "XTR", 50, &lost).await);
@@ -320,6 +383,7 @@ async fn support_is_private_and_refunds_only_the_selected_charge_once() {
     let recovered: (String, bool) = sqlx::query_as("SELECT telegram_payment_charge_id, refunded_at IS NOT NULL FROM support_star_tips WHERE payload=$1")
         .bind(&lost).fetch_one(ctx.pool()).await.unwrap();
     assert_eq!(recovered, ("recovered".into(), false));
+    expect_tip_alert(&ctx, &lost, 50, "").await;
     ctx.mock.take_requests();
     ctx.send(payment(&lost, "wrong", "successful_payment"))
         .await;
@@ -328,6 +392,12 @@ async fn support_is_private_and_refunds_only_the_selected_charge_once() {
         ctx.send(payment(&lost, "recovered", "successful_payment"))
             .await;
     }
+    assert!(
+        slovobot_pro::db::support::claim_tip_alert(ctx.pool(), BOT_ID)
+            .await
+            .unwrap()
+            .is_none()
+    );
     let receipt = only_request(&ctx.mock, "sendMessage");
     assert!(receipt.fields["text"].as_str().unwrap().contains("Чек №"));
     ctx.mock.set_response(
@@ -375,8 +445,12 @@ async fn migration_preserves_existing_receipts_and_expands_amounts() {
         .execute(&mut *tx)
         .await
         .unwrap();
+    sqlx::raw_sql(include_str!("../../migrations/0039_tip_alerts.sql"))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
     let old: Vec<i32> = sqlx::query_scalar(
-        "SELECT amount FROM support_star_tips WHERE paid_at IS NOT NULL ORDER BY amount",
+        "SELECT amount FROM support_star_tips WHERE paid_at IS NOT NULL AND owner_alert_after IS NULL ORDER BY amount",
     )
     .fetch_all(&mut *tx)
     .await

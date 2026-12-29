@@ -767,6 +767,10 @@ async fn async_main(action: CliAction) -> Result<()> {
         bot.clone(),
         state.clone(),
     ));
+    tasks.spawn(slovobot_pro::bot::support::notify_tips(
+        bot.clone(),
+        state.clone(),
+    ));
     let bot_for_shutdown = bot.clone();
     let state_for_shutdown = state.clone();
     {
