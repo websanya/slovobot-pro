@@ -133,7 +133,7 @@ pub async fn handle_message(bot: &AppBot, msg: &Message, state: &AppState) -> Ap
                 amount,
                 &payment.invoice_payload,
                 &payment.telegram_payment_charge_id.0,
-                msg.date,
+                db::PaymentEvent::Message(msg.date),
             )
             .await?
         {
@@ -148,7 +148,7 @@ pub async fn handle_message(bot: &AppBot, msg: &Message, state: &AppState) -> Ap
         return Ok(false);
     };
     match (cmd, arg) {
-        ("start", "support") | ("donate", "") => {
+        ("start", "support") | ("donate", _) => {
             if state.cfg.telegram.stars_tips_enabled {
                 send_tip_menu(bot, chat).await?;
             } else {
@@ -320,7 +320,16 @@ pub async fn reconcile_page(bot: &AppBot, state: &AppState, offset: u32) -> AppR
             else {
                 continue;
             };
-            db::mark_paid(pool, bot_id, user, amount, payload, charge, date).await?;
+            db::mark_paid(
+                pool,
+                bot_id,
+                user,
+                amount,
+                payload,
+                charge,
+                db::PaymentEvent::History(date),
+            )
+            .await?;
         }
     }
     Ok(if history.transactions.len() == 100 {

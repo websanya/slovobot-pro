@@ -268,6 +268,16 @@ async fn support_is_private_and_refunds_only_the_selected_charge_once() {
     let recovered: (String, bool) = sqlx::query_as("SELECT telegram_payment_charge_id, refunded_at IS NOT NULL FROM support_star_tips WHERE payload=$1")
         .bind(&lost).fetch_one(ctx.pool()).await.unwrap();
     assert_eq!(recovered, ("recovered".into(), false));
+    ctx.mock.take_requests();
+    ctx.send(payment(&lost, "wrong", "successful_payment"))
+        .await;
+    assert!(ctx.mock.requests("sendMessage").is_empty());
+    for _ in 0..2 {
+        ctx.send(payment(&lost, "recovered", "successful_payment"))
+            .await;
+    }
+    let receipt = only_request(&ctx.mock, "sendMessage");
+    assert!(receipt.fields["text"].as_str().unwrap().contains("Чек №"));
     ctx.mock.set_response(
         "getStarTransactions",
         json!({"transactions":[

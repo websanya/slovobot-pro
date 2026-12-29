@@ -1282,18 +1282,23 @@ fn telegram_updates(inline_feedback: bool) -> Vec<&'static str> {
 // Telegram remembers the previous webhook filter. Seed polling without an
 // offset so the first update stays pending. Typed AllowedUpdate lacks guest_message.
 async fn prepare_stars_polling(bot: &AppBot, inline_feedback: bool) -> Result<()> {
-    bot.inner()
-        .raw()
-        .call::<_, Vec<serde::de::IgnoredAny>>(
-            "getUpdates",
-            &serde_json::json!({
-                "limit": 1, "timeout": 0, "allowed_updates": telegram_updates(inline_feedback)
-            }),
-            Duration::from_secs(15),
-        )
-        .await
-        .map_err(|error| error.request_error)
-        .context("could not configure Stars polling")?;
+    let request = serde_json::json!({
+        "limit": 1, "timeout": 0, "allowed_updates": telegram_updates(inline_feedback)
+    });
+    for attempt in 0..3 {
+        match bot
+            .inner()
+            .raw()
+            .call::<_, Vec<serde::de::IgnoredAny>>("getUpdates", &request, Duration::from_secs(10))
+            .await
+        {
+            Ok(_) => return Ok(()),
+            Err(err) if attempt == 2 => {
+                return Err(err.request_error).context("could not configure Stars polling");
+            }
+            Err(_) => tokio::time::sleep(Duration::from_secs(1 << attempt)).await,
+        }
+    }
     Ok(())
 }
 
@@ -1351,6 +1356,22 @@ mod cli_tests {
 
     fn os(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn stars_and_guest_updates_share_the_webhook_and_polling_filter() {
+        for feedback in [false, true] {
+            let updates = telegram_updates(feedback);
+            for name in [
+                "pre_checkout_query",
+                "message",
+                "guest_message",
+                "message_reaction",
+            ] {
+                assert!(updates.contains(&name));
+            }
+            assert_eq!(updates.contains(&"chosen_inline_result"), feedback);
+        }
     }
 
     #[test]
