@@ -11,7 +11,7 @@
   <a href="https://github.com/websanya/slovobot-pro/actions/workflows/ci.yml"><img src="https://github.com/websanya/slovobot-pro/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
   <a href="https://github.com/websanya/slovobot-pro/actions/workflows/security.yml"><img src="https://github.com/websanya/slovobot-pro/actions/workflows/security.yml/badge.svg?branch=main" alt="Security"></a>
   <a href="https://github.com/websanya/slovobot-pro/releases/latest"><img src="https://img.shields.io/github/v/release/websanya/slovobot-pro" alt="Release"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/websanya/slovobot-pro" alt="License"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green" alt="License: MIT"></a>
 </p>
 
 <p align="center">
@@ -71,6 +71,8 @@
 - Админ-раздел охватывает права бота, модули, автоочистку и приватность, игры дня, оформление цитат, свои слова и эмодзи репутации, словари сленга и токсика и очистку архива с подтверждением. Права администратора проверяются заново при каждом изменении.
 - Приватные ответы в группах используют Bot API 10.2 ephemeral-сообщения (с безопасным фолбэком) и одноразовую кнопку «Поделиться в чат».
 - `/quiz_off` включает или отключает личный opt-out (цитаты участника перестают попадать в игру «Угадай цитату»).
+
+[Поддержать Словобота на Boosty](https://boosty.to/websanya). Подписка помогает оплачивать API для вечерних сводок.
 
 ## Быстрый старт (Docker Compose + PostgreSQL 19)
 
