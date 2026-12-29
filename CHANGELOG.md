@@ -2,6 +2,24 @@
 
 Изменения разложены по версиям. Формат опирается на [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), номера версий следуют [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [1.15.0] - 2026-12-29
+
+### Для пользователей
+
+- В личке и под карточкой статистики Mini App можно поддержать Словобота звездами. Все функции бота остаются бесплатными.
+- Условия оплаты и помощь с чеками доступны в личке даже после отключения новых платежей.
+
+### For users
+
+- Optional, one-time Telegram Stars tips are available in the private menu and from the Mini App stats card. All bot features remain free.
+- Payment terms and receipt support remain available after new tips are disabled.
+
+### Технические изменения
+
+- [#82](https://github.com/websanya/slovobot-pro/pull/82) добавил добровольные чаевые 50, 100 и 250 Stars, выключенные по умолчанию. Для включения нужны `STARS_TIPS_ENABLED=true`, положительный `BOT_OWNER_USER_ID` и `STARS_SUPPORT_USERNAME` без `@`.
+- Миграция `0037_star_tips.sql` хранит чеки отдельно от архива текстов. Команда `/forget_me` их не удаляет. Сверка истории Stars восстанавливает пропущенные оплаты и возвраты, а `/refund` доступен владельцу после отключения новых счетов.
+- В Compose передаются настройки доверенных чатов inline-публикации и кеша проверки администраторов.
+
 ## [1.14.1] - 2026-12-27
 
 ### Для пользователей
