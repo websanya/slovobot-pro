@@ -10,6 +10,7 @@ pub mod profanity;
 pub mod quotes;
 pub mod rep;
 pub mod stats;
+pub mod support;
 pub mod toxic;
 
 use std::str::FromStr;

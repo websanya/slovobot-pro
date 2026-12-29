@@ -2012,7 +2012,7 @@ pub(super) fn send_private_help(bot: &AppBot, state: &AppState, msg: &Message) {
         msg.thread_id,
         Some(msg.id),
         state.cfg.messages.private_help.as_str(),
-        modules::private_help_keyboard(&state.bot_username),
+        modules::private_help_keyboard(&state.bot_username, state.cfg.telegram.stars_tips_enabled),
     );
 }
 

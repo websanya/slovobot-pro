@@ -19,6 +19,7 @@ pub mod quote_handler;
 pub mod releases;
 pub mod schedulers;
 pub mod services;
+pub mod support;
 #[cfg(feature = "challenges")]
 pub mod taboo;
 #[cfg(feature = "reputation")]

@@ -20,6 +20,7 @@ const state = {
   archiveTexts: true,
   profanityFilter: false,
   optedOut: false,
+  supportUrl: null,
   dailyBannerDismissed: false,
   modules: {
     stats: true,
@@ -175,6 +176,7 @@ async function bootstrap(startappOverride = null) {
     state.archiveTexts = Boolean(data.archive_texts);
     state.profanityFilter = Boolean(data.quiz_profanity_filter);
     state.optedOut = Boolean(data.quiz_opted_out);
+    state.supportUrl = /^https:\/\/t\.me\/[a-zA-Z0-9_]+\?start=support$/.test(data.support_url) ? data.support_url : null;
     if (data.modules) state.modules = data.modules;
 
     if (data.tab === 'stats') state.activeTab = 'stats';
@@ -863,6 +865,22 @@ async function renderStatsTab() {
       const ph = el('div', { class: 'muted', text: 'Собираем PNG-карточку...' });
       const img = el('img', { class: 'quote-img hidden', alt: 'Личная карточка' });
       meCard.appendChild(el('div', { class: 'quote-img-wrap' }, [ph, img]));
+      const supportUrl = state.supportUrl;
+      if (supportUrl) {
+        img.addEventListener('load', () => {
+          meCard.appendChild(
+            el('button', {
+              class: 'btn secondary support',
+              type: 'button',
+              text: '❤️ Поддержать Словобота',
+              onClick: () => {
+                if (tg?.openTelegramLink) tg.openTelegramLink(supportUrl);
+                else window.open(supportUrl, '_blank', 'noopener,noreferrer');
+              },
+            })
+          );
+        }, { once: true });
+      }
       loadAuthImage(me.card_url, img, ph);
       meCard.appendChild(
         el('button', {

@@ -16,6 +16,8 @@ token = "<telegram-bot-token>"
 # webhook_secret = "change-me"
 # Optional: fallback Telegram user ID owning created sticker packs (used only for chat admins or owner)
 # owner_user_id = 0
+stars_tips_enabled = false
+# stars_support_username = "support_contact"
 # Remove unengaged GIFs after a batch. 0 disables cleanup, 60 waits one minute.
 # The bot needs administrator status to receive reaction updates.
 gif_batch_cleanup_secs = 0

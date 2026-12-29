@@ -225,6 +225,7 @@ html, body {
   color: var(--text);
   border: 1px solid var(--border);
 }
+.btn.support { margin-top: 8px; }
 .btn-row {
   display: grid;
   grid-template-columns: 1fr 1fr;

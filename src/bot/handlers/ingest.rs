@@ -139,6 +139,15 @@ async fn process_message(
     state: &AppState,
     received_at: Instant,
 ) -> AppResult<()> {
+    // Keep payment receipts and private refund commands out of the archive.
+    if msg.chat.is_private()
+        && (crate::bot::support::handle_message(bot, msg, state).await?
+            || msg.text().or_else(|| msg.caption()).is_some_and(|text| {
+                crate::bot::support::payment_command(text, &state.bot_username)
+            }))
+    {
+        return Ok(());
+    }
     // 0. Handle Telegram group -> supergroup chat_id migration BEFORE ingesting the message!
     if let Some(new_chat_id) = msg.migrate_to_chat_id() {
         handle_chat_migration(state, msg.chat.id.0, new_chat_id.0).await?;
@@ -956,6 +965,12 @@ fn is_slash_command(msg: &Message, text: &str) -> bool {
 
 async fn process_edited_message(bot: &AppBot, msg: &Message, state: &AppState) -> AppResult<()> {
     let text_opt = msg.text().or_else(|| msg.caption());
+    if msg.chat.is_private()
+        && text_opt
+            .is_some_and(|text| crate::bot::support::payment_command(text, &state.bot_username))
+    {
+        return Ok(());
+    }
     let entities = extract_quote_entities(msg);
     let edited_at = msg.edit_date().copied().unwrap_or_else(Utc::now);
 

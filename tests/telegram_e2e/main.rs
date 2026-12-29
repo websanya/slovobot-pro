@@ -382,6 +382,7 @@ mod miniapp_summary;
 mod quotes_packs;
 mod reputation_challenges;
 mod stats_daily;
+mod support;
 mod ux_wave2;
 
 pub(crate) use admin_privacy::{album_photo, cleanup_ttl, is_webp, sent_quote_sticker};
