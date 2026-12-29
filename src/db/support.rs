@@ -62,10 +62,11 @@ pub async fn mark_paid(
     amount: i32,
     payload: &str,
     charge_id: &str,
+    paid_at: chrono::DateTime<chrono::Utc>,
 ) -> AppResult<Option<i64>> {
     Ok(sqlx::query_scalar(
         "UPDATE support_star_tips
-        SET telegram_payment_charge_id = $5, paid_at = now()
+        SET telegram_payment_charge_id = $5, paid_at = $6
         WHERE bot_id = $1 AND user_id = $2 AND amount = $3 AND payload = $4
           AND checkout_query_id IS NOT NULL AND paid_at IS NULL
         RETURNING id",
@@ -75,6 +76,7 @@ pub async fn mark_paid(
     .bind(amount)
     .bind(payload)
     .bind(charge_id)
+    .bind(paid_at)
     .fetch_optional(pool)
     .await?)
 }
@@ -130,4 +132,29 @@ pub async fn mark_refunded(
     .execute(pool)
     .await?;
     Ok(())
+}
+
+pub async fn needs_reconciliation(pool: &PgPool, bot_id: i64) -> AppResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM support_star_tips
+        WHERE bot_id = $1 AND checkout_query_id IS NOT NULL AND refunded_at IS NULL)",
+    )
+    .bind(bot_id)
+    .fetch_one(pool)
+    .await?)
+}
+
+pub async fn refund_preview(
+    pool: &PgPool,
+    bot_id: i64,
+    id: i64,
+) -> AppResult<Option<(i64, i32, chrono::DateTime<chrono::Utc>)>> {
+    Ok(sqlx::query_as(
+        "SELECT user_id, amount, paid_at FROM support_star_tips
+        WHERE bot_id = $1 AND id = $2 AND paid_at IS NOT NULL AND refunded_at IS NULL",
+    )
+    .bind(bot_id)
+    .bind(id)
+    .fetch_optional(pool)
+    .await?)
 }

@@ -763,6 +763,10 @@ async fn async_main(action: CliAction) -> Result<()> {
                 ))
             }),
     };
+    tasks.spawn(slovobot_pro::bot::support::reconcile_payments(
+        bot.clone(),
+        state.clone(),
+    ));
     let bot_for_shutdown = bot.clone();
     let state_for_shutdown = state.clone();
     {
@@ -933,20 +937,6 @@ async fn async_main(action: CliAction) -> Result<()> {
     )) = webhook_rx
     {
         let parsed_url = url::Url::parse(&webhook_url).context("invalid TELEGRAM_WEBHOOK_URL")?;
-        let mut allowed_updates = vec![
-            "message",
-            "edited_message",
-            "callback_query",
-            "pre_checkout_query",
-            "inline_query",
-            "my_chat_member",
-            "message_reaction",
-            "message_reaction_count",
-            "guest_message",
-        ];
-        if cfg.telegram.inline_feedback_enabled {
-            allowed_updates.push("chosen_inline_result");
-        }
         bot.inner()
             .raw()
             .call::<_, bool>(
@@ -954,7 +944,7 @@ async fn async_main(action: CliAction) -> Result<()> {
                 &serde_json::json!({
                     "url": parsed_url.as_str(),
                     "secret_token": webhook_secret,
-                    "allowed_updates": allowed_updates,
+                    "allowed_updates": telegram_updates(cfg.telegram.inline_feedback_enabled),
                 }),
                 Duration::from_secs(15),
             )
@@ -1011,6 +1001,9 @@ async fn async_main(action: CliAction) -> Result<()> {
                 warn!(error = %err, "failed to get Telegram webhook info");
             }
         }
+        if cfg.telegram.stars_tips_enabled {
+            prepare_stars_polling(&bot, cfg.telegram.inline_feedback_enabled).await?;
+        }
         let mut listener = TolerantUpdateListener(
             Polling::builder(bot)
                 .timeout(Duration::from_secs(10))
@@ -1064,6 +1057,9 @@ async fn async_main(action: CliAction) -> Result<()> {
                 metrics.record_telegram_error(&err);
                 warn!(error = %err, "failed to get Telegram webhook info");
             }
+        }
+        if cfg.telegram.stars_tips_enabled {
+            prepare_stars_polling(&bot, cfg.telegram.inline_feedback_enabled).await?;
         }
         let mut listener = TolerantUpdateListener(
             Polling::builder(bot)
@@ -1265,6 +1261,42 @@ async fn register_bot_commands(bot: &AppBot, metrics: &Metrics, llm_configured: 
     }
 }
 
+fn telegram_updates(inline_feedback: bool) -> Vec<&'static str> {
+    let mut allowed_updates = vec![
+        "message",
+        "edited_message",
+        "callback_query",
+        "pre_checkout_query",
+        "inline_query",
+        "my_chat_member",
+        "message_reaction",
+        "message_reaction_count",
+        "guest_message",
+    ];
+    if inline_feedback {
+        allowed_updates.push("chosen_inline_result");
+    }
+    allowed_updates
+}
+
+// Telegram remembers the previous webhook filter. Seed polling without an
+// offset so the first update stays pending. Typed AllowedUpdate lacks guest_message.
+async fn prepare_stars_polling(bot: &AppBot, inline_feedback: bool) -> Result<()> {
+    bot.inner()
+        .raw()
+        .call::<_, Vec<serde::de::IgnoredAny>>(
+            "getUpdates",
+            &serde_json::json!({
+                "limit": 1, "timeout": 0, "allowed_updates": telegram_updates(inline_feedback)
+            }),
+            Duration::from_secs(15),
+        )
+        .await
+        .map_err(|error| error.request_error)
+        .context("could not configure Stars polling")?;
+    Ok(())
+}
+
 struct TolerantUpdateListener<L>(L);
 
 impl<'a, L> teloxide::update_listeners::AsUpdateStream<'a> for TolerantUpdateListener<L>
@@ -1293,6 +1325,7 @@ where
 {
     type Err = L::Err;
 
+    // Keep the raw update list, including guest_message, instead of teloxide's typed hint.
     fn stop_token(&mut self) -> teloxide::stop::StopToken {
         self.0.stop_token()
     }

@@ -181,8 +181,57 @@ async fn support_is_private_and_refunds_only_the_selected_charge_once() {
     forwarded["forward_origin"] = json!({"type":"user","date":1767225600,"sender_user":user(USER)});
     ctx.send(forwarded).await;
     assert!(ctx.mock.requests("refundStarPayment").is_empty());
+    ctx.mock.take_requests();
+    ctx.edit(message(OWNER, 34, OWNER, &cmd)).await;
+    let archived: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM messages WHERE chat_id=$1 AND message_id=34)",
+    )
+    .bind(OWNER)
+    .fetch_one(ctx.pool())
+    .await
+    .unwrap();
+    assert!(!archived);
     ctx.send(message(OWNER, 35, OWNER, &cmd)).await;
-    ctx.send(message(OWNER, 36, OWNER, &cmd)).await;
+    let preview = only_request(&ctx.mock, "sendMessage").fields;
+    assert!(
+        preview["text"]
+            .as_str()
+            .unwrap()
+            .contains(&USER.to_string())
+    );
+    assert!(preview["text"].as_str().unwrap().contains("50 ⭐"));
+    let markup = preview["reply_markup"].clone();
+    let data = markup["inline_keyboard"][0][0]["callback_data"]
+        .as_str()
+        .unwrap();
+    ctx.callback(
+        "forged",
+        USER,
+        data,
+        message_with_markup(USER, 36, BOT_ID, "preview", markup.clone()),
+    )
+    .await;
+    ctx.callback(
+        "wrong-panel",
+        OWNER,
+        data,
+        message(OWNER, 36, BOT_ID, "menu"),
+    )
+    .await;
+    assert!(ctx.mock.requests("refundStarPayment").is_empty());
+    ctx.mock.set_response(
+        "editMessageReplyMarkup",
+        message(OWNER, 36, BOT_ID, "preview"),
+    );
+    for click in ["confirm", "duplicate"] {
+        ctx.callback(
+            click,
+            OWNER,
+            data,
+            message_with_markup(OWNER, 36, BOT_ID, "preview", markup.clone()),
+        )
+        .await;
+    }
     let refund = only_request(&ctx.mock, "refundStarPayment").fields;
     assert_eq!(refund["user_id"], USER);
     assert_eq!(refund["telegram_payment_charge_id"], "one");
@@ -196,5 +245,45 @@ async fn support_is_private_and_refunds_only_the_selected_charge_once() {
     assert!(!refunded().await.unwrap());
     ctx.send(payment(&second, "two", "refunded_payment")).await;
     assert!(refunded().await.unwrap());
+    set_tips(&mut ctx, true);
+    let lost = invoice(&ctx).await;
+    assert!(checkout(&ctx, "lost", USER, "XTR", 50, &lost).await);
+    set_tips(&mut ctx, false);
+    let source = json!({"type":"user","user":user(USER),"transaction_type":"invoice_payment","invoice_payload":lost});
+    ctx.mock.set_response(
+        "getStarTransactions",
+        json!({"transactions":[
+            {"id":"bad","amount":100,"date":1767225600,"source":source},
+            {"id":"recovered","amount":50,"date":1767225600,"source":source},
+        ]}),
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            slovobot_pro::bot::support::reconcile_page(&ctx.bot, &ctx.state, 0)
+                .await
+                .unwrap(),
+            0
+        );
+    }
+    let recovered: (String, bool) = sqlx::query_as("SELECT telegram_payment_charge_id, refunded_at IS NOT NULL FROM support_star_tips WHERE payload=$1")
+        .bind(&lost).fetch_one(ctx.pool()).await.unwrap();
+    assert_eq!(recovered, ("recovered".into(), false));
+    ctx.mock.set_response(
+        "getStarTransactions",
+        json!({"transactions":[
+            {"id":"recovered","amount":50,"date":1767225601,"receiver":source}
+        ]}),
+    );
+    slovobot_pro::bot::support::reconcile_page(&ctx.bot, &ctx.state, 0)
+        .await
+        .unwrap();
+    let restored: bool = sqlx::query_scalar(
+        "SELECT refunded_at IS NOT NULL FROM support_star_tips WHERE payload=$1",
+    )
+    .bind(&lost)
+    .fetch_one(ctx.pool())
+    .await
+    .unwrap();
+    assert!(restored);
     ctx.drain().await;
 }
