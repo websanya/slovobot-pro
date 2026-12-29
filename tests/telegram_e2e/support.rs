@@ -117,10 +117,61 @@ async fn support_is_private_and_refunds_only_the_selected_charge_once() {
     );
     ctx.mock.take_requests();
     ctx.send(message(USER, 5, USER, "/start support")).await;
-    let menu = only_request(&ctx.mock, "sendMessage").fields.to_string();
-    for suffix in ["50", "100", "250"] {
-        assert!(menu.contains(&format!("tip:{suffix}")));
+    let menu = only_request(&ctx.mock, "sendMessage").fields;
+    let rows = menu["reply_markup"]["inline_keyboard"].as_array().unwrap();
+    assert_eq!(
+        rows.iter()
+            .map(|row| row.as_array().unwrap().len())
+            .collect::<Vec<_>>(),
+        [3, 2]
+    );
+    let buttons: Vec<_> = rows
+        .iter()
+        .flat_map(|row| row.as_array().unwrap())
+        .map(|button| button["callback_data"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        buttons,
+        ["tip:10", "tip:25", "tip:50", "tip:100", "tip:250"]
+    );
+
+    for amount in [10, 25] {
+        ctx.mock.take_requests();
+        ctx.callback(
+            &format!("new-{amount}"),
+            USER,
+            &format!("tip:{amount}"),
+            message(USER, 5, BOT_ID, "panel"),
+        )
+        .await;
+        let fields = only_request(&ctx.mock, "sendInvoice").fields;
+        assert_eq!(fields["prices"][0]["amount"], amount);
+        let payload = fields["payload"].as_str().unwrap();
+        assert!(
+            checkout(
+                &ctx,
+                &format!("checkout-{amount}"),
+                USER,
+                "XTR",
+                amount,
+                payload
+            )
+            .await
+        );
+        let mut event = payment(payload, &format!("charge-{amount}"), "successful_payment");
+        event["successful_payment"]["total_amount"] = json!(amount);
+        ctx.send(event).await;
+        let paid: bool = sqlx::query_scalar(
+            "SELECT paid_at IS NOT NULL FROM support_star_tips WHERE payload=$1 AND amount=$2",
+        )
+        .bind(payload)
+        .bind(amount as i32)
+        .fetch_one(ctx.pool())
+        .await
+        .unwrap();
+        assert!(paid);
     }
+    ctx.mock.take_requests();
 
     let expired = invoice(&ctx).await;
     sqlx::query("UPDATE support_star_tips SET expires_at = now() WHERE payload = $1")
@@ -134,6 +185,7 @@ async fn support_is_private_and_refunds_only_the_selected_charge_once() {
     assert!(!checkout(&ctx, "off", USER, "XTR", 50, &p).await);
     set_tips(&mut ctx, true);
     assert!(!checkout(&ctx, "bad", USER, "XTR", 100, &p).await);
+    assert!(!checkout(&ctx, "unsupported", USER, "XTR", 40, &p).await);
     assert!(!checkout(&ctx, "bad", OWNER, "XTR", 50, &p).await);
     assert!(!checkout(&ctx, "bad", USER, "USD", 50, &p).await);
     assert!(!checkout(&ctx, "bad", USER, "XTR", 50, "unknown").await);
@@ -296,4 +348,44 @@ async fn support_is_private_and_refunds_only_the_selected_charge_once() {
     .unwrap();
     assert!(restored);
     ctx.drain().await;
+}
+
+#[tokio::test]
+async fn migration_preserves_existing_receipts_and_expands_amounts() {
+    let Ok(url) = std::env::var("DATABASE_URL") else {
+        return;
+    };
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::raw_sql("CREATE SCHEMA slovo_tip_migration_test; SET LOCAL search_path TO slovo_tip_migration_test, pg_catalog")
+        .execute(&mut *tx).await.unwrap();
+    sqlx::raw_sql(include_str!("../../migrations/0037_star_tips.sql"))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    for amount in [50, 100, 250] {
+        sqlx::query("INSERT INTO support_star_tips (bot_id,user_id,amount,payload,checkout_query_id,checkout_approved_at,telegram_payment_charge_id,paid_at,expires_at) VALUES (1,1,$1,$2,$2,now(),$2,now(),now())")
+            .bind(amount).bind(format!("old-{amount}")).execute(&mut *tx).await.unwrap();
+    }
+    sqlx::raw_sql(include_str!("../../migrations/0038_star_tip_amounts.sql"))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let old: Vec<i32> = sqlx::query_scalar(
+        "SELECT amount FROM support_star_tips WHERE paid_at IS NOT NULL ORDER BY amount",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(old, [50, 100, 250]);
+    for amount in [10, 25] {
+        sqlx::query("INSERT INTO support_star_tips (bot_id,user_id,amount,payload,expires_at) VALUES (1,1,$1,$2,now())")
+            .bind(amount).bind(format!("new-{amount}")).execute(&mut *tx).await.unwrap();
+    }
+    assert!(sqlx::query("INSERT INTO support_star_tips (bot_id,user_id,amount,payload,expires_at) VALUES (1,1,40,'invalid',now())").execute(&mut *tx).await.is_err());
+    tx.rollback().await.unwrap();
 }

@@ -10,15 +10,15 @@ use tokio::time::timeout;
 use super::{AppBot, AppState, commands::command_parts};
 use crate::{db::support as db, error::AppResult};
 
-const AMOUNTS: [i32; 3] = [50, 100, 250];
-const TERMS: &str = "Это разовая поддержка оператора Словобота через Telegram Stars. Все функции доступны и без оплаты. Для возврата напишите оператору и укажите номер чека из /paysupport. В чеке сохраняются ID плательщика, сумма и данные операции. Команда /forget_me удаляет тексты из архива, но сохраняет чеки для возвратов.";
+const AMOUNTS: [i32; 5] = [10, 25, 50, 100, 250];
+const TERMS: &str = "Это разовая поддержка Словобота через Telegram Stars. Звезды поступают на баланс бота. Все функции доступны и без оплаты. Для возврата напишите оператору и укажите номер чека из /paysupport. В чеке сохраняются ID плательщика, сумма и данные операции. Команда /forget_me удаляет тексты из архива, но сохраняет чеки для возвратов.";
 
 async fn send_tip_menu(bot: &AppBot, chat: ChatId) -> AppResult<()> {
     let buttons = AMOUNTS.map(|amount| {
         InlineKeyboardButton::callback(format!("{amount} ⭐"), format!("tip:{amount}"))
     });
-    bot.send_message(chat, "Поддержать Словобота\n\nЗвезды получит оператор этого бота. Это разовый платеж без подписки и дополнительных функций. Прочитайте /terms. Нажимая на сумму, вы принимаете эти условия. Оплату нужно отдельно подтвердить в Telegram.\n\nПомощь с оплатой /paysupport")
-        .reply_markup(InlineKeyboardMarkup::new([buttons])).await?;
+    bot.send_message(chat, "Поддержать Словобота\n\nЗвезды поступят на баланс этого бота. Это разовый платеж без подписки и дополнительных функций. Прочитайте /terms. Нажимая на сумму, вы принимаете эти условия. Оплату нужно отдельно подтвердить в Telegram.\n\nПомощь с оплатой /paysupport")
+        .reply_markup(InlineKeyboardMarkup::new(buttons.chunks(3).map(|row| row.to_vec()))).await?;
     Ok(())
 }
 
@@ -222,7 +222,7 @@ pub async fn handle_callback(bot: &AppBot, state: &AppState, q: &CallbackQuery) 
     bot.send_invoice(
         chat,
         "Поддержать Словобота",
-        "Разовый платеж оператору бота. Без подписки и дополнительных функций.",
+        "Звезды поступят на баланс бота. Разовый платеж без подписки и дополнительных функций.",
         payload,
         "XTR",
         [LabeledPrice::new("Поддержка", amount as u32)],

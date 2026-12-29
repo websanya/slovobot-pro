@@ -18,7 +18,7 @@ CARGO_PATH = ROOT / "Cargo.toml"
 CHANGELOG_PATH = ROOT / "CHANGELOG.md"
 MODULES_PATH = SITE_DIR / "modules.json"
 
-VERSION = "1.15.0"
+VERSION = "1.15.1"
 RELEASE_DATE = "2026-12-29"
 PRIVACY_UPDATED = "2026-12-29"
 FIRST_PUBLISHED = "2026-12-06"
@@ -558,7 +558,7 @@ CONTENT = {
             "[EdemBey](https://github.com/EdemBey)."
         ),
         "support_col2_p2": (
-            "Every module stays free and open. Operators can enable optional one-time Telegram Stars tips in private chat. The Mini App stats card links to that chat. Check `/changelog` for releases."
+            "Every module stays free and open. Operators can enable optional one-time Telegram Stars tips in private chat. Stars are credited to the bot balance. The Mini App stats card links to that chat. Check `/changelog` for releases."
         ),
         "faq_h2": "Frequently asked questions",
         "faq": [
@@ -748,7 +748,7 @@ CONTENT = {
             "[EdemBey](https://github.com/EdemBey)."
         ),
         "support_col2_p2": (
-            "Все модули бесплатны и открыты. Оператор может включить добровольные разовые чаевые через Telegram Stars в личке. Кнопка в Mini App ведет туда же. Обновления доступны через `/changelog`."
+            "Все модули бесплатны и открыты. Оператор может включить добровольные разовые чаевые через Telegram Stars в личке. Звезды поступают на баланс бота. Кнопка в Mini App ведет туда же. Обновления доступны через `/changelog`."
         ),
         "faq_h2": "Частые вопросы",
         "faq": [
