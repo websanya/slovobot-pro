@@ -1,0 +1,133 @@
+use sqlx::PgPool;
+
+use crate::error::AppResult;
+
+pub async fn create_invoice(
+    pool: &PgPool,
+    bot_id: i64,
+    user_id: i64,
+    amount: i32,
+) -> AppResult<String> {
+    // Approved invoices can still receive a delayed successful_payment.
+    sqlx::query(
+        "DELETE FROM support_star_tips
+        WHERE bot_id = $1 AND checkout_query_id IS NULL AND expires_at <= now()",
+    )
+    .bind(bot_id)
+    .execute(pool)
+    .await?;
+    let payload = format!("tip:v1:{:032x}", rand::random::<u128>());
+    sqlx::query(
+        "INSERT INTO support_star_tips (bot_id, user_id, amount, payload, expires_at)
+        VALUES ($1, $2, $3, $4, now() + interval '30 minutes')",
+    )
+    .bind(bot_id)
+    .bind(user_id)
+    .bind(amount)
+    .bind(&payload)
+    .execute(pool)
+    .await?;
+    Ok(payload)
+}
+
+pub async fn bind_checkout(
+    pool: &PgPool,
+    bot_id: i64,
+    user_id: i64,
+    amount: i32,
+    payload: &str,
+    query_id: &str,
+) -> AppResult<bool> {
+    let result = sqlx::query(
+        "UPDATE support_star_tips
+        SET checkout_query_id = $5, checkout_approved_at = COALESCE(checkout_approved_at, now())
+        WHERE bot_id = $1 AND user_id = $2 AND amount = $3 AND payload = $4
+          AND (checkout_query_id IS NULL OR checkout_query_id = $5)
+          AND paid_at IS NULL AND expires_at > now()",
+    )
+    .bind(bot_id)
+    .bind(user_id)
+    .bind(amount)
+    .bind(payload)
+    .bind(query_id)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
+pub async fn mark_paid(
+    pool: &PgPool,
+    bot_id: i64,
+    user_id: i64,
+    amount: i32,
+    payload: &str,
+    charge_id: &str,
+) -> AppResult<Option<i64>> {
+    Ok(sqlx::query_scalar(
+        "UPDATE support_star_tips
+        SET telegram_payment_charge_id = $5, paid_at = now()
+        WHERE bot_id = $1 AND user_id = $2 AND amount = $3 AND payload = $4
+          AND checkout_query_id IS NOT NULL AND paid_at IS NULL
+        RETURNING id",
+    )
+    .bind(bot_id)
+    .bind(user_id)
+    .bind(amount)
+    .bind(payload)
+    .bind(charge_id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+pub async fn recent_receipts(
+    pool: &PgPool,
+    bot_id: i64,
+    user_id: i64,
+) -> AppResult<Vec<(i64, i32, bool)>> {
+    Ok(sqlx::query_as(
+        "SELECT id, amount, refunded_at IS NOT NULL FROM support_star_tips
+        WHERE bot_id = $1 AND user_id = $2 AND paid_at IS NOT NULL
+        ORDER BY paid_at DESC LIMIT 5",
+    )
+    .bind(bot_id)
+    .bind(user_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+// Release abandoned reservations after a crash. Telegram refunds the original charge only.
+pub async fn reserve_refund(
+    pool: &PgPool,
+    bot_id: i64,
+    receipt_id: i64,
+) -> AppResult<Option<(i64, String)>> {
+    Ok(sqlx::query_as(
+        "UPDATE support_star_tips SET refund_reserved_at = now()
+        WHERE bot_id = $1 AND id = $2 AND paid_at IS NOT NULL AND refunded_at IS NULL
+          AND (refund_reserved_at IS NULL OR refund_reserved_at < now() - interval '10 minutes')
+        RETURNING user_id, telegram_payment_charge_id",
+    )
+    .bind(bot_id)
+    .bind(receipt_id)
+    .fetch_optional(pool)
+    .await?)
+}
+
+pub async fn mark_refunded(
+    pool: &PgPool,
+    bot_id: i64,
+    user_id: i64,
+    charge_id: &str,
+) -> AppResult<()> {
+    sqlx::query(
+        "UPDATE support_star_tips SET refunded_at = now(), refund_reserved_at = NULL
+        WHERE bot_id = $1 AND user_id = $2 AND telegram_payment_charge_id = $3
+          AND paid_at IS NOT NULL AND refunded_at IS NULL",
+    )
+    .bind(bot_id)
+    .bind(user_id)
+    .bind(charge_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}

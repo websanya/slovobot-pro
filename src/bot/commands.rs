@@ -339,6 +339,15 @@ pub struct ParsedCommand {
 /// Unified command parser supporting ASCII and Cyrillic (/анек, /иа) commands,
 /// plus optional `@bot_username` suffix filtering.
 pub fn parse_command(text: &str, bot_username: &str) -> Option<ParsedCommand> {
+    let (cmd_raw, args) = command_parts(text, bot_username)?;
+    let kind = BotCommand::parse_name(cmd_raw)?;
+    Some(ParsedCommand {
+        kind,
+        args: args.to_owned(),
+    })
+}
+
+pub(crate) fn command_parts<'a>(text: &'a str, bot_username: &str) -> Option<(&'a str, &'a str)> {
     let trimmed = text.trim();
     let without_slash = trimmed.strip_prefix('/')?;
     if without_slash.is_empty() {
@@ -347,7 +356,7 @@ pub fn parse_command(text: &str, bot_username: &str) -> Option<ParsedCommand> {
 
     let mut split = without_slash.splitn(2, char::is_whitespace);
     let head = split.next()?.trim();
-    let args = split.next().unwrap_or("").trim().to_owned();
+    let args = split.next().unwrap_or("").trim();
 
     let (cmd_raw, mention) = match head.split_once('@') {
         Some((c, m)) => (c, Some(m)),
@@ -361,9 +370,7 @@ pub fn parse_command(text: &str, bot_username: &str) -> Option<ParsedCommand> {
         return None;
     }
 
-    let kind = BotCommand::parse_name(cmd_raw)?;
-
-    Some(ParsedCommand { kind, args })
+    Some((cmd_raw, args))
 }
 
 /// 1-release soft deprecation hints for removed v1.4 aliases.

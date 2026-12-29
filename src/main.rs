@@ -880,6 +880,10 @@ async fn async_main(action: CliAction) -> Result<()> {
         .branch(Update::filter_message_reaction_updated().endpoint(handle_message_reaction))
         .branch(Update::filter_my_chat_member().endpoint(handle_my_chat_member))
         .branch(Update::filter_callback_query().endpoint(handle_callback_query))
+        .branch(
+            Update::filter_pre_checkout_query()
+                .endpoint(slovobot_pro::bot::support::handle_pre_checkout),
+        )
         .branch(Update::filter_inline_query().endpoint(handle_inline_query))
         .branch(
             Update::filter_chosen_inline_result()
@@ -933,6 +937,7 @@ async fn async_main(action: CliAction) -> Result<()> {
             "message",
             "edited_message",
             "callback_query",
+            "pre_checkout_query",
             "inline_query",
             "my_chat_member",
             "message_reaction",

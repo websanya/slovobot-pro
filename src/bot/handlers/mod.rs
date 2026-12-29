@@ -99,6 +99,7 @@ pub async fn handle_callback_query(
                 }
                 "fgm" => commands::handle_group_forget_me_callback(&bot, &state, &q).await,
                 "h1" => modules::handle_help_callback(&bot, &state, &q).await,
+                "tip" => crate::bot::support::handle_callback(&bot, &state, &q).await,
                 "hrun" => commands::handle_help_launcher_callback(&bot, &state, &q).await,
                 "sh" => crate::bot::telegram::handle_share_callback(&bot, &state, &q).await,
                 #[cfg(feature = "fun")]

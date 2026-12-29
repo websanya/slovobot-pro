@@ -368,9 +368,9 @@ fn effective_bot_username(bot_username: &str) -> &str {
     }
 }
 
-pub fn private_help_keyboard(bot_username: &str) -> InlineKeyboardMarkup {
+pub fn private_help_keyboard(bot_username: &str, tips_enabled: bool) -> InlineKeyboardMarkup {
     let bot_name = effective_bot_username(bot_username);
-    InlineKeyboardMarkup::new(vec![
+    let mut rows = vec![
         vec![InlineKeyboardButton::url(
             "➕ Добавить в группу",
             format!("https://t.me/{bot_name}?startgroup=landing&admin=delete_messages")
@@ -381,7 +381,14 @@ pub fn private_help_keyboard(bot_username: &str) -> InlineKeyboardMarkup {
             InlineKeyboardButton::callback("⚙️ Настроить группы", "cfg:0:list:0"),
             site_button("🌐 Сайт проекта", ""),
         ],
-    ])
+    ];
+    if tips_enabled {
+        rows.push(vec![InlineKeyboardButton::callback(
+            "❤️ Поддержать Словобота",
+            "tip:menu",
+        )]);
+    }
+    InlineKeyboardMarkup::new(rows)
 }
 
 fn callback_data(chat_id: i64, view: &str, owner_uid: u64) -> String {
@@ -1262,7 +1269,8 @@ mod tests {
             assert_eq!(text.contains("⚠️ Выдайте право"), !is_admin);
             assert_markup(markup);
         }
-        assert_markup(private_help_keyboard(""));
+        assert_markup(private_help_keyboard("", false));
+        assert_markup(private_help_keyboard("", true));
         for text in [
             include_str!("../message_defaults/group_help.html"),
             include_str!("../message_defaults/group_service.html"),

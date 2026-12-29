@@ -114,6 +114,12 @@ pub struct TelegramConfig {
     pub webhook_secret: Option<String>,
     #[serde(default)]
     pub owner_user_id: Option<i64>,
+    /// Voluntary one-time tips in private chats. Disabled on new deployments.
+    #[serde(default)]
+    pub stars_tips_enabled: bool,
+    /// Public contact for payment questions, without the leading @.
+    #[serde(default)]
+    pub stars_support_username: Option<String>,
     #[serde(default)]
     pub gif_batch_cleanup_secs: u64,
     #[serde(default = "default_auto_cleanup_secs")]
@@ -157,6 +163,8 @@ impl Default for TelegramConfig {
             webhook_url: None,
             webhook_secret: None,
             owner_user_id: None,
+            stars_tips_enabled: false,
+            stars_support_username: None,
             gif_batch_cleanup_secs: 0,
             auto_cleanup_secs: default_auto_cleanup_secs(),
             admin_cache_ttl_secs: default_admin_cache_ttl_secs(),
@@ -185,6 +193,7 @@ impl fmt::Debug for TelegramConfig {
                 &self.webhook_secret.as_ref().map(|_| "[REDACTED]"),
             )
             .field("owner_user_id", &self.owner_user_id)
+            .field("stars_tips_enabled", &self.stars_tips_enabled)
             .field("gif_batch_cleanup_secs", &self.gif_batch_cleanup_secs)
             .field("auto_cleanup_secs", &self.auto_cleanup_secs)
             .field("admin_cache_ttl_secs", &self.admin_cache_ttl_secs)
@@ -1176,6 +1185,12 @@ impl AppConfig {
         if let Some(v) = parse_env::<i64>("BOT_OWNER_USER_ID")? {
             self.telegram.owner_user_id = Some(v);
         }
+        if let Some(v) = parse_bool_env("STARS_TIPS_ENABLED")? {
+            self.telegram.stars_tips_enabled = v;
+        }
+        if let Some(v) = non_empty_env("STARS_SUPPORT_USERNAME") {
+            self.telegram.stars_support_username = Some(v);
+        }
         if let Some(v) = parse_bool_env("TELEGRAM_RICH_MESSAGES")? {
             self.telegram.rich_messages = v;
         }
@@ -1344,6 +1359,26 @@ impl AppConfig {
     }
 
     pub fn validate_for_runtime(&self) -> Result<()> {
+        if self.telegram.stars_tips_enabled {
+            anyhow::ensure!(
+                self.telegram.owner_user_id.is_some_and(|id| id > 0),
+                "BOT_OWNER_USER_ID must be positive to handle Stars refunds"
+            );
+            anyhow::ensure!(
+                self.telegram.stars_support_username.is_some(),
+                "STARS_SUPPORT_USERNAME is required when Stars tips are enabled"
+            );
+        }
+        if let Some(contact) = &self.telegram.stars_support_username {
+            anyhow::ensure!(
+                (5..=32).contains(&contact.len())
+                    && contact.as_bytes()[0].is_ascii_alphabetic()
+                    && contact
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_'),
+                "STARS_SUPPORT_USERNAME must be a Telegram username without @"
+            );
+        }
         anyhow::ensure!(
             self.telegram.admin_cache_ttl_secs <= 3600,
             "telegram.admin_cache_ttl_secs must be in 0..=3600, got {}",
@@ -1883,6 +1918,27 @@ mod tests {
             },
         );
         assert!(admin_cd.normalize_and_validate().is_err());
+    }
+
+    #[test]
+    fn stars_tips_require_a_refund_operator_and_a_public_contact() {
+        let mut cfg = AppConfig::default();
+        cfg.telegram.token = "test-token".into();
+        cfg.database.url = "postgres://localhost/test".into();
+        assert!(!cfg.telegram.stars_tips_enabled);
+        cfg.validate_for_runtime().unwrap();
+        cfg.telegram.stars_tips_enabled = true;
+        assert!(cfg.validate_for_runtime().is_err());
+        cfg.telegram.owner_user_id = Some(42);
+        assert!(cfg.validate_for_runtime().is_err());
+        for invalid in ["", "@support", "support/chat", "a\nmessage"] {
+            cfg.telegram.stars_support_username = Some(invalid.into());
+            assert!(cfg.validate_for_runtime().is_err());
+        }
+        cfg.telegram.stars_support_username = Some("support_chat".into());
+        cfg.validate_for_runtime().unwrap();
+        cfg.telegram.owner_user_id = Some(-1);
+        assert!(cfg.validate_for_runtime().is_err());
     }
 
     #[test]

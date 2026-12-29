@@ -342,6 +342,7 @@ async fn bootstrap_handler(
         "chat_title": chat_title,
         "tab": tab,
         "is_admin": access == MemberAccess::Admin,
+        "support_url": rt.state.cfg.telegram.stars_tips_enabled.then(|| format!("https://t.me/{}?start=support", rt.state.bot_username)),
         "archive_texts": archive_texts,
         "quiz_profanity_filter": quiz_profanity_filter,
         "quiz_opted_out": opted_out,

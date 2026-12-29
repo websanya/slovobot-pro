@@ -139,6 +139,10 @@ async fn process_message(
     state: &AppState,
     received_at: Instant,
 ) -> AppResult<()> {
+    // Keep payment receipts and private refund commands out of the archive.
+    if msg.chat.is_private() && crate::bot::support::handle_message(bot, msg, state).await? {
+        return Ok(());
+    }
     // 0. Handle Telegram group -> supergroup chat_id migration BEFORE ingesting the message!
     if let Some(new_chat_id) = msg.migrate_to_chat_id() {
         handle_chat_migration(state, msg.chat.id.0, new_chat_id.0).await?;
