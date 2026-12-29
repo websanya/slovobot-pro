@@ -18,9 +18,9 @@ CARGO_PATH = ROOT / "Cargo.toml"
 CHANGELOG_PATH = ROOT / "CHANGELOG.md"
 MODULES_PATH = SITE_DIR / "modules.json"
 
-VERSION = "1.14.1"
-RELEASE_DATE = "2026-12-27"
-PRIVACY_UPDATED = "2026-12-26"
+VERSION = "1.15.0"
+RELEASE_DATE = "2026-12-29"
+PRIVACY_UPDATED = "2026-12-29"
 FIRST_PUBLISHED = "2026-12-06"
 
 REPO_URL = "https://github.com/websanya/slovobot-pro"
@@ -558,7 +558,7 @@ CONTENT = {
             "[EdemBey](https://github.com/EdemBey)."
         ),
         "support_col2_p2": (
-            "Every module stays free and open. Check the changelog on GitHub or open `/changelog` inside Telegram to follow releases."
+            "Every module stays free and open. Operators can enable optional one-time Telegram Stars tips in private chat. The Mini App stats card links to that chat. Check `/changelog` for releases."
         ),
         "faq_h2": "Frequently asked questions",
         "faq": [
@@ -748,7 +748,7 @@ CONTENT = {
             "[EdemBey](https://github.com/EdemBey)."
         ),
         "support_col2_p2": (
-            "Все модули бесплатны и открыты. За обновлениями удобно следить в релизах на GitHub или командой `/changelog` прямо в чате."
+            "Все модули бесплатны и открыты. Оператор может включить добровольные разовые чаевые через Telegram Stars в личке. Кнопка в Mini App ведет туда же. Обновления доступны через `/changelog`."
         ),
         "faq_h2": "Частые вопросы",
         "faq": [
@@ -821,6 +821,7 @@ PRIVACY_CONTENT = {
                 "2. What the bot stores",
                 [
                     "To compute group statistics, word counts, reputation, daily games, and multi-message `/q` quotes, the bot stores Telegram chat IDs, user IDs, display names/usernames, message metadata, message texts (when archiving is enabled for the group), and Telegram `file_id` references. For chat achievements it stores unlocked achievements, per-chat progress counters, your personal opt-out flag for announcements of your own achievements, and the quote author link in stickerpacks. With text archiving off, new words aren't counted in word statistics.",
+                    "Optional Stars tips create receipts with bot and payer IDs, amount, payment identifiers and payment/refund timestamps. Receipts are stored separately from archived texts for payment support and refunds. `/forget_me` and archive cleanup do not remove them.",
                     "Media files are not bulk-mirrored to disk. Assets for quote stickers are fetched from Telegram on demand and kept only briefly in bounded cache. GIFs shared in groups feed the server-wide GIF pool (`GIF_POOL_SCOPE=global`), while stickers stay scoped per chat.",
                 ],
             ),
@@ -842,7 +843,7 @@ PRIVACY_CONTENT = {
             (
                 "5. Retention, backups, and logs",
                 [
-                    "Data stays in PostgreSQL for the lifetime of the chat unless cleared via `/forget_me`, `/privacy`, or bot removal with auto-cleanup enabled. Encrypted backups exist solely for disaster recovery and rotate out on the host's retention schedule (previously archived texts remain in old snapshots until those snapshots expire).",
+                    "Archived chat data stays in PostgreSQL for the lifetime of the chat unless cleared via `/forget_me`, `/privacy`, or bot removal with auto-cleanup enabled. Stars receipts are retained separately. Encrypted backups exist solely for disaster recovery and rotate out on the host's retention schedule (previously archived texts remain in old snapshots until those snapshots expire).",
                     "Container logs are capped (`10 MB x 3` rotated files) and record structured operational events without secrets or message bodies.",
                 ],
             ),
@@ -880,6 +881,7 @@ PRIVACY_CONTENT = {
                 "2. Какие данные бот хранит",
                 [
                     "Для работы статистики, топа слов, репутации, игр дня и цитат `/q` бот сохраняет идентификаторы чата и пользователей Telegram, отображаемые имена и юзернеймы, метаданные сообщений, тексты сообщений (если в группе включен архив) и идентификаторы `file_id` в Telegram. Для чатовых достижений бот хранит открытые достижения, счетчики прогресса по чату, личный флаг отключения объявлений о своих достижениях и привязку автора цитаты в стикерпаке. При выключенном архиве текстов новые слова не попадают в статистику слов.",
+                    "Для добровольных чаевых Stars сохраняются чеки с ID бота и плательщика, суммой, идентификаторами операций и временем оплаты и возврата. Чеки хранятся отдельно от архива для помощи с платежами и возвратов. `/forget_me` и очистка архива их не удаляют.",
                     "Медиафайлы целиком на диск не скачиваются. Картинки для цитат подтягиваются из Telegram по запросу и лежат только в ограниченном кэше. Гифки из групп пополняют общий серверный пул (`GIF_POOL_SCOPE=global`), а стикеры остаются привязанными к конкретному чату.",
                 ],
             ),
@@ -901,7 +903,7 @@ PRIVACY_CONTENT = {
             (
                 "5. Сроки хранения, бэкапы и логи",
                 [
-                    "Данные хранятся в PostgreSQL, пока чат пользуется ботом или пока их не удалят через `/forget_me`, `/privacy` либо удаление бота с включенной автоочисткой. Шифрованные бэкапы нужны только для восстановления после сбоев и удаляются по ротации хоста (удаленные через `/forget_me` тексты исчезают из старых снимков по мере их истечения).",
+                    "Данные архива хранятся в PostgreSQL, пока чат пользуется ботом или пока их не удалят через `/forget_me`, `/privacy` либо удаление бота с включенной автоочисткой. Чеки Stars хранятся отдельно. Шифрованные бэкапы нужны только для восстановления после сбоев и удаляются по ротации хоста (удаленные через `/forget_me` тексты исчезают из старых снимков по мере их истечения).",
                     "Логи контейнера ограничены по объему (`10 МБ x 3` файла) и содержат только технические события без секретов и текстов переписки.",
                 ],
             ),
@@ -1658,7 +1660,7 @@ Slovobot (`websanya/slovobot-pro`, Telegram handle `@slovobot_pro_bot`) is an in
 - Contact phone numbers and exact GPS coordinates are never stored; `/forget_me` erases a member's archived texts per chat, `/privacy` controls archiving, and `/cleanup` sets the auto-delete timer for noisy bot replies (45 seconds by default).
 - In-chat replies and profanity morphology of the hosted bot are in Russian; no web dashboard, no cross-chat tracking, and no paid tiers.
 - There are 20 chat achievements, visible in `/me` and in the Mini App showcase. Announcement modes are `summary`, `rare`, and `off`.
-- The native Mini App interface includes a quote quiz, stats, Gold Pool quote search, privacy controls, and admin settings.
+- The native Mini App interface includes a quote quiz, stats, Gold Pool quote search, privacy controls, and admin settings. Optional one-time Stars tips open in a private chat and are disabled by default. Receipts persist separately from archived texts.
 
 ## Documentation and pages
 

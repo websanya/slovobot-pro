@@ -17,7 +17,7 @@ async fn send_tip_menu(bot: &AppBot, chat: ChatId) -> AppResult<()> {
     let buttons = AMOUNTS.map(|amount| {
         InlineKeyboardButton::callback(format!("{amount} ⭐"), format!("tip:{amount}"))
     });
-    bot.send_message(chat, "Поддержать Словобота\n\nЗвезды получит оператор этого бота. Это разовый платеж без подписки и дополнительных функций. Выберите сумму и подтвердите оплату в Telegram.\n\n/terms · /paysupport")
+    bot.send_message(chat, "Поддержать Словобота\n\nЗвезды получит оператор этого бота. Это разовый платеж без подписки и дополнительных функций. Прочитайте /terms. Нажимая на сумму, вы принимаете эти условия. Оплату нужно отдельно подтвердить в Telegram.\n\nПомощь с оплатой /paysupport")
         .reply_markup(InlineKeyboardMarkup::new([buttons])).await?;
     Ok(())
 }
@@ -29,6 +29,7 @@ async fn send_paysupport(bot: &AppBot, state: &AppState, chat: ChatId) -> AppRes
         }
         None => "По вопросам возврата обратитесь к оператору бота с номером чека.".to_owned(),
     };
+    text.push_str("\nСлужба поддержки Telegram не обрабатывает запросы по этим платежам.");
     for (id, amount, refunded) in
         db::recent_receipts(state.db.pool(), state.bot_user_id, chat.0).await?
     {

@@ -214,7 +214,7 @@ docker compose up -d --build
 
 В разработке участвовали [imorte](https://github.com/imorte), [Константин (LuckyCoders, DevStorm)](https://github.com/LuckyCoders), [Дмитрий Копенкин](https://github.com/kopenkinda) и [EdemBey](https://github.com/EdemBey).
 
-Все модули бесплатны и открыты. За обновлениями удобно следить в релизах на GitHub или командой `/changelog` прямо в чате.
+Все модули бесплатны и открыты. Оператор может включить добровольные разовые чаевые через Telegram Stars в личке. Кнопка в Mini App ведет туда же. Обновления доступны через `/changelog`.
 
 ## Частые вопросы
 
