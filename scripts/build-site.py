@@ -18,8 +18,8 @@ CARGO_PATH = ROOT / "Cargo.toml"
 CHANGELOG_PATH = ROOT / "CHANGELOG.md"
 MODULES_PATH = SITE_DIR / "modules.json"
 
-VERSION = "1.15.2"
-RELEASE_DATE = "2026-12-29"
+VERSION = "1.16.0"
+RELEASE_DATE = "2026-12-30"
 PRIVACY_UPDATED = "2026-12-29"
 FIRST_PUBLISHED = "2026-12-06"
 
@@ -105,7 +105,9 @@ MODULE_DETAILS = {
                 "Rename a pack with a button and a reply to the bot's message within 300 seconds.",
                 "Supports glass and classic bubbles, Telegram partial quotes in an accent frame, admin badges, and Forum topic pills.",
                 "Renders polls, voice waveforms, video notes, documents, audio tracks, albums, custom emoji, and Twemoji. Shows sticker and GIF previews, available public profile photos when the main avatar is hidden, active Telegram Premium status emoji next to sender names, and color-coded role or member tag badges.",
-                "Switch output with `/q i` (backdrop image), `/q t` (text only), or `/q nr` (no reply header), and check `/qtop` for most-used stickers.",
+                "Switch output with `/q i` (backdrop image), `/q t` (text only), `/q nr` (no reply header), or `/q na` (no avatar column), and check `/qtop` for most-used stickers.",
+                "When a long quote misses the readability threshold, the bot offers a backdrop photo, a series of 2–4 stickers, or cancel instead of shrinking it silently.",
+                "A series of 2–4 stickers votes on one shared panel under the last sticker. Pack saves check free slots against the live sticker set and never split a series across two packs.",
             ],
             "admin_note": "Admins preview and switch styles in private `/settings` (or `/qsettings`) and manage group packs with `/qs`, `/qd`, `/qpos`, and `/qpack`. Resetting the quote style keeps the active pack and scale.",
         },
@@ -223,7 +225,9 @@ MODULE_DETAILS = {
                 "Пак переименовывается по кнопке и ответу на сообщение бота в течение 300 секунд.",
                 "Поддерживает стили glass и classic, частичное цитирование Telegram в акцентной рамке, роли админов и темы форумов.",
                 "Рисует опросы, голосовые с волной, видеокружки, документы, аудио, альбомы, кастомные эмодзи и Twemoji. Показывает превью стикеров и GIF, доступные публичные фото профиля при скрытой аватарке, эмодзи-статусы Telegram Premium рядом с именем и цветные плашки ролей и тегов.",
-                "Флаги `/q i` (фон), `/q t` (только текст) и `/q nr` (без ответа), а `/qtop` показывает топ стикеров и паков по названиям.",
+                "Флаги `/q i` (фон), `/q t` (только текст), `/q nr` (без ответа) и `/q na` (без аватара), а `/qtop` показывает топ стикеров и паков по названиям.",
+                "Когда длинная цитата не проходит порог читаемости, бот предлагает фон-фото, серию из 2–4 стикеров или отмену вместо тихого сжатия.",
+                "Серия из 2–4 стикеров голосуется одной общей панелью под последним стикером. Сохранение в пак проверяет живой список стикеров на свободные слоты и не делит серию между двумя паками.",
             ],
             "admin_note": "Админы меняют стиль с живым превью в `/settings` (или `/qsettings`) и ведут паки через `/qs`, `/qd`, `/qpos` и `/qpack`. Сброс оформления цитат сохраняет активный пак и масштаб.",
         },

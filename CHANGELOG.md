@@ -2,6 +2,37 @@
 
 Изменения разложены по версиям. Формат опирается на [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), номера версий следуют [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [1.16.0] - 2026-12-30
+
+### Для пользователей
+
+- Новый компактный макет цитат по умолчанию (прежний сохранен для голосований до обновления). Шапка плотнее, с мини-плашкой роли и линией перед текстом при переносе на две строки.
+- Флаг /q na скрывает аватар автора в одной цитате. Флаг avatar включает его обратно. Работают комбинации вида /q nrna и /q nrnam.
+- Если цитата не проходит по читаемости, бот предлагает фон-фото, серию из 2–4 стикеров или отмену вместо тихого сжатия. В /qs админ может также выбрать один стикер.
+- Серия из 2–4 стикеров голосуется одной общей панелью под последним стикером и сохраняется в один пак, без деления между томами.
+
+### For users
+
+- Quotes use a new compact layout by default (the previous layout stays for votes opened before the update). The header is tighter, adds a small role badge, and shows a divider line above the text when wrapped.
+- The /q na flag hides the author avatar for a single quote. The avatar flag turns it back on. Combos like /q nrna and /q nrnam work.
+- When a quote misses readability, the bot offers a backdrop photo, 2–4 stickers, or cancel instead of shrinking it silently. In /qs, admins can also force one sticker.
+- A series of 2–4 stickers votes on one shared panel under the last sticker and saves into one pack without splitting across volumes.
+
+### Технические изменения
+
+- [#87](https://github.com/websanya/slovobot-pro/pull/87) закрыл [#86](https://github.com/websanya/slovobot-pro/issues/86). Двухфазный макет цитат (`Compact` по умолчанию, `Wide` и `Baseline` для совместимости), мини-бейдж роли `9.4 pt`, двухстрочный author-заголовок с `flex-wrap`, уточненный ритм строк шапки и волосяная линия-разделитель перед текстом при переносе шапки.
+- Флаг `/q na` (алиасы `noavatar`, `no_avatar`; `avatar` включает обратно) отключает колонку аватара для одной цитаты. Компактные комбинации `nrna`, `nrnam` работают, если `nr` и `na` стоят строго префиксом. Без миграций БД и переключателя в `/qsettings`.
+- Lossless `VP8L` в приоритете даже с фото внутри, жесткий лимит WebP `512 KiB`.
+- Фиксированный набор из 11 шрифтов из `Dockerfile` подключен в CI и в `release.yml` через `FONT_DIR`.
+- Переполнение цитат `WebpSticker` (порог читаемости `9.8 px` при ширине `208 px`) не приводит к тихому сжатию и подмене фото. Для `/q`, `/q N` и пачек пересылок в ЛС бот открывает интерактивный запрос с фоном-фото, серией из `2..=4` стикеров (разбиение по границам графем, безопасно для UTF-16) или отменой с учетом `delete_trigger_commands`. Для админского `/qs` добавлен выбор «серия, один стикер принудительно, фон-фото, отмена».
+- Серия `2..=4` стикеров получает одну общую панель голосования под последним стикером. Сведение паков под `pack_locks` сверяется с живым `getStickerSet`, проверяет остаток свободных слотов до `120` и не делит серию между двумя паками. Откат частичного добавления удаляет строго по снимку `pre_unique_ids` (без позиционного удаления по устаревшим ответам API), при неполном откате claim в БД удерживается и приходит уведомление `/qd`.
+- Открытые пред-релизные голосования цитат совместимы через `layout_v2 = false` (макет `Baseline`).
+- Allowlist OTel span `quote.render` дополнен `quotly.preset`, `quotly.show_avatar` и `quotly.fits_budget` (порог `208 px` на `BackdropPhoto` исключен).
+- Новые SQL-миграции отсутствуют, `0001..0039` без изменений. Чистый откат бинарного образа к `v1.15.2` работает.
+- [#77](https://github.com/websanya/slovobot-pro/pull/77) обновил базовый Rust-образ `df62ac7` -> `d8efef4`.
+- [#78](https://github.com/websanya/slovobot-pro/pull/78) обновил `tokio` `1.54.2` -> `1.55.0`.
+- [#79](https://github.com/websanya/slovobot-pro/pull/79) обновил 5 GitHub Actions.
+
 ## [1.15.2] - 2026-12-29
 
 ### Для пользователей
