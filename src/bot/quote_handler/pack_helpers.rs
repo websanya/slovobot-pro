@@ -3,16 +3,21 @@ use std::time::Instant;
 
 use teloxide::prelude::*;
 use teloxide::types::{InlineKeyboardButton, InlineKeyboardMarkup, ThreadId};
+use tracing::warn;
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::bot::telegram::download_file_bytes;
 use crate::bot::{AppBot, AppState};
 use crate::db::archive;
-use crate::db::quotes::{QuoteSettings, StickerPackRow};
+use crate::db::quotes::{self, QuoteSettings, StickerPackRow};
 use crate::error::AppResult;
 use crate::features::text::escape_html;
+use crate::observability::{StickerPackOp, StickerPackOutcome};
 use crate::render::assets::decode_rgba_bounded_async;
-use crate::render::{QuoteBubbleStyle, QuoteOutputFormat, QuoteRenderJob};
+use crate::render::{
+    QuoteBackdrop, QuoteBubbleInput, QuoteBubbleStyle, QuoteLayoutPreset, QuoteOutputFormat,
+    QuoteRenderJob,
+};
 
 use super::packs::MAX_REGULAR_STICKERS_PER_PACK;
 use super::render::{HydrateOptions, collect_twemoji_texts, hydrate_bubbles, message_to_archived};
@@ -155,6 +160,21 @@ pub(super) async fn resolve_pack_quote_author(
     }
 }
 
+/// Источник данных для стикера цитаты: готовый кадр или переполнение высокой цитаты.
+pub(super) enum PreparedStickerSource {
+    Ready {
+        webp_bytes: Vec<u8>,
+        source_emoji: Option<String>,
+    },
+    QuoteOverflow {
+        squeezed_webp: Vec<u8>,
+        source_emoji: Option<String>,
+        bubbles: Vec<QuoteBubbleInput>,
+        style: QuoteBubbleStyle,
+        backdrop: QuoteBackdrop,
+    },
+}
+
 pub(super) async fn prepare_sticker_source(
     bot: &AppBot,
     state: &AppState,
@@ -162,10 +182,37 @@ pub(super) async fn prepare_sticker_source(
     replied: &Message,
     settings: &QuoteSettings,
 ) -> Result<(Vec<u8>, Option<String>), String> {
+    match prepare_sticker_source_inspected(bot, state, chat_id, replied, settings).await {
+        Ok(PreparedStickerSource::Ready {
+            webp_bytes,
+            source_emoji,
+        }) => Ok((webp_bytes, source_emoji)),
+        Ok(PreparedStickerSource::QuoteOverflow { squeezed_webp, .. }) => Ok((squeezed_webp, None)),
+        Err(err) => Err(err),
+    }
+}
+
+pub(super) async fn prepare_sticker_source_inspected(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: ChatId,
+    replied: &Message,
+    settings: &QuoteSettings,
+) -> Result<PreparedStickerSource, String> {
     let _permit = state
         .renderer
         .try_admit()
         .map_err(|_| super::render::QUOTE_BUSY.to_owned())?;
+    prepare_sticker_source_inspected_with_permit(bot, state, chat_id, replied, settings).await
+}
+
+pub(super) async fn prepare_sticker_source_inspected_with_permit(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: ChatId,
+    replied: &Message,
+    settings: &QuoteSettings,
+) -> Result<PreparedStickerSource, String> {
     if let Some(sticker) = replied.sticker() {
         if sticker.is_animated() || sticker.is_video() {
             return Err(
@@ -186,7 +233,10 @@ pub(super) async fn prepare_sticker_source(
         .map_err(|_| "Не удалось обработать стикер.".to_owned())?
         .map_err(|_| "Не удалось обработать стикер.".to_owned())?
         .0;
-        return Ok((bytes, sticker.emoji.clone()));
+        return Ok(PreparedStickerSource::Ready {
+            webp_bytes: bytes,
+            source_emoji: sticker.emoji.clone(),
+        });
     }
 
     // Direct photo or JPEG/PNG image document without text caption -> save raw 512px sticker (1:1 with @QuotLyBot)
@@ -207,7 +257,10 @@ pub(super) async fn prepare_sticker_source(
             .map_err(|_| "Не удалось подготовить фото для стикерпака.".to_owned())?
             .map_err(|_| "Не удалось подготовить фото для стикерпака.".to_owned())?
             .0;
-            return Ok((bytes, replied.caption().map(str::to_owned)));
+            return Ok(PreparedStickerSource::Ready {
+                webp_bytes: bytes,
+                source_emoji: replied.caption().map(str::to_owned),
+            });
         }
 
         if let Some(doc) = replied.document()
@@ -227,7 +280,10 @@ pub(super) async fn prepare_sticker_source(
             .map_err(|_| "Не удалось подготовить файл для стикерпака.".to_owned())?
             .map_err(|_| "Не удалось подготовить файл для стикерпака.".to_owned())?
             .0;
-            return Ok((bytes, replied.caption().map(str::to_owned)));
+            return Ok(PreparedStickerSource::Ready {
+                webp_bytes: bytes,
+                source_emoji: replied.caption().map(str::to_owned),
+            });
         }
     }
 
@@ -263,6 +319,7 @@ pub(super) async fn prepare_sticker_source(
             show_role_badge: settings.show_role_badge,
             show_topic_badge: settings.show_topic_badge,
             first_quote_override: None,
+            show_avatar: true,
         },
     )
     .await;
@@ -271,10 +328,11 @@ pub(super) async fn prepare_sticker_source(
         .assets
         .prefetch_twemojis_for_texts(twemoji_texts)
         .await;
+    let overflow_bubbles = bubbles.clone();
     let render_started = Instant::now();
-    let rendered = match state
+    let (rendered, inspection) = match state
         .renderer
-        .render(QuoteRenderJob {
+        .render_inspected(QuoteRenderJob {
             messages: bubbles,
             scale: state.cfg.quotes.default_scale.clamp(1.0, 4.0),
             style: QuoteBubbleStyle::from_db(&settings.bubble_style),
@@ -284,6 +342,8 @@ pub(super) async fn prepare_sticker_source(
             show_role_badge: settings.show_role_badge,
             show_topic_badge: settings.show_topic_badge,
             smart_crop: settings.smart_crop,
+            show_avatar: true,
+            layout_preset: QuoteLayoutPreset::default(),
             twemoji_map,
         })
         .await
@@ -299,7 +359,288 @@ pub(super) async fn prepare_sticker_source(
             return Err("Не удалось сделать цитату для стикерпака.".to_owned());
         }
     };
-    Ok((rendered.bytes, None))
+
+    if inspection.fits_readability_budget {
+        return Ok(PreparedStickerSource::Ready {
+            webp_bytes: rendered.bytes,
+            source_emoji: None,
+        });
+    }
+
+    Ok(PreparedStickerSource::QuoteOverflow {
+        squeezed_webp: rendered.bytes,
+        source_emoji: None,
+        bubbles: overflow_bubbles,
+        style: QuoteBubbleStyle::from_db(&settings.bubble_style),
+        backdrop: QuoteBackdrop::from_db(&settings.backdrop_style),
+    })
+}
+
+pub(super) enum AtomicAddOutcome {
+    Added {
+        live_count: i32,
+        pack_title: String,
+        added_stickers: Vec<teloxide::types::Sticker>,
+    },
+    Failed {
+        err: String,
+        rolled_back: bool,
+        live_count: Option<i32>,
+    },
+}
+
+/// Чистая валидация плана отката частичного добавления стикеров.
+///
+/// Правила fail-closed:
+/// - снимок уникальных id до добавления обязателен (`pre_unique_ids`), иначе
+///   позиционный откат по индексу в списке стикеров запрещен;
+/// - список целей не короче фактически добавленных стикеров, иначе снимок
+///   устарел и откат по нему небезопасен.
+pub(super) fn rollback_targets_valid(
+    pre_unique_ids: Option<&std::collections::HashSet<String>>,
+    targets: &[String],
+    added: usize,
+) -> bool {
+    pre_unique_ids.is_some() && targets.len() >= added
+}
+
+pub(super) async fn add_stickers_atomic_with_rollback(
+    bot: &AppBot,
+    state: &AppState,
+    pack: &mut StickerPackRow,
+    items: &[Vec<u8>],
+    emoji_list: &[String],
+    pre_unique_ids: Option<&std::collections::HashSet<String>>,
+) -> AtomicAddOutcome {
+    let mut added = 0usize;
+    let mut first_err: Option<String> = None;
+    for bytes in items {
+        let sticker = teloxide::types::InputSticker {
+            sticker: teloxide::types::InputFile::memory(bytes.clone()).file_name("quote.webp"),
+            format: teloxide::types::StickerFormat::Static,
+            emoji_list: emoji_list.to_vec(),
+            mask_position: None,
+            keywords: vec![],
+        };
+        match bot
+            .add_sticker_to_set(
+                teloxide::types::UserId(pack.owner_user_id as u64),
+                &pack.pack_name,
+                sticker,
+            )
+            .await
+        {
+            Ok(_) => {
+                added += 1;
+                state
+                    .metrics
+                    .record_sticker_pack_op(StickerPackOp::Add, StickerPackOutcome::Ok);
+            }
+            Err(err) => {
+                state.metrics.record_telegram_error(&err);
+                state
+                    .metrics
+                    .record_sticker_pack_op(StickerPackOp::Add, StickerPackOutcome::Error);
+                if first_err.is_none() {
+                    first_err = Some(err.to_string());
+                }
+                break;
+            }
+        }
+    }
+
+    let Some(err) = first_err else {
+        return match bot.get_sticker_set(&pack.pack_name).await {
+            Ok(set) => {
+                let live_count = set.stickers.len() as i32;
+                pack.pack_title = set.title.clone();
+                let _ =
+                    quotes::sync_pack_state(state.db.pool(), pack.id, live_count, Some(&set.title))
+                        .await;
+                let added_stickers: Vec<teloxide::types::Sticker> = match pre_unique_ids {
+                    Some(pre) => set
+                        .stickers
+                        .iter()
+                        .filter(|st| !pre.contains(&st.file.unique_id.0))
+                        .cloned()
+                        .collect(),
+                    None => set
+                        .stickers
+                        .iter()
+                        .skip(set.stickers.len().saturating_sub(added))
+                        .cloned()
+                        .collect(),
+                };
+                AtomicAddOutcome::Added {
+                    live_count,
+                    pack_title: set.title,
+                    added_stickers,
+                }
+            }
+            Err(err) => {
+                state.metrics.record_telegram_error(&err);
+                let live_count = pack.sticker_count + added as i32;
+                let _ = quotes::sync_pack_state(state.db.pool(), pack.id, live_count, None).await;
+                AtomicAddOutcome::Added {
+                    live_count,
+                    pack_title: pack.pack_title.clone(),
+                    added_stickers: Vec::new(),
+                }
+            }
+        };
+    };
+
+    if added == 0 {
+        if is_stickerset_full(&err) || is_stickerset_invalid(&err) || is_owner_unavailable(&err) {
+            return AtomicAddOutcome::Failed {
+                err,
+                rolled_back: true,
+                live_count: None,
+            };
+        }
+        let Some(pre) = pre_unique_ids else {
+            let lower = err.to_lowercase();
+            let ambiguous = lower.contains("timed out")
+                || lower.contains("timeout")
+                || lower.contains("error sending request")
+                || lower.contains("connection")
+                || lower.contains("broken pipe")
+                || lower.contains("eof")
+                || lower.contains("reset");
+            return AtomicAddOutcome::Failed {
+                err,
+                rolled_back: !ambiguous,
+                live_count: None,
+            };
+        };
+        match bot.get_sticker_set(&pack.pack_name).await {
+            Ok(set) => {
+                let orphans: Vec<String> = set
+                    .stickers
+                    .iter()
+                    .filter(|st| !pre.contains(&st.file.unique_id.0))
+                    .map(|st| st.file.id.0.clone())
+                    .collect();
+                if orphans.is_empty() {
+                    let live_count = set.stickers.len() as i32;
+                    let _ =
+                        quotes::sync_pack_state(state.db.pool(), pack.id, live_count, None).await;
+                    return AtomicAddOutcome::Failed {
+                        err,
+                        rolled_back: true,
+                        live_count: Some(live_count),
+                    };
+                }
+                let mut all_deleted = true;
+                let mut deleted = 0usize;
+                for sid in &orphans {
+                    if bot.delete_sticker_from_set(sid).await.is_err() {
+                        all_deleted = false;
+                        break;
+                    }
+                    deleted += 1;
+                }
+                let live_count = set.stickers.len() as i32 - deleted as i32;
+                let _ = quotes::sync_pack_state(state.db.pool(), pack.id, live_count, None).await;
+                if all_deleted && deleted == orphans.len() {
+                    return AtomicAddOutcome::Failed {
+                        err,
+                        rolled_back: true,
+                        live_count: Some(live_count),
+                    };
+                }
+                warn!(
+                    chat_id = pack.chat_id,
+                    pack = %pack.pack_name,
+                    remaining = orphans.len() - deleted,
+                    "failed rolling back partially added quote series stickers"
+                );
+                AtomicAddOutcome::Failed {
+                    err,
+                    rolled_back: false,
+                    live_count: Some(live_count),
+                }
+            }
+            Err(e) => {
+                state.metrics.record_telegram_error(&e);
+                AtomicAddOutcome::Failed {
+                    err,
+                    rolled_back: false,
+                    live_count: None,
+                }
+            }
+        }
+    } else {
+        let mut rolled_back = true;
+        let mut deleted = 0usize;
+        match bot.get_sticker_set(&pack.pack_name).await {
+            Ok(set) => {
+                // Позиционный откат по индексу в списке стикеров запрещен: цели
+                // отката берутся только из снимка уникальных id до добавления.
+                let targets: Vec<String> = match pre_unique_ids {
+                    Some(pre) => set
+                        .stickers
+                        .iter()
+                        .filter(|st| !pre.contains(&st.file.unique_id.0))
+                        .map(|st| st.file.id.0.clone())
+                        .collect(),
+                    None => Vec::new(),
+                };
+                if rollback_targets_valid(pre_unique_ids, &targets, added) {
+                    for sid in &targets {
+                        if bot.delete_sticker_from_set(sid).await.is_err() {
+                            rolled_back = false;
+                            break;
+                        }
+                        deleted += 1;
+                    }
+                    if deleted < added {
+                        rolled_back = false;
+                    }
+                } else {
+                    warn!(
+                        chat_id = pack.chat_id,
+                        pack = %pack.pack_name,
+                        added = added,
+                        targets = targets.len(),
+                        has_snapshot = usize::from(pre_unique_ids.is_some()),
+                        "rollback rejected: missing pre-add snapshot or stale short target list"
+                    );
+                    rolled_back = false;
+                }
+            }
+            Err(e) => {
+                state.metrics.record_telegram_error(&e);
+                rolled_back = false;
+            }
+        }
+        let remaining = added.saturating_sub(deleted);
+        if !rolled_back {
+            warn!(
+                chat_id = pack.chat_id,
+                pack = %pack.pack_name,
+                remaining = remaining,
+                "failed rolling back partially added quote series stickers"
+            );
+        }
+        let live_count = if rolled_back {
+            match bot.get_sticker_set(&pack.pack_name).await {
+                Ok(set) => set.stickers.len() as i32,
+                Err(e) => {
+                    state.metrics.record_telegram_error(&e);
+                    pack.sticker_count + remaining as i32
+                }
+            }
+        } else {
+            pack.sticker_count + remaining as i32
+        };
+        let _ = quotes::sync_pack_state(state.db.pool(), pack.id, live_count, None).await;
+        AtomicAddOutcome::Failed {
+            err,
+            rolled_back,
+            live_count: Some(live_count),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -605,4 +946,46 @@ pub(super) fn extract_emoji_list(
         out.push("💜".to_owned());
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::rollback_targets_valid;
+
+    fn snapshot(ids: &[&str]) -> HashSet<String> {
+        ids.iter().map(|id| (*id).to_owned()).collect()
+    }
+
+    fn target_ids(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|id| (*id).to_owned()).collect()
+    }
+
+    #[test]
+    fn rollback_refuses_positional_fallback_without_snapshot() {
+        // Снимок до добавления отсутствует: откат по позиции запрещен.
+        let targets = target_ids(&["s1", "s2"]);
+        assert!(!rollback_targets_valid(None, &targets, 2));
+        let empty: Vec<String> = Vec::new();
+        assert!(!rollback_targets_valid(None, &empty, 0));
+    }
+
+    #[test]
+    fn rollback_refuses_stale_short_target_list() {
+        // Снимок устарел: целей меньше, чем добавленных стикеров.
+        let pre = snapshot(&["old1", "old2"]);
+        let targets = target_ids(&["new1"]);
+        assert!(!rollback_targets_valid(Some(&pre), &targets, 2));
+    }
+
+    #[test]
+    fn rollback_accepts_complete_target_list() {
+        // Снимок есть и покрывает всех добавленных: откат разрешен.
+        let pre = snapshot(&["old1", "old2"]);
+        let exact = target_ids(&["new1", "new2"]);
+        assert!(rollback_targets_valid(Some(&pre), &exact, 2));
+        let longer = target_ids(&["new1", "new2", "new3"]);
+        assert!(rollback_targets_valid(Some(&pre), &longer, 2));
+    }
 }

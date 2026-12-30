@@ -297,6 +297,9 @@ fn allowed_key(span: &str, key: &str) -> bool {
                         | "quotly.output_format"
                         | "quotly.style"
                         | "quotly.smart_crop"
+                        | "quotly.preset"
+                        | "quotly.show_avatar"
+                        | "quotly.fits_budget"
                 )
                 | ("daily_badge.render", "daily_game.kind")
                 | ("dm.batch.render", "quotly.items" | "quotly.bubbles")
@@ -386,6 +389,7 @@ fn allowed_string(key: &str, value: &str) -> bool {
         "db.operation" => matches!(value, "insert" | "update"),
         "quotly.output_format" => matches!(value, "webp" | "img"),
         "quotly.style" => matches!(value, "glass" | "classic"),
+        "quotly.preset" => matches!(value, "baseline" | "compact" | "wide"),
         "daily_game.kind" => matches!(value, "pidor" | "human"),
         "slovobot.command" => crate::bot::commands::BotCommand::ALL
             .iter()
@@ -428,7 +432,11 @@ impl Visit for SpanVisitor<'_> {
     fn record_bool(&mut self, field: &Field, value: bool) {
         if matches!(
             field.name(),
-            "telegram.is_forum" | "slovobot.offloaded" | "quotly.smart_crop"
+            "telegram.is_forum"
+                | "slovobot.offloaded"
+                | "quotly.smart_crop"
+                | "quotly.show_avatar"
+                | "quotly.fits_budget"
         ) && allowed_key(self.name, field.name())
         {
             self.fields
@@ -890,6 +898,13 @@ mod tests {
         assert!(allowed_string("telegram.media_type", "location"));
         assert!(!allowed_string("slovobot.command", "private"));
         assert!(!allowed_key("tg.command", "chat_id"));
+        assert!(allowed_key("quote.render", "quotly.preset"));
+        assert!(allowed_key("quote.render", "quotly.show_avatar"));
+        assert!(allowed_key("quote.render", "quotly.fits_budget"));
+        assert!(allowed_string("quotly.preset", "baseline"));
+        assert!(allowed_string("quotly.preset", "compact"));
+        assert!(allowed_string("quotly.preset", "wide"));
+        assert!(!allowed_string("quotly.preset", "spacious"));
         assert_eq!(
             parse_endpoint_with_mode("https://otlp.example.com/ingest/traces", false)
                 .unwrap()

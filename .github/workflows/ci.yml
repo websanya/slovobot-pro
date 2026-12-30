@@ -123,6 +123,20 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             mold fonts-dejavu-core fonts-liberation2 fonts-noto-core
+          sudo mkdir -p /tmp/slovobot-fonts
+          sudo cp \
+            /usr/share/fonts/truetype/noto/NotoSans-Regular.ttf \
+            /usr/share/fonts/truetype/noto/NotoSans-Bold.ttf \
+            /usr/share/fonts/truetype/noto/NotoSans-Italic.ttf \
+            /usr/share/fonts/truetype/noto/NotoSans-BoldItalic.ttf \
+            /usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf \
+            /usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf \
+            /usr/share/fonts/truetype/noto/NotoSansMath-Regular.ttf \
+            /usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf \
+            /usr/share/fonts/truetype/dejavu/DejaVuSansMono-Bold.ttf \
+            /usr/share/fonts/truetype/dejavu/DejaVuSansMono-Oblique.ttf \
+            /usr/share/fonts/truetype/dejavu/DejaVuSansMono-BoldOblique.ttf \
+            /tmp/slovobot-fonts/
 
       - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
@@ -155,6 +169,7 @@ jobs:
       - name: Run full test suite (unit + Postgres 19 + quote renderer)
         env:
           DATABASE_URL: postgres://slovobot@127.0.0.1:5432/slovobot_test
+          FONT_DIR: /tmp/slovobot-fonts
           TWEMOJI_OFFLINE: "1"
           RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
         run: cargo test --all-targets --locked -- --nocapture

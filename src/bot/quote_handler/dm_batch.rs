@@ -14,7 +14,7 @@ use crate::db::archive::ArchivedMessage;
 use crate::db::quotes::{self, QuoteSettings};
 use crate::error::AppResult;
 use crate::observability::{HandlerKind, record_span_error};
-use crate::render::{QuoteBackdrop, QuoteBubbleStyle, QuoteOutputFormat};
+use crate::render::{QuoteBackdrop, QuoteBubbleStyle, QuoteLayoutPreset, QuoteOutputFormat};
 
 use super::render::{
     HydrateOptions, hydrate_bubbles_with_avatars, message_to_archived, render_and_send_quote,
@@ -205,7 +205,7 @@ async fn render_dm_batch(
         quotly.bubbles = field::Empty,
         error.kind = field::Empty,
     );
-    render_dm_items(bot, state, chat_id, batch)
+    render_dm_items(bot, state, chat_id, batch, draining)
         .instrument(span)
         .await;
 }
@@ -215,6 +215,7 @@ async fn render_dm_items(
     state: &AppState,
     chat_id: ChatId,
     batch: PendingForwardBatch,
+    draining: bool,
 ) {
     let settings =
         quotes::get_or_default_settings(state.db.pool(), chat_id.0, state.cfg.quotes.default_scale)
@@ -236,6 +237,7 @@ async fn render_dm_items(
             show_role_badge: false,
             show_topic_badge: false,
             first_quote_override: None,
+            show_avatar: true,
         },
     )
     .await;
@@ -243,6 +245,7 @@ async fn render_dm_items(
     Span::current().record("quotly.bubbles", bubbles.len());
     let style = QuoteBubbleStyle::from_db(&settings.bubble_style);
     let backdrop = QuoteBackdrop::from_db(&settings.backdrop_style);
+    let fallback_backdrop = backdrop;
     let output_format = if settings.output_format.eq_ignore_ascii_case("img")
         || settings.output_format.eq_ignore_ascii_case("image")
     {
@@ -276,6 +279,9 @@ async fn render_dm_items(
         sticker_emoji: settings.sticker_emoji.clone(),
         is_group: false,
         command_message_id: None,
+        show_avatar: true,
+        layout_v2: true,
+        series_chunks: Vec::new(),
     };
 
     if let Err(err) = render_and_send_quote(
@@ -290,8 +296,12 @@ async fn render_dm_items(
         false,
         false,
         settings.smart_crop,
+        true,
+        QuoteLayoutPreset::default(),
         Some((&stored_ctx, None)),
         None,
+        fallback_backdrop,
+        !draining,
     )
     .await
     {

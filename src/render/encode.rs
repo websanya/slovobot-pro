@@ -12,6 +12,7 @@ use tiny_skia::Pixmap;
 use crate::error::{AppError, AppResult};
 
 const TELEGRAM_STICKER_MAX_BYTES: usize = 510 * 1024;
+const TELEGRAM_STICKER_HARD_MAX_BYTES: usize = 512 * 1024;
 
 /// Fixed-point 16.16 reciprocal lookup table for straight-alpha unpremultiplication:
 /// `UNPREMUL_LUT[a] = round((255 << 16) / a)`.
@@ -162,14 +163,70 @@ pub fn encode_jpeg(img: &RgbaImage, quality: u8) -> AppResult<Vec<u8>> {
     Ok(buf)
 }
 
-/// Encode as Telegram static WebP sticker (`<= 512x512`, `<= 512 KB`).
+/// Walk the RIFF/WEBP chunk table and report whether a lossless `VP8L` chunk is
+/// present. Bounds checked at every step (no panics on short or corrupt input);
+/// an odd chunk size consumes the single trailing padding byte.
+pub fn webp_is_lossless(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
+        return false;
+    }
+    let mut pos = 12usize;
+    while pos + 8 <= bytes.len() {
+        let fourcc = &bytes[pos..pos + 4];
+        let size = u32::from_le_bytes([
+            bytes[pos + 4],
+            bytes[pos + 5],
+            bytes[pos + 6],
+            bytes[pos + 7],
+        ]) as usize;
+        if fourcc == b"VP8L" {
+            return true;
+        }
+        // Payload plus one padding byte when the chunk size is odd.
+        let next = pos
+            .saturating_add(8)
+            .saturating_add(size)
+            .saturating_add(size & 1);
+        if next > bytes.len() {
+            return false;
+        }
+        pos = next;
+    }
+    false
+}
+
+/// Shared lossy VP8+alpha fallback config: sharp YUV, method 4, aggressive alpha
+/// compression. Falls back to the plain quality path when config init or
+/// `encode_advanced` fails.
+fn encode_webp_lossy(raw: &[u8], fw: u32, fh: u32, quality: f32) -> Vec<u8> {
+    let encoder = webp::Encoder::from_rgba(raw, fw, fh);
+    let mut cfg = match webp::WebPConfig::new() {
+        Ok(cfg) => cfg,
+        Err(_) => return encoder.encode(quality).to_vec(),
+    };
+    cfg.lossless = 0;
+    cfg.alpha_compression = 1;
+    cfg.use_sharp_yuv = 1;
+    cfg.method = 4;
+    cfg.quality = quality;
+    match encoder.encode_advanced(&cfg) {
+        Ok(memory) => memory.to_vec(),
+        Err(_) => encoder.encode(quality).to_vec(),
+    }
+}
+
+/// Encode as Telegram static WebP sticker (`<= 512x512`, `<= 512 KiB`).
 /// When `exact_512_edge` is true (required by Telegram's `createNewStickerSet`/`addStickerToSet`),
 /// scales uniformly so `max(width, height) == 512`.
-/// When `has_photo` is true, skips slow lossless WebP and goes straight to high-quality lossy VP8+alpha.
+/// Lossless is always attempted first, so quote cards with a compact embedded photo keep 100%
+/// lossless text sharpness whenever the buffer fits under the 510 KiB target ceiling; otherwise
+/// the encoder walks progressively lower lossy qualities, then a low-bit RGB quantized retry,
+/// and finally enforces the hard 512 KiB gate. `_has_photo` is retained (unused) so existing
+/// call sites keep compiling unchanged.
 pub fn encode_webp_sticker(
     img: &RgbaImage,
     exact_512_edge: bool,
-    has_photo: bool,
+    _has_photo: bool,
 ) -> AppResult<(Vec<u8>, u32, u32)> {
     let (w, h) = (img.width(), img.height());
     if w == 0 || h == 0 {
@@ -219,23 +276,57 @@ pub fn encode_webp_sticker(
     let (fw, fh) = (padded.width(), padded.height());
     let encoder = webp::Encoder::from_rgba(padded.as_raw(), fw, fh);
 
-    if !has_photo {
-        // Try lossless first for razor-sharp text bubbles; fall back to high-quality lossy VP8+alpha if > 510 KB
-        let lossless = encoder.encode_lossless();
-        if lossless.len() <= TELEGRAM_STICKER_MAX_BYTES {
-            return Ok((lossless.to_vec(), fw, fh));
+    // Always try lossless first, even when a photo is embedded: quote cards with a compact
+    // photo region keep razor sharp text as long as the lossless buffer fits under 510 KiB.
+    let mut smallest: Option<Vec<u8>> = None;
+    if let Ok(lossless) = encoder.encode_simple(true, 75.0) {
+        let bytes = lossless.to_vec();
+        if bytes.len() <= TELEGRAM_STICKER_MAX_BYTES {
+            return Ok((bytes, fw, fh));
+        }
+        smallest = Some(bytes);
+    }
+
+    for quality in [88.0f32, 78.0, 68.0, 56.0, 44.0, 32.0, 20.0] {
+        let bytes = encode_webp_lossy(padded.as_raw(), fw, fh, quality);
+        if bytes.len() <= TELEGRAM_STICKER_MAX_BYTES {
+            return Ok((bytes, fw, fh));
+        }
+        if smallest.as_ref().is_none_or(|cur| bytes.len() < cur.len()) {
+            smallest = Some(bytes);
         }
     }
 
-    for quality in [88.0f32, 78.0, 68.0, 56.0] {
-        let lossy = encoder.encode(quality);
-        if lossy.len() <= TELEGRAM_STICKER_MAX_BYTES {
-            return Ok((lossy.to_vec(), fw, fh));
+    // Still over the target ceiling: gently quantize the low RGB bits (alpha stays intact)
+    // and retry with sharp YUV at low quality until a buffer fits under the hard 512 KiB gate.
+    let quantized: Vec<u8> = padded
+        .as_raw()
+        .iter()
+        .enumerate()
+        .map(|(i, &byte)| if i % 4 < 3 { byte & 0xF0 } else { byte })
+        .collect();
+    for quality in [36.0f32, 24.0, 14.0] {
+        let bytes = encode_webp_lossy(&quantized, fw, fh, quality);
+        if bytes.len() <= TELEGRAM_STICKER_HARD_MAX_BYTES {
+            return Ok((bytes, fw, fh));
+        }
+        if smallest.as_ref().is_none_or(|cur| bytes.len() < cur.len()) {
+            smallest = Some(bytes);
         }
     }
 
-    let fallback = encoder.encode(48.0);
-    Ok((fallback.to_vec(), fw, fh))
+    // Hard 512 KiB gate: track the smallest buffer produced and never return `Ok` with more
+    // than 512 * 1024 bytes.
+    let smallest =
+        smallest.ok_or_else(|| AppError::Render("WebP encoding produced no output".to_owned()))?;
+    if smallest.len() > TELEGRAM_STICKER_HARD_MAX_BYTES {
+        let len = smallest.len();
+        return Err(AppError::Render(format!(
+            "WebP sticker exceeds 512 KiB limit ({} bytes)",
+            len
+        )));
+    }
+    Ok((smallest, fw, fh))
 }
 
 #[cfg(test)]
@@ -276,5 +367,108 @@ mod tests {
         assert!(bytes.starts_with(b"RIFF"));
         assert_eq!(w, 512);
         assert_eq!(h, 192);
+    }
+
+    #[test]
+    fn webp_sticker_prefers_lossless_even_when_has_photo_is_true() {
+        let mut img = RgbaImage::from_pixel(400, 260, Rgba([30, 24, 46, 255]));
+        // Crisp white text-like bars.
+        for row in 0..6u32 {
+            let y = 24 + row * 32;
+            for x in 24..360 {
+                img.put_pixel(x, y, Rgba([255, 255, 255, 255]));
+                img.put_pixel(x, y + 1, Rgba([255, 255, 255, 255]));
+            }
+        }
+        // Small gradient patch (photo-like region).
+        for y in 180..240u32 {
+            for x in 40..120u32 {
+                let t = (x - 40) as f32 / 80.0;
+                let r = (255.0 * t) as u8;
+                img.put_pixel(x, y, Rgba([r, 120, 200, 255]));
+            }
+        }
+        let (bytes, _, _) = encode_webp_sticker(&img, false, true).unwrap();
+        assert!(webp_is_lossless(&bytes));
+        assert!(bytes.len() <= 512 * 1024);
+    }
+
+    fn xorshift64(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    #[test]
+    fn webp_sticker_enforces_hard_512kib_ceiling_on_noise() {
+        let mut img = RgbaImage::new(512, 512);
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        for y in 0..512u32 {
+            for x in 0..512u32 {
+                let r = xorshift64(&mut state);
+                let g = xorshift64(&mut state);
+                let b = xorshift64(&mut state);
+                img.put_pixel(
+                    x,
+                    y,
+                    Rgba([(r & 0xFF) as u8, (g & 0xFF) as u8, (b & 0xFF) as u8, 255]),
+                );
+            }
+        }
+        match encode_webp_sticker(&img, true, true) {
+            Ok((bytes, w, h)) => {
+                assert!(
+                    bytes.len() <= 512 * 1024,
+                    "WebP sticker exceeded 512 KiB: {} bytes",
+                    bytes.len()
+                );
+                assert_eq!(w, 512);
+                assert_eq!(h, 512);
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("512 KiB"),
+                    "unexpected error from encode_webp_sticker: {msg}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn webp_is_lossless_rejects_short_or_corrupt_buffers() {
+        // Empty.
+        assert!(!webp_is_lossless(&[]));
+        // Truncated header (fewer than 12 bytes).
+        assert!(!webp_is_lossless(b"RIFF\x28\x00\x00\x00"));
+        // Non-RIFF container.
+        let mut not_riff = Vec::new();
+        not_riff.extend_from_slice(b"PK\x03\x04WEBPVP8L");
+        assert!(!webp_is_lossless(&not_riff));
+        // Lossy VP8 chunk.
+        let mut vp8 = Vec::new();
+        vp8.extend_from_slice(b"RIFF");
+        vp8.extend_from_slice(&0u32.to_le_bytes());
+        vp8.extend_from_slice(b"WEBP");
+        vp8.extend_from_slice(b"VP8 ");
+        vp8.extend_from_slice(&10u32.to_le_bytes());
+        vp8.extend_from_slice(&[0u8; 10]);
+        assert!(!webp_is_lossless(&vp8));
+        // Odd sized leading chunk consumes its padding byte, then VP8L is found.
+        let mut odd_then_vp8l = Vec::new();
+        odd_then_vp8l.extend_from_slice(b"RIFF");
+        odd_then_vp8l.extend_from_slice(&0u32.to_le_bytes());
+        odd_then_vp8l.extend_from_slice(b"WEBP");
+        odd_then_vp8l.extend_from_slice(b"ICCP");
+        odd_then_vp8l.extend_from_slice(&7u32.to_le_bytes());
+        odd_then_vp8l.extend_from_slice(&[1u8; 7]);
+        odd_then_vp8l.push(0); // padding for the odd chunk size
+        odd_then_vp8l.extend_from_slice(b"VP8L");
+        odd_then_vp8l.extend_from_slice(&4u32.to_le_bytes());
+        odd_then_vp8l.extend_from_slice(&[2u8; 4]);
+        assert!(webp_is_lossless(&odd_then_vp8l));
     }
 }
