@@ -51,6 +51,8 @@ pub struct PendingPackCreation {
     /// (sticker_msg_id, panel_msg_id) цитаты, ожидающей создания пака.
     pub quote_vote_target: Option<(i32, i32)>,
     pub legacy_panel: bool,
+    /// Дополнительные WebP-кадры серии (создание пака на несколько стикеров сразу).
+    pub extra_webp_bytes: Vec<Vec<u8>>,
 }
 
 pub(super) const MAX_REGULAR_STICKERS_PER_PACK: i32 = 120;
@@ -818,6 +820,7 @@ pub async fn handle_quote_pack_command(
                             chat_id: chat_id.0,
                             chat_title,
                             webp_bytes,
+                            extra_webp_bytes: Vec::new(),
                             emoji_list,
                             source_message_id: Some(replied.id.0),
                             author_user_id: quote_author_uid,
@@ -1393,6 +1396,7 @@ pub async fn handle_qpack_callback(
                         Ok(Some((true, _)))
                     );
                     let text = if saved {
+                        let series_len = pending.extra_webp_bytes.len() + 1;
                         super::actions::mark_quote_panel_saved(
                             bot,
                             state,
@@ -1400,6 +1404,7 @@ pub async fn handle_qpack_callback(
                             sticker_msg_id,
                             MessageId(panel_msg_id),
                             pending.legacy_panel,
+                            series_len,
                         )
                         .await;
                         "Эта цитата уже в стикерпаке чата."
@@ -1428,7 +1433,7 @@ pub async fn handle_qpack_callback(
             }
         }
 
-        let created = create_next_pack_locked(
+        let created = create_next_pack_locked_with_extras(
             bot,
             state,
             chat_id,
@@ -1436,6 +1441,7 @@ pub async fn handle_qpack_callback(
             pending.custom_title.as_deref(),
             Some(q.from.id.0),
             &pending.webp_bytes,
+            &pending.extra_webp_bytes,
             &pending.emoji_list,
             pending.source_message_id,
             pending.author_user_id,
@@ -1459,16 +1465,30 @@ pub async fn handle_qpack_callback(
         match created {
             Ok(pack) => {
                 let emoji_preview = pending.emoji_list.join("");
-                let done_html = format!(
-                    "Создан стикерпак #{}: <a href=\"https://t.me/addstickers/{}\">{}</a> ({}/{MAX_REGULAR_STICKERS_PER_PACK}) {}\n\
-                     Новые команды <code>/qs</code> будут сохраняться в него. Переименовать: <code>/qpack rename #{} &lt;название&gt;</code>",
-                    pack.pack_index,
-                    escape_html(&pack.pack_name),
-                    escape_html(&pack.pack_title),
-                    pack.sticker_count,
-                    escape_html(&emoji_preview),
-                    pack.pack_index,
-                );
+                let series_len = pending.extra_webp_bytes.len() + 1;
+                let done_html = if series_len > 1 {
+                    format!(
+                        "Создан стикерпак #{}: <a href=\"https://t.me/addstickers/{}\">{}</a> ({}/{MAX_REGULAR_STICKERS_PER_PACK}) {}\n\
+                         Сохранено стикеров в серии: {series_len}. Новые команды <code>/qs</code> будут сохраняться в него. Переименовать: <code>/qpack rename #{} &lt;название&gt;</code>",
+                        pack.pack_index,
+                        escape_html(&pack.pack_name),
+                        escape_html(&pack.pack_title),
+                        pack.sticker_count,
+                        escape_html(&emoji_preview),
+                        pack.pack_index,
+                    )
+                } else {
+                    format!(
+                        "Создан стикерпак #{}: <a href=\"https://t.me/addstickers/{}\">{}</a> ({}/{MAX_REGULAR_STICKERS_PER_PACK}) {}\n\
+                         Новые команды <code>/qs</code> будут сохраняться в него. Переименовать: <code>/qpack rename #{} &lt;название&gt;</code>",
+                        pack.pack_index,
+                        escape_html(&pack.pack_name),
+                        escape_html(&pack.pack_title),
+                        pack.sticker_count,
+                        escape_html(&emoji_preview),
+                        pack.pack_index,
+                    )
+                };
                 if let Some((sticker_msg_id, panel_msg_id)) = pending.quote_vote_target {
                     super::actions::active_quote_pack_offers()
                         .invalidate(&(chat_id.0, sticker_msg_id));
@@ -1479,6 +1499,7 @@ pub async fn handle_qpack_callback(
                         sticker_msg_id,
                         MessageId(panel_msg_id),
                         pending.legacy_panel,
+                        series_len,
                     )
                     .await;
                 }
@@ -1760,6 +1781,38 @@ pub(super) async fn create_next_pack_locked(
     source_message_id: Option<i32>,
     author_user_id: Option<i64>,
 ) -> Result<StickerPackRow, PackCreateError> {
+    let no_extras: &[Vec<u8>] = &[];
+    create_next_pack_locked_with_extras(
+        bot,
+        state,
+        chat_id,
+        chat_title,
+        custom_title,
+        caller_uid,
+        webp_bytes,
+        no_extras,
+        emoji_list,
+        source_message_id,
+        author_user_id,
+    )
+    .await
+}
+
+/// Создание пака с серией: основной кадр плюс дополнительные WebP-кадры серии.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn create_next_pack_locked_with_extras(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: ChatId,
+    chat_title: &str,
+    custom_title: Option<&str>,
+    caller_uid: Option<u64>,
+    webp_bytes: &[u8],
+    extra_webp_bytes: &[Vec<u8>],
+    emoji_list: &[String],
+    source_message_id: Option<i32>,
+    author_user_id: Option<i64>,
+) -> Result<StickerPackRow, PackCreateError> {
     let result = async {
         let is_anon_caller = caller_uid.is_none() || caller_uid == Some(GROUP_ANONYMOUS_BOT_ID);
         let owner_candidates = resolve_new_pack_owners(caller_uid);
@@ -1783,16 +1836,28 @@ pub(super) async fn create_next_pack_locked(
 
         let mut created_owner = None;
         let mut last_err = None;
+        let total_items = 1usize.saturating_add(extra_webp_bytes.len());
         for uid in &owner_candidates {
-            let sticker = InputSticker {
+            let mut stickers: Vec<InputSticker> = Vec::with_capacity(total_items);
+            stickers.push(InputSticker {
                 sticker: InputFile::memory(webp_bytes.to_vec()).file_name("quote.webp"),
                 format: StickerFormat::Static,
                 emoji_list: emoji_list.to_vec(),
                 mask_position: None,
                 keywords: vec![],
-            };
+            });
+            for (idx, extra) in extra_webp_bytes.iter().enumerate() {
+                stickers.push(InputSticker {
+                    sticker: InputFile::memory(extra.clone())
+                        .file_name(format!("quote_{}.webp", idx + 1)),
+                    format: StickerFormat::Static,
+                    emoji_list: emoji_list.to_vec(),
+                    mask_position: None,
+                    keywords: vec![],
+                });
+            }
             match bot
-                .create_new_sticker_set(UserId(*uid as u64), &pack_name, &pack_title, [sticker])
+                .create_new_sticker_set(UserId(*uid as u64), &pack_name, &pack_title, stickers)
                 .await
             {
                 Ok(_) => {
@@ -1826,7 +1891,7 @@ pub(super) async fn create_next_pack_locked(
         let initial_count = live_set
             .as_ref()
             .map(|s| s.stickers.len() as i32)
-            .unwrap_or(1)
+            .unwrap_or(total_items as i32)
             .max(1);
 
         let pack = quotes::create_pack_record(
@@ -1841,20 +1906,26 @@ pub(super) async fn create_next_pack_locked(
         .await
         .map_err(|e| PackCreateError::Upstream(e.to_string()))?;
 
-        if let Some(last) = live_set.as_ref().and_then(|s| s.stickers.last()) {
+        if let Some(live) = live_set.as_ref() {
             let saver_uid = caller_uid.unwrap_or(owner_uid as u64) as i64;
-            let _ = quotes::record_pack_item(
-                state.db.pool(),
-                pack.id,
-                &last.file.id.0,
-                &last.file.unique_id.0,
-                chat_id.0,
-                source_message_id,
-                saver_uid,
-                author_user_id,
-                Some(initial_count),
-            )
-            .await;
+            let live_len = live.stickers.len();
+            let new_count = (live_len as i32).min(initial_count).max(0) as usize;
+            let start = live_len.saturating_sub(new_count);
+            for (offset, st) in live.stickers[start..].iter().enumerate() {
+                let position = (start + offset + 1) as i32;
+                let _ = quotes::record_pack_item(
+                    state.db.pool(),
+                    pack.id,
+                    &st.file.id.0,
+                    &st.file.unique_id.0,
+                    chat_id.0,
+                    source_message_id,
+                    saver_uid,
+                    author_user_id,
+                    Some(position),
+                )
+                .await;
+            }
             state.mark_achievement_dirty(chat_id.0, saver_uid);
             if let Some(author_uid) = author_user_id {
                 state.mark_achievement_dirty(chat_id.0, author_uid);

@@ -7,8 +7,9 @@ use image::{Rgba, RgbaImage};
 use slovobot_pro::render::painter::author_color_rgb;
 use slovobot_pro::render::{
     PollOptionCard, QuoteBackdrop, QuoteBubbleInput, QuoteBubbleStyle, QuoteEntity,
-    QuoteEntityKind, QuoteMediaKind, QuoteOutputFormat, QuoteRenderJob, QuoteReplyPreview,
-    QuoteRoleBadge, QuoteSpecialCard, QuoteStatusEmoji, QuotedFragment, render_sync,
+    QuoteEntityKind, QuoteLayoutPreset, QuoteMediaKind, QuoteOutputFormat, QuoteRenderJob,
+    QuoteReplyPreview, QuoteRoleBadge, QuoteSpecialCard, QuoteStatusEmoji, QuotedFragment,
+    render_sync,
 };
 
 fn synthetic_avatar() -> Arc<RgbaImage> {
@@ -161,6 +162,8 @@ fn renders_rich_multi_message_quote_png_and_webp() {
         show_role_badge: true,
         show_topic_badge: true,
         smart_crop: true,
+        show_avatar: true,
+        layout_preset: QuoteLayoutPreset::default(),
         twemoji_map: twemoji.clone(),
     };
 
@@ -261,6 +264,8 @@ fn renders_glass_partial_quote_backdrops_and_9x16_story() {
         show_role_badge: true,
         show_topic_badge: true,
         smart_crop: false,
+        show_avatar: true,
+        layout_preset: QuoteLayoutPreset::default(),
         twemoji_map: twemoji.clone(),
     };
     let aurora_png = render_sync(&aurora_job).expect("aurora backdrop photo renders");
@@ -487,6 +492,8 @@ fn renders_all_special_cards_service_pill_and_album_collage() {
         show_role_badge: true,
         show_topic_badge: true,
         smart_crop: false,
+        show_avatar: true,
+        layout_preset: QuoteLayoutPreset::default(),
         twemoji_map: twemoji,
     };
 
@@ -534,6 +541,8 @@ fn golden_snapshot_determinism_and_unicode_math_symbols() {
         show_role_badge: true,
         show_topic_badge: true,
         smart_crop: false,
+        show_avatar: true,
+        layout_preset: QuoteLayoutPreset::default(),
         twemoji_map: HashMap::new(),
     };
 
@@ -710,6 +719,8 @@ fn short_quote_job(emoji_status: Option<QuoteStatusEmoji>) -> QuoteRenderJob {
         show_role_badge: true,
         show_topic_badge: true,
         smart_crop: false,
+        show_avatar: true,
+        layout_preset: QuoteLayoutPreset::default(),
         twemoji_map: HashMap::new(),
     }
 }
@@ -765,6 +776,8 @@ fn renders_sticker_transparency_without_crop_and_gif_badge_overlay() {
         show_role_badge: true,
         show_topic_badge: true,
         smart_crop: true,
+        show_avatar: true,
+        layout_preset: QuoteLayoutPreset::default(),
         twemoji_map: HashMap::new(),
     };
 
@@ -1149,4 +1162,1000 @@ fn renders_adaptive_stat_card_png_and_jpeg_variants() {
     };
     let empty_png = render_stat_card_sync(&empty).expect("empty stat card renders");
     assert!(empty_png.starts_with(b"\x89PNG\r\n\x1a\n"));
+}
+
+mod layout_bench {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use cosmic_text::{Attrs, Buffer, Family, FontSystem, Metrics, Shaping, SwashCache, fontdb};
+    use fast_image_resize::images::{Image, ImageRef};
+    use fast_image_resize::{FilterType, PixelType, ResizeAlg, ResizeOptions, Resizer};
+    use image::{Rgba, RgbaImage};
+    use tiny_skia::{Color, Paint, Pixmap, Rect, Transform};
+
+    use slovobot_pro::render::{
+        LayoutRect, QuoteBubbleInput, QuoteBubbleStyle, QuoteEntity, QuoteEntityKind,
+        QuoteLayoutInspection, QuoteLayoutPreset, QuoteMediaKind, QuoteOutputFormat,
+        QuoteRenderJob, QuoteReplyPreview, QuoteRoleBadge, QuoteStatusEmoji, QuotedFragment,
+        RenderedQuote, render_with_inspection,
+    };
+
+    const DARK: [u8; 3] = [0x0F, 0x12, 0x1A];
+    const LIGHT: [u8; 3] = [0xF2, 0xF3, 0xF7];
+
+    #[derive(Clone, Copy)]
+    struct Variant {
+        name: &'static str,
+        preset: QuoteLayoutPreset,
+        avatar: bool,
+    }
+
+    const VARIANTS: [Variant; 4] = [
+        Variant {
+            name: "Baseline",
+            preset: QuoteLayoutPreset::Baseline,
+            avatar: true,
+        },
+        Variant {
+            name: "Compact",
+            preset: QuoteLayoutPreset::Compact,
+            avatar: true,
+        },
+        Variant {
+            name: "Wide",
+            preset: QuoteLayoutPreset::Wide,
+            avatar: true,
+        },
+        Variant {
+            name: "Compact /q na",
+            preset: QuoteLayoutPreset::Compact,
+            avatar: false,
+        },
+    ];
+
+    struct Case {
+        name: &'static str,
+        messages: Vec<QuoteBubbleInput>,
+        twemoji: HashMap<String, Arc<RgbaImage>>,
+    }
+
+    struct Shot {
+        rendered: RenderedQuote,
+        info: QuoteLayoutInspection,
+    }
+
+    fn msg(sender_id: i64, name: &str, text: &str) -> QuoteBubbleInput {
+        let avatar: Arc<RgbaImage> = super::synthetic_avatar();
+        QuoteBubbleInput {
+            sender_id,
+            sender_name: name.to_owned(),
+            role_badge: None,
+            topic_name: None,
+            avatar_rgba: Some(avatar),
+            emoji_status: None,
+            text: text.to_owned(),
+            entities: Vec::new(),
+            quoted_fragment: None,
+            reply: None,
+            media_rgba: None,
+            media_kind: QuoteMediaKind::Photo,
+            album_media: Vec::new(),
+            special: None,
+            custom_emojis: HashMap::new(),
+        }
+    }
+
+    /// Entity over the first occurrence of `needle`, with exact UTF-16 offsets.
+    fn ent(text: &str, needle: &str, kind: QuoteEntityKind) -> QuoteEntity {
+        let start = text.find(needle).expect("entity needle must exist in text");
+        QuoteEntity {
+            offset_utf16: text[..start].encode_utf16().count(),
+            length_utf16: needle.encode_utf16().count(),
+            kind,
+        }
+    }
+
+    fn emoji_image(rgba: [u8; 4]) -> Arc<RgbaImage> {
+        super::synthetic_emoji_rgba(rgba)
+    }
+
+    /// Registers the emoji under the raw string and under dashed hex keys.
+    fn add_emoji(map: &mut HashMap<String, Arc<RgbaImage>>, emoji: &str, rgba: [u8; 4]) {
+        let image = emoji_image(rgba);
+        let hex = |skip_vs: bool| {
+            emoji
+                .chars()
+                .filter(|c| !(skip_vs && *c == '\u{fe0f}'))
+                .map(|c| format!("{:x}", u32::from(c)))
+                .collect::<Vec<_>>()
+                .join("-")
+        };
+        for key in [emoji.to_owned(), hex(false), hex(true)] {
+            map.insert(key, Arc::clone(&image));
+        }
+    }
+
+    fn transparent_circle() -> Arc<RgbaImage> {
+        Arc::new(RgbaImage::from_fn(384, 384, |x, y| {
+            let dx = x as f32 - 191.5;
+            let dy = y as f32 - 191.5;
+            if dx * dx + dy * dy <= 180.0 * 180.0 {
+                Rgba([0x6C, 0x8C, 0xFF, 0xFF])
+            } else {
+                Rgba([0, 0, 0, 0])
+            }
+        }))
+    }
+
+    fn case(name: &'static str, messages: Vec<QuoteBubbleInput>) -> Case {
+        Case {
+            name,
+            messages,
+            twemoji: HashMap::new(),
+        }
+    }
+
+    fn build_cases() -> Vec<Case> {
+        let mut cases = Vec::with_capacity(15);
+
+        cases.push(case("short_ok", vec![msg(1, "Анна Тестова", "Ок")]));
+
+        let mut long_name = msg(2, "Александр Оченьдлинныйникнейм Констант", "Ок");
+        long_name.role_badge = Some(QuoteRoleBadge::owner("владелец"));
+        long_name.emoji_status = Some(QuoteStatusEmoji {
+            image: emoji_image([0xFF, 0xD2, 0x2E, 0xFF]),
+            needs_repainting: false,
+        });
+        cases.push(case("short_long_name", vec![long_name]));
+
+        cases.push(case(
+            "phrase_medium",
+            vec![msg(
+                3,
+                "Борис Макетов",
+                "Сегодня релизим новую верстку цитат, чтобы текст читался с телефона!",
+            )],
+        ));
+
+        cases.push(case(
+            "multiline_para",
+            vec![msg(
+                4,
+                "Вера Строкина",
+                "Первый абзац: проверяем переносы строк.\n\
+                 Второй абзац: отступы должны быть ровными.\n\
+                 Третий абзац: ничего не обрезается.",
+            )],
+        ));
+
+        cases.push(case(
+            "long_url_token",
+            vec![msg(
+                5,
+                "Глеб Ссылкин",
+                "Смотри https://example.com/very/long/path/with_query=1234567890&token=abcdef1234567890 \
+                 и параметр super_long_rust_configuration_parameter_name_v2",
+            )],
+        ));
+
+        let code_text =
+            "Вызови render_sync(&job) из Rust и проверь output:\nlet n = 512;\nassert!(n <= 512);";
+        let mut code = msg(6, "Дина Кодова", code_text);
+        code.entities = vec![
+            ent(code_text, "render_sync(&job)", QuoteEntityKind::Code),
+            ent(
+                code_text,
+                "let n = 512;\nassert!(n <= 512);",
+                QuoteEntityKind::Pre,
+            ),
+        ];
+        cases.push(case("mixed_cyr_lat_code", vec![code]));
+
+        let emoji_text = "Команда в сборе 🚀🔥 семья 👨‍👩‍👧‍👦 разработчица 👩‍💻 и свой значок ⭐";
+        let mut emoji = msg(7, "Егор Эмодзин", emoji_text);
+        emoji.entities = vec![ent(
+            emoji_text,
+            "⭐",
+            QuoteEntityKind::CustomEmoji("bench-star".to_owned()),
+        )];
+        emoji.custom_emojis.insert(
+            "bench-star".to_owned(),
+            emoji_image([0x8E, 0x6B, 0xFF, 0xFF]),
+        );
+        let mut emoji_case = case("emoji_zwj_custom", vec![emoji]);
+        add_emoji(&mut emoji_case.twemoji, "🚀", [0x4D, 0xA3, 0xFF, 0xFF]);
+        add_emoji(&mut emoji_case.twemoji, "🔥", [0xFF, 0x7A, 0x2E, 0xFF]);
+        add_emoji(&mut emoji_case.twemoji, "👨‍👩‍👧‍👦", [0x44, 0xC4, 0x7C, 0xFF]);
+        add_emoji(&mut emoji_case.twemoji, "👩‍💻", [0xE0, 0x5C, 0xB0, 0xFF]);
+        add_emoji(&mut emoji_case.twemoji, "⭐", [0xFF, 0xD2, 0x2E, 0xFF]);
+        cases.push(emoji_case);
+
+        let rich_text =
+            "Жирный, курсив, подчеркнутый, зачеркнутый и спойлер.\nЦитата: «простота важнее».";
+        let mut rich = msg(8, "Жанна Стилева", rich_text);
+        rich.entities = vec![
+            ent(rich_text, "Жирный", QuoteEntityKind::Bold),
+            ent(rich_text, "курсив", QuoteEntityKind::Italic),
+            ent(rich_text, "подчеркнутый", QuoteEntityKind::Underline),
+            ent(rich_text, "зачеркнутый", QuoteEntityKind::Strikethrough),
+            ent(rich_text, "спойлер", QuoteEntityKind::Spoiler),
+            ent(
+                rich_text,
+                "Цитата: «простота важнее».",
+                QuoteEntityKind::Blockquote,
+            ),
+        ];
+        cases.push(case("rich_entities", vec![rich]));
+
+        let mut reply = msg(9, "Захар Ответов", "Согласен, так и сделаем до пятницы.");
+        reply.reply = Some(QuoteReplyPreview {
+            author_id: 3,
+            author_name: "Борис Макетов".to_owned(),
+            snippet: "Сегодня релизим новую верстку цитат".to_owned(),
+        });
+        reply.quoted_fragment = Some(QuotedFragment {
+            text: "новую верстку цитат".to_owned(),
+            entities: Vec::new(),
+        });
+        cases.push(case("reply_and_partial", vec![reply]));
+
+        let mut photo = msg(
+            10,
+            "Инна Фотова",
+            "Скрин с нового стенда, смотри какой контраст",
+        );
+        photo.media_rgba = Some(super::synthetic_photo());
+        cases.push(case("single_photo_caption", vec![photo]));
+
+        let mut album = msg(11, "Кирилл Альбомов", "Подборка фото с митапа");
+        album.album_media = vec![
+            super::synthetic_tile(220, 80, 80),
+            super::synthetic_tile(80, 180, 110),
+            super::synthetic_tile(80, 120, 220),
+            super::synthetic_tile(220, 170, 60),
+            super::synthetic_tile(150, 90, 200),
+        ];
+        cases.push(case("album_5_caption", vec![album]));
+
+        cases.push(case(
+            "same_author_3",
+            vec![
+                msg(12, "Лена Серийная", "Собрала сборку."),
+                msg(12, "Лена Серийная", "Тесты зеленые, можно смотреть."),
+                msg(12, "Лена Серийная", "Если что, откатим одной командой."),
+            ],
+        ));
+
+        cases.push(case(
+            "multi_author_dialog",
+            vec![
+                msg(
+                    13,
+                    "Максим Первый",
+                    "Кто проверит верстку на маленьком экране?",
+                ),
+                msg(14, "Нина Вторая", "Я возьму, у меня старый телефон."),
+                msg(15, "Олег Третий", "Отлично, тогда я посмотрю светлую тему."),
+            ],
+        ));
+
+        let mut sticker = msg(16, "Павел Стикеров", "");
+        sticker.media_rgba = Some(transparent_circle());
+        sticker.media_kind = QuoteMediaKind::Sticker;
+        cases.push(case("single_sticker", vec![sticker]));
+
+        let long_text = "Мы долго обсуждали, как должна выглядеть цитата на телефоне. \
+                         Текст обязан оставаться читаемым даже в маленьком превью. \
+                         Но если сообщений слишком много, никакая верстка уже не спасет, \
+                         и рендерер должен честно сообщить об этом вызывающему коду.";
+        let authors = [
+            (17, "Роман Долгий"),
+            (18, "Света Подробная"),
+            (19, "Тимур Обстоятельный"),
+        ];
+        cases.push(case(
+            "overflow_9_long",
+            (0..9)
+                .map(|i| {
+                    let (id, name) = authors[i % authors.len()];
+                    msg(id, name, long_text)
+                })
+                .collect(),
+        ));
+
+        assert_eq!(cases.len(), 15);
+        cases
+    }
+
+    fn render(case: &Case, variant: Variant, style: QuoteBubbleStyle) -> Shot {
+        let job = QuoteRenderJob {
+            messages: case.messages.clone(),
+            scale: 2.0,
+            style,
+            output_format: QuoteOutputFormat::WebpSticker {
+                exact_512_edge: true,
+            },
+            show_role_badge: true,
+            show_topic_badge: true,
+            smart_crop: true,
+            show_avatar: variant.avatar,
+            layout_preset: variant.preset,
+            twemoji_map: case.twemoji.clone(),
+        };
+        let (rendered, info) = render_with_inspection(&job)
+            .unwrap_or_else(|err| panic!("{} / {}: {err:?}", case.name, variant.name));
+        Shot { rendered, info }
+    }
+
+    fn inside(inner: LayoutRect, outer: LayoutRect, tol: f32) -> bool {
+        inner.x >= outer.x - tol
+            && inner.y >= outer.y - tol
+            && inner.x + inner.w <= outer.x + outer.w + tol
+            && inner.y + inner.h <= outer.y + outer.h + tol
+    }
+
+    fn span_overlap(a: f32, a_len: f32, b: f32, b_len: f32) -> f32 {
+        (a + a_len).min(b + b_len) - a.max(b)
+    }
+
+    fn assert_shot(shot: &Shot, variant: Variant, ctx: &str) {
+        let Shot { rendered, info } = shot;
+        let bytes = &rendered.bytes;
+        assert!(bytes.len() >= 12, "{ctx}: truncated output");
+        assert_eq!(&bytes[0..4], b"RIFF", "{ctx}: no RIFF header");
+        assert_eq!(&bytes[8..12], b"WEBP", "{ctx}: no WEBP header");
+        let (w, h) = (rendered.width, rendered.height);
+        assert_eq!(w.max(h), 512, "{ctx}: max edge is not 512 ({w}x{h})");
+        assert!(w <= 512 && h <= 512, "{ctx}: oversized {w}x{h}");
+        assert!(bytes.len() <= 512 * 1024, "{ctx}: {} bytes", bytes.len());
+
+        let canvas = LayoutRect {
+            x: 0.0,
+            y: 0.0,
+            w: info.canvas_w as f32,
+            h: info.canvas_h as f32,
+        };
+        assert!(!info.bubbles.is_empty(), "{ctx}: no bubbles inspected");
+        for (i, b) in info.bubbles.iter().enumerate() {
+            let ctx = format!("{ctx} bubble #{i}");
+            assert!(
+                b.min_contrast_on_light >= 4.5 && b.min_contrast_on_dark >= 4.5,
+                "{ctx}: WCAG L {:.2} / D {:.2}",
+                b.min_contrast_on_light,
+                b.min_contrast_on_dark
+            );
+            assert!(
+                inside(b.bubble_rect, canvas, 2.0),
+                "{ctx}: bubble outside canvas"
+            );
+
+            if !variant.avatar {
+                assert!(
+                    b.avatar_rect.is_none(),
+                    "{ctx}: avatar present in no-avatar mode"
+                );
+            }
+            if let Some(a) = b.avatar_rect {
+                let r = b.bubble_rect;
+                assert!(
+                    span_overlap(a.x, a.w, r.x, r.w) <= 0.5
+                        || span_overlap(a.y, a.h, r.y, r.h) <= 0.5,
+                    "{ctx}: avatar overlaps bubble"
+                );
+            }
+            if let Some(badge) = b.badge_rect {
+                assert!(
+                    !b.header_line_rects.is_empty(),
+                    "{ctx}: badge present without header_line_rects"
+                );
+                for (li, line) in b.header_line_rects.iter().enumerate() {
+                    assert!(
+                        span_overlap(line.x, line.w, badge.x, badge.w) <= 0.5
+                            || span_overlap(line.y, line.h, badge.y, badge.h) <= 0.5,
+                        "{ctx}: header line #{li} overlaps badge in 2D: {line:?} vs {badge:?}"
+                    );
+                }
+            }
+
+            let inner = [
+                ("header", b.header_rect),
+                ("badge", b.badge_rect),
+                ("topic", b.topic_rect),
+                ("reply", b.reply_rect),
+                ("media", b.media_rect),
+                ("partial_quote", b.partial_quote_rect),
+                ("body", b.body_rect),
+            ];
+            let present: Vec<(&str, LayoutRect)> = inner
+                .iter()
+                .filter_map(|(name, rect)| rect.map(|r| (*name, r)))
+                .filter(|(_, r)| r.w > 0.0 && r.h > 0.0)
+                .collect();
+            for (j, (name, rect)) in present.iter().enumerate() {
+                assert!(
+                    inside(*rect, b.bubble_rect, 2.0),
+                    "{ctx}: {name} outside bubble: {rect:?} vs {:?}",
+                    b.bubble_rect
+                );
+                for (other_name, other) in present.iter().skip(j + 1) {
+                    // Header and badge are checked line by line in 2D above.
+                    if *name == "header" && *other_name == "badge" {
+                        continue;
+                    }
+                    assert!(
+                        span_overlap(rect.y, rect.h, other.y, other.h) <= 1.5,
+                        "{ctx}: {name} overlaps {other_name} vertically"
+                    );
+                }
+            }
+        }
+    }
+
+    fn header_msg(
+        sender_id: i64,
+        name: &str,
+        text: &str,
+        badge: QuoteRoleBadge,
+        with_status: bool,
+    ) -> QuoteBubbleInput {
+        let mut message = msg(sender_id, name, text);
+        message.role_badge = Some(badge);
+        message.emoji_status = with_status.then(|| QuoteStatusEmoji {
+            image: emoji_image([0xFF, 0xD2, 0x2E, 0xFF]),
+            needs_repainting: false,
+        });
+        message
+    }
+
+    fn showcase_cases() -> Vec<Case> {
+        vec![
+            case(
+                "hdr_1_inline",
+                vec![header_msg(
+                    21,
+                    "Борис Макетов",
+                    "Проверил, все четко работает!",
+                    QuoteRoleBadge::admin("админ"),
+                    false,
+                )],
+            ),
+            case(
+                "hdr_2_long_custom_tag",
+                vec![header_msg(
+                    22,
+                    "Александр Констант",
+                    "Ок",
+                    QuoteRoleBadge::admin("старший архитектор чата"),
+                    true,
+                )],
+            ),
+            case(
+                "hdr_3_two_line_inline_badge",
+                vec![header_msg(
+                    23,
+                    "Александр Оченьдлинныйникнейм Констант",
+                    "Ок",
+                    QuoteRoleBadge::owner("владелец"),
+                    true,
+                )],
+            ),
+            case(
+                "hdr_4_two_line_plus_subrow",
+                vec![header_msg(
+                    24,
+                    "Константин Христофорович Вебсанян",
+                    "Давайте оставим этот вариант по умолчанию.",
+                    QuoteRoleBadge::member("главный хранитель золотого фонда"),
+                    true,
+                )],
+            ),
+        ]
+    }
+
+    struct Labels {
+        fonts: FontSystem,
+        cache: SwashCache,
+    }
+
+    impl Labels {
+        fn new() -> Self {
+            let mut db = fontdb::Database::new();
+            if let Ok(dir) = std::env::var("FONT_DIR") {
+                for entry in std::fs::read_dir(PathBuf::from(dir))
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                {
+                    let path = entry.path();
+                    let is_font = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                        e.eq_ignore_ascii_case("ttf") || e.eq_ignore_ascii_case("otf")
+                    });
+                    if is_font {
+                        db.load_font_file(&path).expect("load font from FONT_DIR");
+                    }
+                }
+            }
+            let fonts = if db.faces().next().is_some() {
+                db.set_sans_serif_family("Noto Sans");
+                FontSystem::new_with_locale_and_db("ru-RU".to_owned(), db)
+            } else {
+                FontSystem::new()
+            };
+            Self {
+                fonts,
+                cache: SwashCache::new(),
+            }
+        }
+
+        fn draw(&mut self, pm: &mut Pixmap, text: &str, x: i64, y: i64, w: f32, rgb: [u8; 3]) {
+            let mut buffer = Buffer::new(&mut self.fonts, Metrics::new(12.0, 16.0));
+            buffer.set_size(Some(w), Some(18.0));
+            let attrs = Attrs::new().family(Family::SansSerif);
+            buffer.set_text(text, &attrs, Shaping::Advanced, None);
+            buffer.shape_until_scroll(&mut self.fonts, false);
+            let color = cosmic_text::Color::rgb(rgb[0], rgb[1], rgb[2]);
+            buffer.draw(
+                &mut self.fonts,
+                &mut self.cache,
+                color,
+                |gx, gy, gw, gh, c| {
+                    for dy in 0..gh {
+                        for dx in 0..gw {
+                            blend(
+                                pm,
+                                x + i64::from(gx) + i64::from(dx),
+                                y + i64::from(gy) + i64::from(dy),
+                                [c.r(), c.g(), c.b(), c.a()],
+                            );
+                        }
+                    }
+                },
+            );
+        }
+    }
+
+    /// Straight-alpha source over an opaque pixmap.
+    fn blend(pm: &mut Pixmap, x: i64, y: i64, src: [u8; 4]) {
+        let (w, h) = (i64::from(pm.width()), i64::from(pm.height()));
+        if x < 0 || y < 0 || x >= w || y >= h || src[3] == 0 {
+            return;
+        }
+        let idx = ((y * w + x) * 4) as usize;
+        let alpha = u32::from(src[3]);
+        let data = pm.data_mut();
+        for c in 0..3 {
+            let mixed = u32::from(src[c]) * alpha + u32::from(data[idx + c]) * (255 - alpha);
+            data[idx + c] = ((mixed + 127) / 255) as u8;
+        }
+    }
+
+    fn sheet(width: u32, height: u32, bg: [u8; 3]) -> Pixmap {
+        let mut pm = Pixmap::new(width, height).expect("contact sheet pixmap");
+        pm.fill(Color::from_rgba8(bg[0], bg[1], bg[2], 255));
+        pm
+    }
+
+    fn save_sheet(pm: &Pixmap, path: PathBuf) {
+        RgbaImage::from_raw(pm.width(), pm.height(), pm.data().to_vec())
+            .expect("sheet buffer size")
+            .save(&path)
+            .unwrap_or_else(|err| panic!("save {}: {err}", path.display()));
+    }
+
+    /// Decodes the real WebP, downscales it to `edge` and places it centered in `cell_w`.
+    fn place(pm: &mut Pixmap, shot: &Shot, x: i64, y: i64, cell_w: u32, edge: u32, bg: [u8; 3]) {
+        let decoded = image::load_from_memory(&shot.rendered.bytes)
+            .expect("decode rendered WebP")
+            .to_rgba8();
+        let factor = edge as f32 / decoded.width().max(decoded.height()) as f32;
+        let nw = ((decoded.width() as f32 * factor).round() as u32).max(1);
+        let nh = ((decoded.height() as f32 * factor).round() as u32).max(1);
+        let src = ImageRef::new(
+            decoded.width(),
+            decoded.height(),
+            decoded.as_raw(),
+            PixelType::U8x4,
+        )
+        .expect("resize source");
+        let mut dst = Image::new(nw, nh, PixelType::U8x4);
+        let opts = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Lanczos3));
+        Resizer::new()
+            .resize(&src, &mut dst, Some(&opts))
+            .expect("resize sticker");
+
+        let left = x + i64::from(cell_w.saturating_sub(nw) / 2);
+        let tone = if bg == DARK { 255 } else { 0 };
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(tone, tone, tone, 38);
+        let (fx, fy) = ((left - 1) as f32, (y - 1) as f32);
+        let (fw, fh) = ((nw + 2) as f32, (nh + 2) as f32);
+        for rect in [
+            Rect::from_xywh(fx, fy, fw, 1.0),
+            Rect::from_xywh(fx, fy + fh - 1.0, fw, 1.0),
+            Rect::from_xywh(fx, fy + 1.0, 1.0, fh - 2.0),
+            Rect::from_xywh(fx + fw - 1.0, fy + 1.0, 1.0, fh - 2.0),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            pm.fill_rect(rect, &paint, Transform::identity(), None);
+        }
+
+        for (i, px) in dst.buffer().as_chunks::<4>().0.iter().enumerate() {
+            let i = i as u32;
+            blend(pm, left + i64::from(i % nw), y + i64::from(i / nw), *px);
+        }
+    }
+
+    fn effective_px(info: &QuoteLayoutInspection, edge: u32) -> f32 {
+        edge as f32 * info.rendered_body_font_px / info.sticker_w.max(info.sticker_h).max(1) as f32
+    }
+
+    fn verdict_color(px: f32, bg: [u8; 3]) -> [u8; 3] {
+        let dark = bg == DARK;
+        if px < 9.8 {
+            if dark {
+                [0xFF, 0x7A, 0x6E]
+            } else {
+                [0xC0, 0x2B, 0x20]
+            }
+        } else if px >= 11.5 {
+            if dark {
+                [0x5E, 0xEA, 0xC0]
+            } else {
+                [0x00, 0x73, 0x66]
+            }
+        } else if dark {
+            [0xF2, 0xC9, 0x6B]
+        } else {
+            [0x8A, 0x5A, 0x00]
+        }
+    }
+
+    fn text_color(bg: [u8; 3]) -> [u8; 3] {
+        if bg == DARK {
+            [0xE6, 0xE9, 0xF2]
+        } else {
+            [0x1B, 0x1F, 0x2A]
+        }
+    }
+
+    fn format_name(info: &QuoteLayoutInspection) -> &'static str {
+        if info.is_lossless_webp { "VP8L" } else { "VP8" }
+    }
+
+    fn compare_sheet(
+        labels: &mut Labels,
+        cases: &[Case],
+        shots: &[Vec<Shot>],
+        rows: &[usize],
+        bg: [u8; 3],
+        path: PathBuf,
+    ) {
+        const CELL_W: u32 = 310;
+        const ROW_H: u32 = 264;
+        const TOP: u32 = 30;
+        let mut pm = sheet(
+            CELL_W * VARIANTS.len() as u32,
+            TOP + ROW_H * rows.len() as u32,
+            bg,
+        );
+        for (col, variant) in VARIANTS.iter().enumerate() {
+            let x = i64::from(CELL_W) * col as i64 + 10;
+            labels.draw(&mut pm, variant.name, x, 8, 290.0, text_color(bg));
+        }
+        for (row, &idx) in rows.iter().enumerate() {
+            let y = i64::from(TOP + ROW_H * row as u32);
+            let title = format!("{}. {}", idx + 1, cases[idx].name);
+            labels.draw(&mut pm, &title, 10, y + 4, 600.0, text_color(bg));
+            for (col, shot) in shots[idx].iter().enumerate() {
+                let x = i64::from(CELL_W) * col as i64;
+                place(&mut pm, shot, x, y + 26, CELL_W, 208, bg);
+                let info = &shot.info;
+                let px = info.effective_body_px_208;
+                let caption = format!(
+                    "{}x{} | {:.1} px @208 | {} стр. | {} {:.1} КиБ",
+                    shot.rendered.width,
+                    shot.rendered.height,
+                    px,
+                    info.total_body_lines,
+                    format_name(info),
+                    info.encoded_bytes_len as f32 / 1024.0
+                );
+                labels.draw(
+                    &mut pm,
+                    &caption,
+                    x + 8,
+                    y + 240,
+                    300.0,
+                    verdict_color(px, bg),
+                );
+            }
+        }
+        save_sheet(&pm, path);
+    }
+
+    fn scales_sheet(labels: &mut Labels, cases: &[Case], shots: &[Vec<Shot>], path: PathBuf) {
+        const SIZES: [u32; 4] = [160, 208, 240, 96];
+        const ROWS: [usize; 4] = [0, 2, 9, 12];
+        const ROW_H: u32 = 324;
+        let cell_w = |edge: u32| edge.max(150) + 16;
+        let width: u32 = SIZES.iter().map(|&s| cell_w(s) * 2 + 20).sum();
+        let mut pm = sheet(width, ROW_H * ROWS.len() as u32, DARK);
+        for (row, &idx) in ROWS.iter().enumerate() {
+            let y = i64::from(ROW_H * row as u32);
+            labels.draw(&mut pm, cases[idx].name, 10, y + 6, 400.0, text_color(DARK));
+            let mut x = 0i64;
+            for edge in SIZES {
+                for v in [0usize, 1] {
+                    let shot = &shots[idx][v];
+                    let w = cell_w(edge);
+                    let head = format!("{} @{edge}", VARIANTS[v].name);
+                    labels.draw(
+                        &mut pm,
+                        &head,
+                        x + 8,
+                        y + 26,
+                        w as f32 - 8.0,
+                        text_color(DARK),
+                    );
+                    place(&mut pm, shot, x, y + 48, w, edge, DARK);
+                    let px = effective_px(&shot.info, edge);
+                    let caption = format!("{px:.1} px");
+                    labels.draw(
+                        &mut pm,
+                        &caption,
+                        x + 8,
+                        y + 54 + i64::from(edge),
+                        w as f32 - 8.0,
+                        verdict_color(px, DARK),
+                    );
+                    x += i64::from(w);
+                }
+                x += 20;
+            }
+        }
+        save_sheet(&pm, path);
+    }
+
+    fn headers_showcase_sheet(
+        labels: &mut Labels,
+        cases: &[Case],
+        shots: &[Vec<Shot>],
+        path: PathBuf,
+    ) {
+        const CELL_W: u32 = 330;
+        const ROW_H: u32 = 264;
+        const TOP: u32 = 30;
+        const LIGHT_ROWS: [usize; 2] = [1, 2];
+        let width = CELL_W * VARIANTS.len() as u32;
+        let dark_h = TOP + ROW_H * cases.len() as u32;
+        let light_h = TOP + ROW_H * LIGHT_ROWS.len() as u32;
+        let mut pm = sheet(width, dark_h + light_h, DARK);
+
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(LIGHT[0], LIGHT[1], LIGHT[2], 255);
+        let band = Rect::from_xywh(0.0, dark_h as f32, width as f32, light_h as f32)
+            .expect("light band rect");
+        pm.fill_rect(band, &paint, Transform::identity(), None);
+
+        let dark_rows: Vec<usize> = (0..cases.len()).collect();
+        for (top, rows, bg) in [
+            (0u32, dark_rows.as_slice(), DARK),
+            (dark_h, LIGHT_ROWS.as_slice(), LIGHT),
+        ] {
+            for (col, variant) in VARIANTS.iter().enumerate() {
+                let x = i64::from(CELL_W) * col as i64 + 10;
+                let y = i64::from(top) + 8;
+                labels.draw(&mut pm, variant.name, x, y, 310.0, text_color(bg));
+            }
+            for (row, &idx) in rows.iter().enumerate() {
+                let y = i64::from(top + TOP + ROW_H * row as u32);
+                labels.draw(&mut pm, cases[idx].name, 10, y + 4, 600.0, text_color(bg));
+                for (col, shot) in shots[idx].iter().enumerate() {
+                    let x = i64::from(CELL_W) * col as i64;
+                    place(&mut pm, shot, x, y + 26, CELL_W, 208, bg);
+                    let info = &shot.info;
+                    let px = info.effective_body_px_208;
+                    let caption = format!(
+                        "{}x{} | {:.1} px @208 | {} стр.hdr | {} {:.1} КиБ",
+                        shot.rendered.width,
+                        shot.rendered.height,
+                        px,
+                        info.bubbles[0].header_line_rects.len(),
+                        format_name(info),
+                        info.encoded_bytes_len as f32 / 1024.0
+                    );
+                    let color = verdict_color(px, bg);
+                    labels.draw(&mut pm, &caption, x + 6, y + 240, 320.0, color);
+                }
+            }
+        }
+        save_sheet(&pm, path);
+    }
+
+    fn metrics_markdown(cases: &[Case], shots: &[Vec<Shot>], totals: &[f64; 4]) -> String {
+        let mut out = String::from(
+            "| case | variant | WxH | @160 | @208 | @240 | lines | fmt | KiB | fit | WCAG L/D |\n\
+             |---|---|---|---|---|---|---|---|---|---|---|\n",
+        );
+        for (case, row) in cases.iter().zip(shots) {
+            for (variant, shot) in VARIANTS.iter().zip(row) {
+                let info = &shot.info;
+                let light = info
+                    .bubbles
+                    .iter()
+                    .map(|b| b.min_contrast_on_light)
+                    .fold(f32::INFINITY, f32::min);
+                let dark = info
+                    .bubbles
+                    .iter()
+                    .map(|b| b.min_contrast_on_dark)
+                    .fold(f32::INFINITY, f32::min);
+                out.push_str(&format!(
+                    "| {} | {} | {}x{} | {:.1} | {:.1} | {:.1} | {} | {} | {:.1} | {} | {:.2}/{:.2} |\n",
+                    case.name,
+                    variant.name,
+                    shot.rendered.width,
+                    shot.rendered.height,
+                    info.effective_body_px_160,
+                    info.effective_body_px_208,
+                    info.effective_body_px_240,
+                    info.total_body_lines,
+                    format_name(info),
+                    info.encoded_bytes_len as f32 / 1024.0,
+                    if info.fits_readability_budget { "yes" } else { "no" },
+                    light,
+                    dark,
+                ));
+            }
+        }
+        out.push_str("\n| variant | total ms (cases 1..=14) |\n|---|---|\n");
+        for (variant, ms) in VARIANTS.iter().zip(totals) {
+            out.push_str(&format!("| {} | {ms:.1} |\n", variant.name));
+        }
+        out
+    }
+
+    #[test]
+    fn layout_bench_readability_geometry_contrast_and_contact_sheets() {
+        let cases = build_cases();
+        // Warm-up so that one-time font loading does not skew the Baseline timing.
+        let _ = render(&cases[0], VARIANTS[0], QuoteBubbleStyle::Glass);
+
+        let mut totals = [0.0f64; 4];
+        let mut shots: Vec<Vec<Shot>> = Vec::with_capacity(cases.len());
+        for (idx, case) in cases.iter().enumerate() {
+            let mut row = Vec::with_capacity(VARIANTS.len());
+            for (v, &variant) in VARIANTS.iter().enumerate() {
+                let started = Instant::now();
+                let shot = render(case, variant, QuoteBubbleStyle::Glass);
+                if idx < 14 {
+                    totals[v] += started.elapsed().as_secs_f64() * 1000.0;
+                    assert_shot(&shot, variant, &format!("{} / {}", case.name, variant.name));
+                } else if variant.preset == QuoteLayoutPreset::Compact {
+                    assert!(
+                        !shot.info.fits_readability_budget,
+                        "{} / {}: overflow case reported as readable ({:.2} px)",
+                        case.name, variant.name, shot.info.effective_body_px_208
+                    );
+                }
+                row.push(shot);
+            }
+            shots.push(row);
+        }
+
+        for idx in [0usize, 2, 8, 12] {
+            for &variant in &VARIANTS {
+                let shot = render(&cases[idx], variant, QuoteBubbleStyle::Classic);
+                let ctx = format!("{} / {} / Classic", cases[idx].name, variant.name);
+                assert_shot(&shot, variant, &ctx);
+            }
+        }
+
+        let phrase = &shots[2];
+        assert!(
+            phrase[0].info.effective_body_px_208 < 9.5,
+            "Baseline phrase_medium: {:.2} px",
+            phrase[0].info.effective_body_px_208
+        );
+        for v in 1..VARIANTS.len() {
+            assert!(
+                phrase[v].info.effective_body_px_208 >= 11.5,
+                "{} phrase_medium: {:.2} px",
+                VARIANTS[v].name,
+                phrase[v].info.effective_body_px_208
+            );
+        }
+        for idx in [0usize, 2, 9] {
+            for v in [1usize, 3] {
+                assert!(
+                    shots[idx][v].info.is_lossless_webp,
+                    "{} / {}: expected lossless WebP",
+                    cases[idx].name, VARIANTS[v].name
+                );
+            }
+        }
+
+        assert_eq!(cases[1].name, "short_long_name");
+        for v in [1usize, 2] {
+            assert_eq!(
+                shots[1][v].info.bubbles[0].header_line_rects.len(),
+                2,
+                "{} / {}: expected a two-line header",
+                cases[1].name,
+                VARIANTS[v].name
+            );
+        }
+
+        let spam = case(
+            "header_spam_nickname",
+            vec![header_msg(
+                20,
+                "ОченьдлинныйспамникнеймКоторыйНеВлезетВДвеСтрокиНиПриКакомРазумномМасштабеИОбязанУсекаться",
+                "Ок",
+                QuoteRoleBadge::owner("владелец"),
+                true,
+            )],
+        );
+        let spam_shot = render(&spam, VARIANTS[1], QuoteBubbleStyle::Glass);
+        assert_shot(&spam_shot, VARIANTS[1], "header_spam_nickname / Compact");
+        let spam_lines = spam_shot.info.bubbles[0].header_line_rects.len();
+        assert!(
+            (1..=2).contains(&spam_lines),
+            "header_spam_nickname / Compact: {spam_lines} header lines"
+        );
+
+        let showcase = showcase_cases();
+        let showcase_shots: Vec<Vec<Shot>> = showcase
+            .iter()
+            .map(|case| {
+                VARIANTS
+                    .iter()
+                    .map(|&variant| {
+                        let shot = render(case, variant, QuoteBubbleStyle::Glass);
+                        let ctx = format!("{} / {}", case.name, variant.name);
+                        assert_shot(&shot, variant, &ctx);
+                        shot
+                    })
+                    .collect()
+            })
+            .collect();
+
+        println!(
+            "layout_bench ms (cases 1..=14): Baseline {:.1}, Compact {:.1}, Wide {:.1}, Compact /q na {:.1}",
+            totals[0], totals[1], totals[2], totals[3]
+        );
+
+        let Ok(dir) = std::env::var("QUOTE_CONTACT_SHEET_DIR") else {
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).expect("create contact sheet dir");
+        let mut labels = Labels::new();
+        let pages: [(&str, &[usize], [u8; 3]); 4] = [
+            ("compare_dark_p1.png", &[0, 1, 2, 3, 4], DARK),
+            ("compare_dark_p2.png", &[5, 6, 7, 8, 9], DARK),
+            ("compare_dark_p3.png", &[10, 11, 12, 13, 14], DARK),
+            ("compare_light_p1.png", &[0, 1, 2, 8, 9], LIGHT),
+        ];
+        for (file, rows, bg) in pages {
+            compare_sheet(&mut labels, &cases, &shots, rows, bg, dir.join(file));
+        }
+        scales_sheet(&mut labels, &cases, &shots, dir.join("scales_dark.png"));
+        headers_showcase_sheet(
+            &mut labels,
+            &showcase,
+            &showcase_shots,
+            dir.join("headers_wrap_showcase.png"),
+        );
+        std::fs::write(
+            dir.join("metrics_summary.md"),
+            metrics_markdown(&cases, &shots, &totals),
+        )
+        .expect("write metrics_summary.md");
+    }
 }

@@ -17,10 +17,7 @@ use moka::sync::Cache as SyncCache;
 use serde::{Deserialize, Serialize};
 use teloxide::payloads::{AnswerCallbackQuerySetters, EditMessageReplyMarkupSetters};
 use teloxide::prelude::*;
-use teloxide::types::{
-    ChatId, InlineKeyboardButton, InlineKeyboardMarkup, InputFile, InputSticker, MessageId,
-    StickerFormat, ThreadId, UserId,
-};
+use teloxide::types::{ChatId, InlineKeyboardButton, InlineKeyboardMarkup, MessageId, ThreadId};
 use tokio::sync::Mutex;
 use tracing::warn;
 
@@ -29,16 +26,21 @@ use crate::bot::telegram::{
     CONTENT_AUTO_CLEANUP_SECS, append_delete_button, extract_delete_owner, is_chat_admin_cached,
     is_group_chat, lookup_command_owner, record_bot_message_owner, record_bot_message_trigger,
     record_bot_reply_group, schedule_linked_message_cleanup, send_ephemeral_html_keep_parent,
-    send_webp_sticker,
+    send_png_photo_with_markup, send_webp_sticker, send_webp_sticker_with_markup,
 };
 use crate::bot::{AppBot, AppState};
 use crate::db::archive::{self, ArchivedMessage};
 use crate::db::quotes;
 use crate::error::AppResult;
 use crate::features::text::escape_html;
-use crate::observability::{StickerPackOp, StickerPackOutcome};
-use crate::render::{QuoteBubbleStyle, QuoteOutputFormat, QuoteRenderJob, QuoteStatusEmoji};
+use crate::render::{
+    QuoteBubbleStyle, QuoteLayoutPreset, QuoteOutputFormat, QuoteRenderJob, QuoteStatusEmoji,
+};
 
+use super::overflow::{
+    QuoteSeriesChunk, build_series_chunks_bubbles, peek_pending_quote_overflow,
+    put_back_pending_quote_overflow, take_pending_quote_overflow,
+};
 use super::pack_helpers::{PACK_OWNER_NOTICE, private_start_pack_keyboard};
 use super::packs::{PendingPackCreation, store_pending_pack};
 use super::render::{
@@ -61,6 +63,10 @@ fn quote_action_cooldown_cache() -> &'static SyncCache<(i64, i32, u8), ()> {
     })
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(super) struct StoredQuoteContext {
     pub message_ids: Vec<i32>,
@@ -78,6 +84,12 @@ pub(super) struct StoredQuoteContext {
     pub is_group: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_message_id: Option<i32>,
+    #[serde(default = "default_true")]
+    pub show_avatar: bool,
+    #[serde(default)]
+    pub layout_v2: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub series_chunks: Vec<super::overflow::QuoteSeriesChunk>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,9 +102,23 @@ pub(super) struct StoredFallbackBubble {
     pub avatar_user_id: Option<i64>,
 }
 
-pub(super) fn group_quote_keyboard(votes: i64, saved: bool) -> InlineKeyboardMarkup {
+pub(super) fn group_quote_keyboard(
+    votes: i64,
+    saved: bool,
+    series_len: usize,
+) -> InlineKeyboardMarkup {
+    let n = series_len.max(1);
     let pack_btn = if saved {
-        InlineKeyboardButton::callback("✅ В паке", "qt:done")
+        if n > 1 {
+            InlineKeyboardButton::callback(format!("✅ Серия в паке ({n} шт.)"), "qt:done")
+        } else {
+            InlineKeyboardButton::callback("✅ В паке", "qt:done")
+        }
+    } else if n > 1 {
+        InlineKeyboardButton::callback(
+            format!("📌 Серию в пак ({n} шт.) ({votes}/{PACK_VOTE_THRESHOLD})"),
+            "qt:v",
+        )
     } else {
         InlineKeyboardButton::callback(format!("📌 В пак ({votes}/{PACK_VOTE_THRESHOLD})"), "qt:v")
     };
@@ -114,10 +140,24 @@ pub(super) fn quote_controls_keyboard(
     votes: i64,
     saved: bool,
     is_group: bool,
+    series_len: usize,
 ) -> InlineKeyboardMarkup {
+    let n = series_len.max(1);
     let prefix = format!("qt:{sticker_msg_id}:");
     let pack_btn = if saved {
-        InlineKeyboardButton::callback("✅ В паке", format!("{prefix}done"))
+        if n > 1 {
+            InlineKeyboardButton::callback(
+                format!("✅ Серия в паке ({n} шт.)"),
+                format!("{prefix}done"),
+            )
+        } else {
+            InlineKeyboardButton::callback("✅ В паке", format!("{prefix}done"))
+        }
+    } else if n > 1 {
+        InlineKeyboardButton::callback(
+            format!("📌 Серию в пак ({n} шт.) ({votes}/{PACK_VOTE_THRESHOLD})"),
+            format!("{prefix}v"),
+        )
     } else {
         InlineKeyboardButton::callback(
             format!("📌 В пак ({votes}/{PACK_VOTE_THRESHOLD})"),
@@ -147,15 +187,16 @@ fn quote_keyboard_for(
     is_group: bool,
     votes: i64,
     saved: bool,
+    series_len: usize,
 ) -> InlineKeyboardMarkup {
     if legacy {
         if is_group {
-            group_quote_keyboard(votes, saved)
+            group_quote_keyboard(votes, saved, series_len)
         } else {
             dm_quote_keyboard()
         }
     } else {
-        let kb = quote_controls_keyboard(sticker_msg_id, votes, saved, is_group);
+        let kb = quote_controls_keyboard(sticker_msg_id, votes, saved, is_group, series_len);
         if is_group {
             let owner_uid = extract_delete_owner(panel_msg)
                 .or_else(|| state.bot_message_owners.get(&(chat_id.0, panel_msg.id.0)))
@@ -224,11 +265,22 @@ pub(super) async fn send_quote_sticker_with_controls(
         record_bot_message_trigger(state, chat_id, sent.id, effective_trigger);
     }
     let controls = if ctx_saved {
-        let kb = quote_controls_keyboard(sent.id.0, 0, false, ctx.is_group);
+        let kb = quote_controls_keyboard(
+            sent.id.0,
+            0,
+            false,
+            ctx.is_group,
+            ctx.series_chunks.len().max(1),
+        );
         let kb = if ctx.is_group {
             append_delete_button(kb, owner_uid.unwrap_or(0), Some(sent.id.0))
         } else {
             kb
+        };
+        let panel_text = if ctx.series_chunks.len() > 1 {
+            format!("👇 Действия с серией ({} шт.)", ctx.series_chunks.len())
+        } else {
+            QUOTE_CONTROLS_TEXT.to_owned()
         };
         match super::send_html_kb_message(
             bot,
@@ -236,7 +288,7 @@ pub(super) async fn send_quote_sticker_with_controls(
             chat_id,
             thread_id,
             Some(sent.id),
-            QUOTE_CONTROLS_TEXT,
+            &panel_text,
             kb,
         )
         .await
@@ -298,6 +350,456 @@ pub(super) async fn send_quote_sticker_with_controls(
     Ok(())
 }
 
+/// Отправляет серию из 2..=4 стикеров и одну общую панель действий.
+///
+/// Первый стикер отвечает на `reply_to`, остальные уходят в тот же тред без reply.
+/// Контекст серии сохраняется только под id последнего стикера, панель приходит
+/// в ответ на него, а автоочистка покрывает всю серию и панель.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn send_quote_series_with_controls(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: ChatId,
+    thread_id: Option<ThreadId>,
+    reply_to: Option<MessageId>,
+    webp_list: Vec<Vec<u8>>,
+    stored_ctx: Option<&StoredQuoteContext>,
+    chunks: &[QuoteSeriesChunk],
+    source_message_id: Option<i32>,
+    command_msg_id: Option<MessageId>,
+) -> AppResult<()> {
+    let total = webp_list.len();
+    let series_len = total.max(1);
+    let is_group = stored_ctx.map(|c| c.is_group).unwrap_or(chat_id.0 < 0);
+    let group_self_quote = stored_ctx.is_none();
+    let effective_trigger = if group_self_quote {
+        command_msg_id
+    } else {
+        let ctx_trigger = stored_ctx
+            .and_then(|c| c.command_message_id)
+            .filter(|&id| id > 0)
+            .map(MessageId);
+        command_msg_id.or(ctx_trigger)
+    };
+    let owner_uid = if is_group {
+        lookup_command_owner(state, chat_id, effective_trigger)
+    } else {
+        None
+    };
+    let cleanup_scheduled = is_group
+        && state
+            .chat_settings()
+            .auto_cleanup_secs(chat_id.0)
+            .await
+            .unwrap_or(0)
+            > 0;
+
+    let mut payload_ctx = stored_ctx.cloned();
+    if let Some(ref mut ctx) = payload_ctx {
+        ctx.series_chunks = chunks.to_vec();
+    }
+
+    let mut all_ids: Vec<i32> = Vec::with_capacity(series_len);
+    let mut panel_id: Option<MessageId> = None;
+
+    for (idx, bytes) in webp_list.into_iter().enumerate() {
+        let is_last = idx + 1 == total;
+        let target_reply = if idx == 0 { reply_to } else { None };
+        let send_result = if group_self_quote && is_last {
+            let kb = append_delete_button(
+                InlineKeyboardMarkup::default(),
+                owner_uid.unwrap_or(0),
+                None,
+            );
+            send_webp_sticker_with_markup(
+                bot,
+                &state.metrics,
+                chat_id,
+                thread_id,
+                target_reply,
+                bytes,
+                Some(kb),
+            )
+            .await
+        } else {
+            send_webp_sticker(bot, &state.metrics, chat_id, thread_id, target_reply, bytes).await
+        };
+        let sent = match send_result {
+            Ok(sent) => sent,
+            Err(err) => {
+                for id in &all_ids {
+                    let _ = bot.delete_message(chat_id, MessageId(*id)).await;
+                }
+                return Err(err);
+            }
+        };
+        all_ids.push(sent.id.0);
+        if is_group {
+            record_bot_message_owner(state, chat_id, sent.id, owner_uid);
+            record_bot_message_trigger(state, chat_id, sent.id, effective_trigger);
+        }
+
+        if !is_last {
+            continue;
+        }
+
+        let mut ctx_saved = false;
+        if let Some(ctx) = payload_ctx.as_ref() {
+            match serde_json::to_value(ctx) {
+                Ok(payload) => {
+                    if let Err(err) = quotes::save_quote_sticker_context(
+                        state.db.pool(),
+                        chat_id.0,
+                        sent.id.0,
+                        source_message_id,
+                        thread_id.map(|t| i64::from(t.0.0)),
+                        &payload,
+                        QUOTE_CONTEXT_TTL_SECS,
+                    )
+                    .await
+                    {
+                        warn!(chat_id = chat_id.0, error = %err, "failed saving quote series context");
+                    } else {
+                        ctx_saved = true;
+                    }
+                }
+                Err(err) => {
+                    warn!(chat_id = chat_id.0, error = %err, "failed serializing quote series context");
+                }
+            }
+        }
+
+        if ctx_saved {
+            let panel_text = if is_group && series_len > 1 {
+                format!("👇 Действия с серией ({series_len} шт.)")
+            } else {
+                QUOTE_CONTROLS_TEXT.to_owned()
+            };
+            let mut kb = quote_controls_keyboard(sent.id.0, 0, false, is_group, series_len);
+            if is_group {
+                kb = append_delete_button(kb, owner_uid.unwrap_or(0), Some(sent.id.0));
+            }
+            match super::send_html_kb_message(
+                bot,
+                &state.metrics,
+                chat_id,
+                thread_id,
+                Some(sent.id),
+                &panel_text,
+                kb,
+            )
+            .await
+            {
+                Ok(controls) => {
+                    if is_group {
+                        record_bot_message_owner(state, chat_id, controls.id, owner_uid);
+                        record_bot_message_trigger(state, chat_id, controls.id, effective_trigger);
+                    }
+                    all_ids.push(controls.id.0);
+                    panel_id = Some(controls.id);
+                }
+                Err(err) => {
+                    warn!(chat_id = chat_id.0, error = %err, "failed sending quote series controls");
+                }
+            }
+        }
+    }
+
+    if is_group && !all_ids.is_empty() {
+        record_bot_reply_group(state, chat_id, &all_ids);
+    }
+    if cleanup_scheduled && !all_ids.is_empty() {
+        let ttl = Duration::from_secs(CONTENT_AUTO_CLEANUP_SECS);
+        for id in &all_ids {
+            if let Err(err) = schedule_linked_message_cleanup(
+                bot,
+                state,
+                chat_id,
+                MessageId(*id),
+                ttl,
+                effective_trigger,
+                effective_trigger.or(panel_id),
+            )
+            .await
+            {
+                warn!(chat_id = chat_id.0, error = %err, "failed scheduling quote series cleanup");
+            }
+        }
+    }
+    let _ = panel_id;
+    Ok(())
+}
+
+/// Callback переполнения цитаты: `qt:ov:<img|sp|x>:<token>`.
+///
+/// Авторизация fail-closed: кнопка обслуживается только автором команды или
+/// админом чата, чужие нажатия получают alert и не удаляют кеш.
+async fn handle_quote_overflow_callback(
+    bot: &AppBot,
+    state: &AppState,
+    q: &CallbackQuery,
+    action: &str,
+    token: &str,
+) -> AppResult<()> {
+    let Some(msg) = q.regular_message() else {
+        let _ = bot.answer_callback_query(q.id.clone()).await;
+        return Ok(());
+    };
+    let chat_id = msg.chat.id;
+    let thread_id = msg.thread_id;
+    let prompt_msg_id = msg.id;
+
+    let Some(peeked) = peek_pending_quote_overflow(token) else {
+        let _ = bot
+            .answer_callback_query(q.id.clone())
+            .text("Кнопка устарела.")
+            .show_alert(true)
+            .await;
+        return Ok(());
+    };
+    if peeked.chat_id != chat_id.0 {
+        let _ = bot
+            .answer_callback_query(q.id.clone())
+            .text("Кнопка устарела.")
+            .show_alert(true)
+            .await;
+        return Ok(());
+    }
+
+    let is_group = is_group_chat(&msg.chat);
+    let authorized = if is_group {
+        peeked
+            .owner_user_id
+            .is_some_and(|owner| owner == q.from.id.0 as i64)
+            || is_chat_admin_cached(bot, state, chat_id, q.from.id).await
+    } else {
+        chat_id.0 == q.from.id.0 as i64
+    };
+    if !authorized {
+        let _ = bot
+            .answer_callback_query(q.id.clone())
+            .text("Эту кнопку может нажать только автор команды или администратор.")
+            .show_alert(true)
+            .await;
+        return Ok(());
+    }
+
+    let pending = match take_pending_quote_overflow(token) {
+        Some(pending) => pending,
+        None => {
+            let _ = bot
+                .answer_callback_query(q.id.clone())
+                .text("Кнопка устарела.")
+                .show_alert(true)
+                .await;
+            return Ok(());
+        }
+    };
+
+    let group_with_trigger = pending.is_group && chat_id.0 < 0;
+    let thread_id = pending.thread_id.or(thread_id);
+    let trigger_msg = pending.command_msg_id;
+    let owner_uid = if group_with_trigger {
+        lookup_command_owner(state, chat_id, trigger_msg)
+    } else {
+        None
+    };
+    let reply_target = pending.reply_to;
+    let cleanup_scheduled = state
+        .chat_settings()
+        .auto_cleanup_secs(chat_id.0)
+        .await
+        .unwrap_or(0)
+        > 0;
+    let delete_command_after = pending.is_group
+        && trigger_msg.is_some()
+        && !cleanup_scheduled
+        && state
+            .chat_settings()
+            .delete_trigger_commands(chat_id.0)
+            .await
+            .unwrap_or(false);
+
+    if action == "img" {
+        let Ok(_permit) = state.renderer.try_admit() else {
+            put_back_pending_quote_overflow(token.to_owned(), pending);
+            let _ = bot
+                .answer_callback_query(q.id.clone())
+                .text("Рендерер занят, попробуйте через пару секунд.")
+                .show_alert(true)
+                .await;
+            return Ok(());
+        };
+        let _ = bot
+            .answer_callback_query(q.id.clone())
+            .text("Готовлю картинку…")
+            .await;
+        let twemoji_texts = collect_twemoji_texts(&pending.bubbles);
+        let twemoji_map = state
+            .assets
+            .prefetch_twemojis_for_texts(twemoji_texts)
+            .await;
+        let job = QuoteRenderJob {
+            messages: pending.bubbles.clone(),
+            scale: state.cfg.quotes.default_scale.clamp(1.0, 4.0),
+            style: pending.style,
+            output_format: QuoteOutputFormat::BackdropPhoto {
+                backdrop: pending.backdrop,
+            },
+            show_role_badge: pending.show_role_badge,
+            show_topic_badge: pending.show_topic_badge,
+            smart_crop: pending.smart_crop,
+            show_avatar: pending.show_avatar,
+            layout_preset: pending.layout_preset,
+            twemoji_map,
+        };
+        let photo = match state.renderer.render(job).await {
+            Ok(photo) => photo,
+            Err(err) => {
+                put_back_pending_quote_overflow(token.to_owned(), Arc::clone(&pending));
+                state.metrics.record_quote_render_failure();
+                warn!(target: super::LOG_TARGET, error = %err, "quote overflow photo render failed");
+                let _ = send_ephemeral_html_keep_parent(
+                    bot,
+                    state,
+                    chat_id,
+                    thread_id,
+                    reply_target,
+                    "Не удалось сделать картинку. Попробуйте еще раз.",
+                )
+                .await;
+                return Ok(());
+            }
+        };
+        let markup = if group_with_trigger {
+            let kb = append_delete_button(
+                InlineKeyboardMarkup::default(),
+                owner_uid.unwrap_or(0),
+                None,
+            );
+            Some(kb)
+        } else {
+            None
+        };
+        let sent = match send_png_photo_with_markup(
+            bot,
+            &state.metrics,
+            chat_id,
+            thread_id,
+            reply_target,
+            photo.bytes,
+            markup,
+        )
+        .await
+        {
+            Ok(sent) => sent,
+            Err(err) => {
+                put_back_pending_quote_overflow(token.to_owned(), Arc::clone(&pending));
+                warn!(target: super::LOG_TARGET, error = %err, "quote overflow photo send failed");
+                let _ = send_ephemeral_html_keep_parent(
+                    bot,
+                    state,
+                    chat_id,
+                    thread_id,
+                    reply_target,
+                    "Не удалось отправить картинку. Попробуйте еще раз.",
+                )
+                .await;
+                return Ok(());
+            }
+        };
+        let _ = super::super::telegram::cancel_message_cleanup(state, chat_id, prompt_msg_id).await;
+        let _ = bot.delete_message(chat_id, prompt_msg_id).await;
+        if group_with_trigger {
+            record_bot_message_owner(state, chat_id, sent.id, owner_uid);
+            record_bot_message_trigger(state, chat_id, sent.id, trigger_msg);
+        }
+        let _ = crate::bot::telegram::schedule_content_message_cleanup(
+            bot,
+            state,
+            chat_id,
+            sent.id,
+            trigger_msg,
+            trigger_msg.or(Some(sent.id)),
+        )
+        .await;
+        if delete_command_after && let Some(cmd) = trigger_msg {
+            let _ = bot.delete_message(chat_id, cmd).await;
+        }
+        return Ok(());
+    }
+
+    if action == "sp" {
+        let Some(plan) = pending.split_plan.as_ref() else {
+            // План разбивки не сохранен: возвращаем pending в кеш, чтобы
+            // повторное нажатие той же кнопки не получило устаревший токен.
+            put_back_pending_quote_overflow(token.to_owned(), Arc::clone(&pending));
+            let _ = bot
+                .answer_callback_query(q.id.clone())
+                .text("Не удалось разбить цитату на читаемые стикеры.")
+                .show_alert(true)
+                .await;
+            return Ok(());
+        };
+        let _ = bot
+            .answer_callback_query(q.id.clone())
+            .text("Отправляю серию…")
+            .await;
+        let webp_list = plan.rendered_bytes.clone();
+        let chunks = plan.chunks.clone();
+        if let Err(err) = send_quote_series_with_controls(
+            bot,
+            state,
+            chat_id,
+            thread_id,
+            reply_target,
+            webp_list,
+            pending.stored_ctx.as_ref(),
+            &chunks,
+            pending.source_message_id,
+            trigger_msg,
+        )
+        .await
+        {
+            put_back_pending_quote_overflow(token.to_owned(), Arc::clone(&pending));
+            warn!(target: super::LOG_TARGET, error = %err, "quote overflow series send failed");
+            let _ = send_ephemeral_html_keep_parent(
+                bot,
+                state,
+                chat_id,
+                thread_id,
+                reply_target,
+                "Не удалось отправить серию стикеров. Попробуйте еще раз.",
+            )
+            .await;
+            return Ok(());
+        }
+        let _ = super::super::telegram::cancel_message_cleanup(state, chat_id, prompt_msg_id).await;
+        let _ = bot.delete_message(chat_id, prompt_msg_id).await;
+        if delete_command_after && let Some(cmd) = trigger_msg {
+            let _ = bot.delete_message(chat_id, cmd).await;
+        }
+        return Ok(());
+    }
+
+    if action == "x" {
+        let _ = bot
+            .answer_callback_query(q.id.clone())
+            .text("Отменено")
+            .await;
+        let _ = super::super::telegram::cancel_message_cleanup(state, chat_id, prompt_msg_id).await;
+        let _ = bot.delete_message(chat_id, prompt_msg_id).await;
+        if delete_command_after && let Some(cmd) = trigger_msg {
+            let _ = bot.delete_message(chat_id, cmd).await;
+        }
+        return Ok(());
+    }
+
+    put_back_pending_quote_overflow(token.to_owned(), pending);
+    let _ = bot.answer_callback_query(q.id.clone()).await;
+    Ok(())
+}
+
 /// Обрабатывает callback кнопок цитаты: `qt:<sticker_msg_id>:<s|p|v|t|done>` для
 /// панели-сообщения и legacy `qt:<s|p|v|t|done>` для старых кнопок на стикере.
 pub async fn handle_quote_action_callback(
@@ -313,6 +815,16 @@ pub async fn handle_quote_action_callback(
         let _ = bot.answer_callback_query(q.id.clone()).await;
         return Ok(());
     };
+
+    if let Some(spec) = rest.strip_prefix("ov:") {
+        let (action, token) = spec.split_once(':').unwrap_or((spec, ""));
+        return handle_quote_overflow_callback(bot, state, q, action, token).await;
+    }
+    if let Some(spec) = rest.strip_prefix("qso:") {
+        let (action, token) = spec.split_once(':').unwrap_or((spec, ""));
+        return super::pack_stickers::handle_qs_overflow_callback(bot, state, q, action, token)
+            .await;
+    }
 
     // Панель-сообщение несет id исходного стикера в callback data:
     // `qt:<sticker_msg_id>:<action>`. Если id нет — это legacy-кнопка прямо на
@@ -434,6 +946,54 @@ pub async fn handle_quote_action_callback(
                 return Ok(());
             }
 
+            let layout = if stored.layout_v2 {
+                QuoteLayoutPreset::default()
+            } else {
+                QuoteLayoutPreset::Baseline
+            };
+            if stored.series_chunks.len() > 1 {
+                let chunks_per_sticker =
+                    build_series_chunks_bubbles(&bubbles, &stored.series_chunks);
+                let mut webp_list = Vec::with_capacity(chunks_per_sticker.len());
+                for chunk_bubbles in chunks_per_sticker {
+                    let twemoji_texts = collect_twemoji_texts(&chunk_bubbles);
+                    let twemoji_map = state
+                        .assets
+                        .prefetch_twemojis_for_texts(twemoji_texts)
+                        .await;
+                    let job = QuoteRenderJob {
+                        messages: chunk_bubbles,
+                        scale: state.cfg.quotes.default_scale.clamp(1.0, 4.0),
+                        style: QuoteBubbleStyle::from_db(&stored.style),
+                        output_format: QuoteOutputFormat::WebpSticker {
+                            exact_512_edge: false,
+                        },
+                        show_role_badge: stored.show_role_badge,
+                        show_topic_badge: stored.show_topic_badge,
+                        smart_crop: stored.smart_crop,
+                        show_avatar: stored.show_avatar,
+                        layout_preset: layout,
+                        twemoji_map,
+                    };
+                    let rendered = state.renderer.render(job).await?;
+                    webp_list.push(rendered.bytes);
+                }
+                send_quote_series_with_controls(
+                    bot,
+                    state,
+                    chat_id,
+                    thread_id,
+                    Some(MessageId(sticker_msg_id)),
+                    webp_list,
+                    Some(&stored),
+                    &stored.series_chunks,
+                    row.source_message_id,
+                    None,
+                )
+                .await?;
+                return Ok(());
+            }
+
             let twemoji_texts = collect_twemoji_texts(&bubbles);
             let twemoji_map = state
                 .assets
@@ -449,6 +1009,8 @@ pub async fn handle_quote_action_callback(
                 show_role_badge: stored.show_role_badge,
                 show_topic_badge: stored.show_topic_badge,
                 smart_crop: stored.smart_crop,
+                show_avatar: stored.show_avatar,
+                layout_preset: layout,
                 twemoji_map,
             };
             let rendered = state.renderer.render(job).await?;
@@ -478,6 +1040,7 @@ pub async fn handle_quote_action_callback(
                 return Ok(());
             }
             let is_admin = is_chat_admin_cached(bot, state, chat_id, q.from.id).await;
+            let series_len = stored.series_chunks.len().max(1);
             let (inserted, votes) = quotes::record_quote_pack_vote(
                 state.db.pool(),
                 chat_id.0,
@@ -513,6 +1076,7 @@ pub async fn handle_quote_action_callback(
                             is_group,
                             votes_now,
                             saved_now,
+                            series_len,
                         ))
                         .await;
                 }
@@ -525,7 +1089,9 @@ pub async fn handle_quote_action_callback(
                     .await
                     .ok()
                     .flatten()
-                    .is_some_and(|p| p.sticker_count < MAX_REGULAR_STICKERS_PER_PACK);
+                    .is_some_and(|p| {
+                        p.sticker_count + (series_len as i32) <= MAX_REGULAR_STICKERS_PER_PACK
+                    });
                 if has_room {
                     active_quote_pack_offers().invalidate(&(chat_id.0, sticker_msg_id));
                 } else {
@@ -566,6 +1132,7 @@ pub async fn handle_quote_action_callback(
                     pack_title,
                     pack_name,
                     count,
+                    series_len: added_len,
                 }) => {
                     active_quote_pack_offers().invalidate(&(chat_id.0, sticker_msg_id));
                     let _ = bot
@@ -579,14 +1146,23 @@ pub async fn handle_quote_action_callback(
                             is_group,
                             votes.max(PACK_VOTE_THRESHOLD),
                             true,
+                            series_len,
                         ))
                         .await;
-                    let html = format!(
-                        "✅ Цитата добавлена в стикерпак <a href=\"https://t.me/addstickers/{}\">{}</a> ({count}/{MAX_REGULAR_STICKERS_PER_PACK}).",
-                        escape_html(&pack_name),
-                        escape_html(&pack_title),
-                    );
-                    send_ephemeral_html_keep_parent(
+                    let html = if added_len > 1 {
+                        format!(
+                            "✅ Серия из {added_len} стикеров добавлена в стикерпак <a href=\"https://t.me/addstickers/{}\">{}</a> ({count}/{MAX_REGULAR_STICKERS_PER_PACK}).",
+                            escape_html(&pack_name),
+                            escape_html(&pack_title),
+                        )
+                    } else {
+                        format!(
+                            "✅ Цитата добавлена в стикерпак <a href=\"https://t.me/addstickers/{}\">{}</a> ({count}/{MAX_REGULAR_STICKERS_PER_PACK}).",
+                            escape_html(&pack_name),
+                            escape_html(&pack_title),
+                        )
+                    };
+                    let _ = send_ephemeral_html_keep_parent(
                         bot,
                         state,
                         chat_id,
@@ -594,7 +1170,7 @@ pub async fn handle_quote_action_callback(
                         Some(msg.id),
                         &html,
                     )
-                    .await?;
+                    .await;
                 }
                 Ok(SaveVoteOutcome::NoActivePack { quote }) => {
                     let _ =
@@ -611,6 +1187,7 @@ pub async fn handle_quote_action_callback(
                             is_group,
                             votes,
                             false,
+                            series_len,
                         ))
                         .await;
                     offer_pack_for_voted_quote(
@@ -625,10 +1202,23 @@ pub async fn handle_quote_action_callback(
                     )
                     .await?;
                 }
-                Ok(SaveVoteOutcome::PackFull { pack_title, quote }) => {
+                Ok(SaveVoteOutcome::PackFull {
+                    pack_title,
+                    free_slots,
+                    quote,
+                }) => {
                     let _ =
                         quotes::unclaim_quote_pack_save(state.db.pool(), chat_id.0, sticker_msg_id)
                             .await;
+                    let need = quote.webp_list.len();
+                    let intro = if free_slots > 0 && need > 1 {
+                        format!(
+                            "В паке «{}» осталось {free_slots} из 120 мест, а для серии нужно {need}. Удалите лишние стикеры через /qd или создайте новый пак под всю серию целиком.",
+                            escape_html(&pack_title),
+                        )
+                    } else {
+                        format!("Пак «{}» заполнен (120/120).", escape_html(&pack_title))
+                    };
                     let _ = bot
                         .edit_message_reply_markup(chat_id, msg.id)
                         .reply_markup(quote_keyboard_for(
@@ -640,9 +1230,9 @@ pub async fn handle_quote_action_callback(
                             is_group,
                             votes,
                             false,
+                            series_len,
                         ))
                         .await;
-                    let intro = format!("Пак «{}» заполнен (120/120).", escape_html(&pack_title));
                     offer_pack_for_voted_quote(
                         bot,
                         state,
@@ -654,6 +1244,39 @@ pub async fn handle_quote_action_callback(
                         &intro,
                     )
                     .await?;
+                }
+                Ok(SaveVoteOutcome::PartialRollback {
+                    pack_title,
+                    pack_name,
+                }) => {
+                    let _ = bot
+                        .edit_message_reply_markup(chat_id, msg.id)
+                        .reply_markup(quote_keyboard_for(
+                            state,
+                            chat_id,
+                            msg,
+                            sticker_msg_id,
+                            legacy,
+                            is_group,
+                            votes.max(PACK_VOTE_THRESHOLD),
+                            true,
+                            series_len,
+                        ))
+                        .await;
+                    let _ = send_ephemeral_html_keep_parent(
+                        bot,
+                        state,
+                        chat_id,
+                        thread_id,
+                        Some(msg.id),
+                        &format!(
+                            "⚠️ Добавление серии в пак завершилось с частичным откатом: в паке могут остаться лишние стикеры. Удалите их вручную через <code>/qd</code>, ответив на стикер.\n\
+                             Пак: <a href=\"https://t.me/addstickers/{}\">{}</a>",
+                            escape_html(&pack_name),
+                            escape_html(&pack_title),
+                        ),
+                    )
+                    .await;
                 }
                 Err(err) => {
                     let _ =
@@ -670,6 +1293,7 @@ pub async fn handle_quote_action_callback(
                             is_group,
                             votes,
                             false,
+                            series_len,
                         ))
                         .await;
                     warn!(chat_id = chat_id.0, error = %err, "failed saving voted quote to pack");
@@ -693,7 +1317,7 @@ pub async fn handle_quote_action_callback(
 }
 
 struct RenderedVoteQuote {
-    webp_bytes: Vec<u8>,
+    webp_list: Vec<Vec<u8>>,
     emoji: String,
     author_user_id: Option<i64>,
 }
@@ -703,13 +1327,19 @@ enum SaveVoteOutcome {
         pack_title: String,
         pack_name: String,
         count: i32,
+        series_len: usize,
     },
     NoActivePack {
         quote: RenderedVoteQuote,
     },
     PackFull {
         pack_title: String,
+        free_slots: i32,
         quote: RenderedVoteQuote,
+    },
+    PartialRollback {
+        pack_title: String,
+        pack_name: String,
     },
 }
 
@@ -720,43 +1350,60 @@ async fn render_voted_quote(
     source_message_id: Option<i32>,
     stored: &StoredQuoteContext,
 ) -> AppResult<RenderedVoteQuote> {
-    let bubbles = rebuild_bubbles(bot, state, chat_id.0, stored).await?;
-    if bubbles.is_empty() {
+    let all_bubbles = rebuild_bubbles(bot, state, chat_id.0, stored).await?;
+    if all_bubbles.is_empty() {
         return Err(crate::error::AppError::Other(anyhow::anyhow!(
             "quote source message unavailable for pack save"
         )));
     }
-    let author_user_id = if bubbles.len() == 1 {
+    let author_user_id = if all_bubbles.len() == 1 {
         quotes::resolve_single_quote_author_from_db(state.db.pool(), chat_id.0, source_message_id)
             .await
     } else {
         None
     };
-    let twemoji_texts = collect_twemoji_texts(&bubbles);
-    let twemoji_map = state
-        .assets
-        .prefetch_twemojis_for_texts(twemoji_texts)
-        .await;
-    let job = QuoteRenderJob {
-        messages: bubbles,
-        scale: state.cfg.quotes.default_scale.clamp(1.0, 4.0),
-        style: QuoteBubbleStyle::from_db(&stored.style),
-        output_format: QuoteOutputFormat::WebpSticker {
-            exact_512_edge: true,
-        },
-        show_role_badge: stored.show_role_badge,
-        show_topic_badge: stored.show_topic_badge,
-        smart_crop: stored.smart_crop,
-        twemoji_map,
+    let series_len = stored.series_chunks.len().max(1);
+    let chunks_per_sticker = if series_len > 1 {
+        build_series_chunks_bubbles(&all_bubbles, &stored.series_chunks)
+    } else {
+        vec![all_bubbles]
     };
-    let rendered = state.renderer.render(job).await?;
+    let layout = if stored.layout_v2 {
+        QuoteLayoutPreset::default()
+    } else {
+        QuoteLayoutPreset::Baseline
+    };
+    let mut webp_list = Vec::with_capacity(chunks_per_sticker.len());
+    for bubbles in chunks_per_sticker {
+        let twemoji_texts = collect_twemoji_texts(&bubbles);
+        let twemoji_map = state
+            .assets
+            .prefetch_twemojis_for_texts(twemoji_texts)
+            .await;
+        let job = QuoteRenderJob {
+            messages: bubbles,
+            scale: state.cfg.quotes.default_scale.clamp(1.0, 4.0),
+            style: QuoteBubbleStyle::from_db(&stored.style),
+            output_format: QuoteOutputFormat::WebpSticker {
+                exact_512_edge: true,
+            },
+            show_role_badge: stored.show_role_badge,
+            show_topic_badge: stored.show_topic_badge,
+            smart_crop: stored.smart_crop,
+            show_avatar: stored.show_avatar,
+            layout_preset: layout,
+            twemoji_map,
+        };
+        let rendered = state.renderer.render(job).await?;
+        webp_list.push(rendered.bytes);
+    }
     let emoji = if stored.sticker_emoji.trim().is_empty() {
         "💜".to_owned()
     } else {
         stored.sticker_emoji.clone()
     };
     Ok(RenderedVoteQuote {
-        webp_bytes: rendered.bytes,
+        webp_list,
         emoji,
         author_user_id,
     })
@@ -801,12 +1448,19 @@ async fn offer_pack_for_voted_quote(
     if owner.is_some() {
         record_bot_message_owner(state, chat_id, msg.id, owner);
     }
+    let mut webp_list = quote.webp_list;
+    let primary_webp = if webp_list.is_empty() {
+        Vec::new()
+    } else {
+        webp_list.remove(0)
+    };
     let token = store_pending_pack(
         state,
         PendingPackCreation {
             chat_id: chat_id.0,
             chat_title: msg.chat.title().unwrap_or("Цитаты чата").to_owned(),
-            webp_bytes: quote.webp_bytes,
+            webp_bytes: primary_webp,
+            extra_webp_bytes: webp_list,
             emoji_list: vec![quote.emoji],
             source_message_id,
             author_user_id: quote.author_user_id,
@@ -847,9 +1501,10 @@ pub(super) async fn mark_quote_panel_saved(
     sticker_msg_id: i32,
     panel_msg_id: MessageId,
     legacy: bool,
+    series_len: usize,
 ) {
     let keyboard = if legacy {
-        group_quote_keyboard(PACK_VOTE_THRESHOLD, true)
+        group_quote_keyboard(PACK_VOTE_THRESHOLD, true, series_len)
     } else {
         let owner_uid = state
             .bot_message_owners
@@ -857,7 +1512,7 @@ pub(super) async fn mark_quote_panel_saved(
             .or_else(|| state.bot_message_owners.get(&(chat_id.0, sticker_msg_id)))
             .unwrap_or(0);
         append_delete_button(
-            quote_controls_keyboard(sticker_msg_id, PACK_VOTE_THRESHOLD, true, true),
+            quote_controls_keyboard(sticker_msg_id, PACK_VOTE_THRESHOLD, true, true, series_len),
             owner_uid,
             Some(sticker_msg_id),
         )
@@ -889,75 +1544,125 @@ async fn save_voted_quote_to_pack(
 
     let active = quotes::get_active_pack(state.db.pool(), chat_id.0).await?;
     let quote = render_voted_quote(bot, state, chat_id, source_message_id, stored).await?;
+    // Reconcile и проверка свободных мест должны опираться на фактическое число
+    // стикеров, реально ушедших в рендер, а не на число чанков из контекста.
+    let series_len = quote.webp_list.len().max(1);
     let mut pack = match active {
         None => return Ok(SaveVoteOutcome::NoActivePack { quote }),
-        Some(p) if p.sticker_count >= MAX_REGULAR_STICKERS_PER_PACK => {
-            return Ok(SaveVoteOutcome::PackFull {
-                pack_title: p.pack_title,
-                quote,
-            });
-        }
         Some(p) => p,
     };
+
+    let needs_reconcile = series_len > 1
+        || pack.sticker_count >= MAX_REGULAR_STICKERS_PER_PACK
+        || pack.sticker_count + (series_len as i32) > MAX_REGULAR_STICKERS_PER_PACK;
+    let mut pre_unique_ids: Option<std::collections::HashSet<String>> = None;
+    if needs_reconcile {
+        match bot.get_sticker_set(&pack.pack_name).await {
+            Ok(set) => {
+                pre_unique_ids = Some(
+                    set.stickers
+                        .iter()
+                        .map(|st| st.file.unique_id.0.clone())
+                        .collect(),
+                );
+                pack.sticker_count = set.stickers.len() as i32;
+                pack.pack_title = set.title.clone();
+                let _ = quotes::sync_pack_state(
+                    state.db.pool(),
+                    pack.id,
+                    pack.sticker_count,
+                    Some(&set.title),
+                )
+                .await;
+            }
+            Err(err) => {
+                state.metrics.record_telegram_error(&err);
+            }
+        }
+    }
+
+    if pack.sticker_count >= MAX_REGULAR_STICKERS_PER_PACK {
+        return Ok(SaveVoteOutcome::PackFull {
+            pack_title: pack.pack_title,
+            free_slots: 0,
+            quote,
+        });
+    }
+    if pack.sticker_count + (series_len as i32) > MAX_REGULAR_STICKERS_PER_PACK {
+        return Ok(SaveVoteOutcome::PackFull {
+            pack_title: pack.pack_title,
+            free_slots: MAX_REGULAR_STICKERS_PER_PACK - pack.sticker_count,
+            quote,
+        });
+    }
+
     let RenderedVoteQuote {
-        webp_bytes,
+        webp_list,
         emoji,
         author_user_id: quote_author_uid,
     } = quote;
-    let sticker = InputSticker {
-        sticker: InputFile::memory(webp_bytes).file_name("quote.webp"),
-        format: StickerFormat::Static,
-        emoji_list: vec![emoji],
-        mask_position: None,
-        keywords: vec![],
-    };
-    bot.add_sticker_to_set(UserId(pack.owner_user_id as u64), &pack.pack_name, sticker)
-        .await
-        .inspect_err(|err| {
-            state.metrics.record_telegram_error(err);
-            state
-                .metrics
-                .record_sticker_pack_op(StickerPackOp::Add, StickerPackOutcome::Error);
-        })?;
+    let total = webp_list.len();
 
-    state
-        .metrics
-        .record_sticker_pack_op(StickerPackOp::Add, StickerPackOutcome::Ok);
-    let mut live_count = pack.sticker_count + 1;
-    if let Ok(set) = bot.get_sticker_set(&pack.pack_name).await {
-        live_count = set.stickers.len() as i32;
-        let _ =
-            quotes::sync_pack_state(state.db.pool(), pack.id, live_count, Some(&set.title)).await;
-        pack.pack_title = set.title;
-        if live_count > pack.sticker_count
-            && let Some(last) = set.stickers.last()
-        {
-            let _ = quotes::record_pack_item(
-                state.db.pool(),
-                pack.id,
-                &last.file.id.0,
-                &last.file.unique_id.0,
-                chat_id.0,
-                source_message_id,
-                added_by_user_id,
-                quote_author_uid,
-                Some(live_count),
-            )
-            .await;
-            state.mark_achievement_dirty(chat_id.0, added_by_user_id);
-            if let Some(author_uid) = quote_author_uid {
-                state.mark_achievement_dirty(chat_id.0, author_uid);
+    match super::pack_helpers::add_stickers_atomic_with_rollback(
+        bot,
+        state,
+        &mut pack,
+        &webp_list,
+        &[emoji],
+        pre_unique_ids.as_ref(),
+    )
+    .await
+    {
+        super::pack_helpers::AtomicAddOutcome::Added {
+            live_count,
+            pack_title,
+            added_stickers,
+        } => {
+            let base = live_count - added_stickers.len() as i32;
+            for (offset, item) in added_stickers.iter().enumerate() {
+                let _ = quotes::record_pack_item(
+                    state.db.pool(),
+                    pack.id,
+                    &item.file.id.0,
+                    &item.file.unique_id.0,
+                    chat_id.0,
+                    source_message_id,
+                    added_by_user_id,
+                    quote_author_uid,
+                    Some(base + offset as i32 + 1),
+                )
+                .await;
+                state.mark_achievement_dirty(chat_id.0, added_by_user_id);
+                if let Some(author_uid) = quote_author_uid {
+                    state.mark_achievement_dirty(chat_id.0, author_uid);
+                }
             }
+            Ok(SaveVoteOutcome::Added {
+                pack_title,
+                pack_name: pack.pack_name,
+                count: live_count,
+                series_len: total,
+            })
         }
-    } else {
-        let _ = quotes::sync_pack_state(state.db.pool(), pack.id, live_count, None).await;
+        super::pack_helpers::AtomicAddOutcome::Failed {
+            err, rolled_back, ..
+        } => {
+            warn!(
+                chat_id = chat_id.0,
+                pack = %pack.pack_name,
+                error = %err,
+                rolled_back = rolled_back,
+                "failed adding quote series stickers to pack"
+            );
+            if !rolled_back {
+                return Ok(SaveVoteOutcome::PartialRollback {
+                    pack_title: pack.pack_title,
+                    pack_name: pack.pack_name,
+                });
+            }
+            Err(crate::error::AppError::Other(anyhow::anyhow!(err)))
+        }
     }
-
-    Ok(SaveVoteOutcome::Added {
-        pack_title: pack.pack_title,
-        pack_name: pack.pack_name,
-        count: live_count,
-    })
 }
 
 async fn rebuild_bubbles(
@@ -989,6 +1694,7 @@ async fn rebuild_bubbles(
                 show_role_badge: stored.show_role_badge,
                 show_topic_badge: stored.show_topic_badge,
                 first_quote_override: None,
+                show_avatar: stored.show_avatar,
             },
         )
         .await);
@@ -1006,7 +1712,13 @@ async fn rebuild_bubbles(
     let fetched: Vec<(i64, Option<Arc<RgbaImage>>, Option<String>)> = stream::iter(avatar_uids)
         .map(|uid| async move {
             let (avatar, status_id) = tokio::join!(
-                fetch_user_avatar(bot, state, uid),
+                async {
+                    if stored.show_avatar {
+                        fetch_user_avatar(bot, state, uid).await
+                    } else {
+                        None
+                    }
+                },
                 fetch_user_active_emoji_status_id(bot, state, uid),
             );
             (uid, avatar, status_id)

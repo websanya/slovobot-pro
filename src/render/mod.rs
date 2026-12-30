@@ -121,6 +121,29 @@ pub enum QuoteOutputFormat {
     },
 }
 
+#[cfg(feature = "renderer")]
+pub const MIN_READABLE_BODY_PX_AT_208: f32 = 9.8;
+
+#[cfg(feature = "renderer")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QuoteLayoutPreset {
+    Baseline,
+    #[default]
+    Compact,
+    Wide,
+}
+
+#[cfg(feature = "renderer")]
+impl QuoteLayoutPreset {
+    pub fn as_label(self) -> &'static str {
+        match self {
+            Self::Baseline => "baseline",
+            Self::Compact => "compact",
+            Self::Wide => "wide",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "type", content = "value")]
 pub enum QuoteEntityKind {
@@ -356,7 +379,58 @@ pub struct QuoteRenderJob {
     pub show_role_badge: bool,
     pub show_topic_badge: bool,
     pub smart_crop: bool,
+    pub show_avatar: bool,
+    pub layout_preset: QuoteLayoutPreset,
     pub twemoji_map: HashMap<String, Arc<RgbaImage>>,
+}
+
+#[cfg(feature = "renderer")]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LayoutRect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+#[cfg(feature = "renderer")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuoteBubbleInspection {
+    pub is_service: bool,
+    pub bubble_rect: LayoutRect,
+    pub avatar_rect: Option<LayoutRect>,
+    pub header_rect: Option<LayoutRect>,
+    pub header_line_rects: Vec<LayoutRect>,
+    pub badge_rect: Option<LayoutRect>,
+    pub topic_rect: Option<LayoutRect>,
+    pub reply_rect: Option<LayoutRect>,
+    pub media_rect: Option<LayoutRect>,
+    pub partial_quote_rect: Option<LayoutRect>,
+    pub body_rect: Option<LayoutRect>,
+    pub body_lines: usize,
+    pub min_contrast_on_light: f32,
+    pub min_contrast_on_dark: f32,
+}
+
+#[cfg(feature = "renderer")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct QuoteLayoutInspection {
+    pub preset: QuoteLayoutPreset,
+    pub show_avatar: bool,
+    pub canvas_w: u32,
+    pub canvas_h: u32,
+    pub sticker_w: u32,
+    pub sticker_h: u32,
+    pub encoded_bytes_len: usize,
+    pub is_lossless_webp: bool,
+    pub raster_scale: f32,
+    pub rendered_body_font_px: f32,
+    pub effective_body_px_160: f32,
+    pub effective_body_px_208: f32,
+    pub effective_body_px_240: f32,
+    pub total_body_lines: usize,
+    pub fits_readability_budget: bool,
+    pub bubbles: Vec<QuoteBubbleInspection>,
 }
 
 #[cfg(feature = "renderer")]
@@ -401,6 +475,13 @@ impl QuoteRenderer {
     }
 
     pub async fn render(&self, job: QuoteRenderJob) -> AppResult<RenderedQuote> {
+        self.render_inspected(job).await.map(|(r, _)| r)
+    }
+
+    pub async fn render_inspected(
+        &self,
+        job: QuoteRenderJob,
+    ) -> AppResult<(RenderedQuote, QuoteLayoutInspection)> {
         let format = match job.output_format {
             QuoteOutputFormat::WebpSticker { .. } => "webp",
             QuoteOutputFormat::BackdropPhoto { .. } => "img",
@@ -412,12 +493,19 @@ impl QuoteRenderer {
             quotly.output_format = format,
             quotly.style = job.style.as_db(),
             quotly.smart_crop = job.smart_crop,
+            quotly.preset = field::Empty,
+            quotly.show_avatar = job.show_avatar,
+            quotly.fits_budget = field::Empty,
             error.kind = field::Empty,
         );
         async {
-            let result = self.render_in_worker(job).await;
-            if let Err(err) = &result {
-                record_span_error(err);
+            let result = self.render_inspected_in_worker(job).await;
+            match &result {
+                Ok((_, insp)) => {
+                    Span::current().record("quotly.preset", insp.preset.as_label());
+                    Span::current().record("quotly.fits_budget", insp.fits_readability_budget);
+                }
+                Err(err) => record_span_error(err),
             }
             result
         }
@@ -425,7 +513,10 @@ impl QuoteRenderer {
         .await
     }
 
-    async fn render_in_worker(&self, job: QuoteRenderJob) -> AppResult<RenderedQuote> {
+    async fn render_inspected_in_worker(
+        &self,
+        job: QuoteRenderJob,
+    ) -> AppResult<(RenderedQuote, QuoteLayoutInspection)> {
         let permit = self
             .semaphore
             .clone()
@@ -436,7 +527,7 @@ impl QuoteRenderer {
         let span = Span::current();
         tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            span.in_scope(|| render_sync(&job))
+            span.in_scope(|| render_with_inspection(&job))
         })
         .await
         .map_err(|err| AppError::Render(format!("render worker panicked: {err}")))?
@@ -537,36 +628,121 @@ pub fn render_daily_badge_sync(input: &DailyBadgeInput) -> AppResult<Vec<u8>> {
 }
 
 #[cfg(feature = "renderer")]
-pub fn render_sync(job: &QuoteRenderJob) -> AppResult<RenderedQuote> {
+fn snap_canvas_edge_to_512(rgba: RgbaImage) -> RgbaImage {
+    let (w, h) = (rgba.width(), rgba.height());
+    let max_side = w.max(h);
+    if max_side == 511 {
+        let (nw, nh) = if w == 511 { (w + 1, h) } else { (w, h + 1) };
+        let mut padded = RgbaImage::new(nw, nh);
+        image::imageops::overlay(&mut padded, &rgba, 0, 0);
+        padded
+    } else if max_side == 513 {
+        let last_col_clear = w == 513 && (0..h).all(|y| rgba.get_pixel(w - 1, y).0[3] == 0);
+        let last_row_clear = h == 513 && (0..w).all(|x| rgba.get_pixel(x, h - 1).0[3] == 0);
+        let first_col_clear = w == 513 && (0..h).all(|y| rgba.get_pixel(0, y).0[3] == 0);
+        let first_row_clear = h == 513 && (0..w).all(|x| rgba.get_pixel(x, 0).0[3] == 0);
+        if last_col_clear {
+            image::imageops::crop_imm(&rgba, 0, 0, 512, h).to_image()
+        } else if last_row_clear {
+            image::imageops::crop_imm(&rgba, 0, 0, w, 512).to_image()
+        } else if first_col_clear {
+            image::imageops::crop_imm(&rgba, 1, 0, 512, h).to_image()
+        } else if first_row_clear {
+            image::imageops::crop_imm(&rgba, 0, 1, w, 512).to_image()
+        } else {
+            rgba
+        }
+    } else {
+        rgba
+    }
+}
+
+#[cfg(feature = "renderer")]
+pub fn render_with_inspection(
+    job: &QuoteRenderJob,
+) -> AppResult<(RenderedQuote, QuoteLayoutInspection)> {
     if job.messages.is_empty() {
         return Err(AppError::Render(
             "cannot render quote with 0 messages".to_owned(),
         ));
     }
-    let rgba = painter::paint_quote(job)?;
-    match job.output_format {
+    let (rgba, mut inspection) = painter::paint_quote_with_inspection(job)?;
+    let has_readable_text = inspection.total_body_lines > 0
+        || job
+            .messages
+            .iter()
+            .any(|m| m.quoted_fragment.is_some() || m.special.is_some());
+    let rendered = match job.output_format {
         QuoteOutputFormat::BackdropPhoto { .. } => {
             let (w, h) = (rgba.width(), rgba.height());
             let bytes = encode::encode_png(&rgba)?;
-            Ok(RenderedQuote {
+            inspection.sticker_w = w;
+            inspection.sticker_h = h;
+            inspection.encoded_bytes_len = bytes.len();
+            inspection.is_lossless_webp = false;
+            let max_side = w.max(h).max(1) as f32;
+            inspection.effective_body_px_160 = 160.0 * inspection.rendered_body_font_px / max_side;
+            inspection.effective_body_px_208 = 208.0 * inspection.rendered_body_font_px / max_side;
+            inspection.effective_body_px_240 = 240.0 * inspection.rendered_body_font_px / max_side;
+            // Фото `/q i` приходит в чат как picture, а не как стикер 512px, поэтому
+            // порог читаемости 208px к нему не применяется: бюджет задается только
+            // границами холста, так OTel-поле quotly.fits_budget честно отражает
+            // лимит 8192x8192 для формата фото.
+            inspection.fits_readability_budget =
+                inspection.canvas_w <= 8192 && inspection.canvas_h <= 8192;
+            RenderedQuote {
                 bytes,
                 width: w,
                 height: h,
                 format: job.output_format,
-            })
+            }
         }
         QuoteOutputFormat::WebpSticker { exact_512_edge } => {
+            let rgba = if exact_512_edge {
+                snap_canvas_edge_to_512(rgba)
+            } else {
+                rgba
+            };
             let has_photo = job
                 .messages
                 .iter()
                 .any(|m| m.media_rgba.is_some() || !m.album_media.is_empty());
+            let canvas_max = rgba.width().max(rgba.height()).max(1) as f32;
+            let fitted_max = if canvas_max > 512.0 || (exact_512_edge && canvas_max != 512.0) {
+                512.0
+            } else {
+                canvas_max
+            };
             let (bytes, w, h) = encode::encode_webp_sticker(&rgba, exact_512_edge, has_photo)?;
-            Ok(RenderedQuote {
+            let rendered_body_px = inspection.rendered_body_font_px * (fitted_max / canvas_max);
+            inspection.rendered_body_font_px = rendered_body_px;
+            inspection.sticker_w = w;
+            inspection.sticker_h = h;
+            inspection.encoded_bytes_len = bytes.len();
+            inspection.is_lossless_webp = encode::webp_is_lossless(&bytes);
+            let sticker_max = w.max(h).max(1) as f32;
+            inspection.effective_body_px_160 = 160.0 * rendered_body_px / sticker_max;
+            inspection.effective_body_px_208 = 208.0 * rendered_body_px / sticker_max;
+            inspection.effective_body_px_240 = 240.0 * rendered_body_px / sticker_max;
+            inspection.fits_readability_budget = if has_readable_text {
+                inspection.effective_body_px_208 >= MIN_READABLE_BODY_PX_AT_208
+                    && inspection.canvas_w <= 8192
+                    && inspection.canvas_h <= 8192
+            } else {
+                inspection.canvas_w <= 8192 && inspection.canvas_h <= 8192
+            };
+            RenderedQuote {
                 bytes,
                 width: w,
                 height: h,
                 format: QuoteOutputFormat::WebpSticker { exact_512_edge },
-            })
+            }
         }
-    }
+    };
+    Ok((rendered, inspection))
+}
+
+#[cfg(feature = "renderer")]
+pub fn render_sync(job: &QuoteRenderJob) -> AppResult<RenderedQuote> {
+    render_with_inspection(job).map(|(rendered, _)| rendered)
 }

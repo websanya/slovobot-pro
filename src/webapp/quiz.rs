@@ -22,8 +22,8 @@ use tracing::warn;
 
 use crate::features::text::escape_html;
 use crate::render::{
-    QuoteBackdrop, QuoteBubbleInput, QuoteBubbleStyle, QuoteMediaKind, QuoteOutputFormat,
-    QuoteRenderJob,
+    QuoteBackdrop, QuoteBubbleInput, QuoteBubbleStyle, QuoteLayoutPreset, QuoteMediaKind,
+    QuoteOutputFormat, QuoteRenderJob,
 };
 use crate::webapp::auth::{LaunchTab, hmac_sha256};
 use crate::webapp::build_direct_link;
@@ -947,6 +947,8 @@ async fn card_handler(
         show_role_badge: false,
         show_topic_badge: false,
         smart_crop: false,
+        show_avatar: false,
+        layout_preset: QuoteLayoutPreset::Baseline,
         twemoji_map: HashMap::new(),
     };
 

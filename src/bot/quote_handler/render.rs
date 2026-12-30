@@ -31,9 +31,10 @@ use crate::render::assets::{
     decode_quote_attachment_with_metrics,
 };
 use crate::render::{
-    PartialQuoteMode, QuoteBadgeRole, QuoteBubbleInput, QuoteBubbleStyle, QuoteEntity,
-    QuoteEntityKind, QuoteMediaKind, QuoteOutputFormat, QuoteRenderJob, QuoteReplyPreview,
-    QuoteRoleBadge, QuoteSpecialCard, QuoteStatusEmoji, QuotedFragment,
+    PartialQuoteMode, QuoteBackdrop, QuoteBadgeRole, QuoteBubbleInput, QuoteBubbleStyle,
+    QuoteEntity, QuoteEntityKind, QuoteLayoutPreset, QuoteMediaKind, QuoteOutputFormat,
+    QuoteRenderJob, QuoteReplyPreview, QuoteRoleBadge, QuoteSpecialCard, QuoteStatusEmoji,
+    QuotedFragment,
 };
 
 pub(super) const QUOTE_BUSY: &str = "Бот уже готовит цитаты. Попробуйте через несколько секунд.";
@@ -237,9 +238,11 @@ pub async fn handle_personal_inline_quote_sticker(
         show_role_badge: false,
         show_topic_badge: false,
         smart_crop: false,
+        show_avatar: true,
+        layout_preset: QuoteLayoutPreset::default(),
         twemoji_map,
     };
-    let rendered = match state.renderer.render(job).await {
+    let (rendered, inspection) = match state.renderer.render_inspected(job).await {
         Ok(r) => {
             state
                 .metrics
@@ -261,6 +264,19 @@ pub async fn handle_personal_inline_quote_sticker(
             return Ok(false);
         }
     };
+
+    if !inspection.fits_readability_budget {
+        send_ephemeral_html(
+            bot,
+            state,
+            chat_id,
+            thread_id,
+            Some(msg.id),
+            "Текст слишком длинный для читаемого inline-стикера. Сократите его или перешлите сообщение боту, чтобы получить картинку.",
+        )
+        .await?;
+        return Ok(true);
+    }
 
     let token = state.inline_state.new_quote_token();
     let markup = teloxide::types::InlineKeyboardMarkup::new(vec![
@@ -366,6 +382,7 @@ pub async fn handle_quote_command(
                         show_role_badge: settings.show_role_badge,
                         show_topic_badge: settings.show_topic_badge,
                         first_quote_override: None,
+                        show_avatar: true,
                     },
                 )
                 .await;
@@ -378,6 +395,7 @@ pub async fn handle_quote_command(
                         backdrop: flags.backdrop,
                     },
                 };
+                let fallback_backdrop = flags.backdrop;
 
                 let linked_cleanup_scheduled = state
                     .chat_settings()
@@ -398,8 +416,12 @@ pub async fn handle_quote_command(
                     settings.show_role_badge,
                     settings.show_topic_badge,
                     false,
+                    true,
+                    QuoteLayoutPreset::default(),
                     None,
                     Some(msg.id),
+                    fallback_backdrop,
+                    true,
                 )
                 .await?;
 
@@ -555,6 +577,7 @@ pub async fn handle_quote_command(
             show_role_badge: settings.show_role_badge,
             show_topic_badge: settings.show_topic_badge,
             first_quote_override,
+            show_avatar: flags.show_avatar,
         },
     )
     .await;
@@ -603,6 +626,9 @@ pub async fn handle_quote_command(
         sticker_emoji: settings.sticker_emoji.clone(),
         is_group,
         command_message_id: is_group.then_some(msg.id.0),
+        show_avatar: flags.show_avatar,
+        layout_v2: true,
+        series_chunks: Vec::new(),
     };
 
     let linked_cleanup_scheduled = is_group
@@ -624,8 +650,12 @@ pub async fn handle_quote_command(
         settings.show_role_badge,
         settings.show_topic_badge,
         flags.smart_crop,
+        flags.show_avatar,
+        QuoteLayoutPreset::default(),
         Some((&stored_ctx, Some(replied.id.0))),
         if is_group { Some(msg.id) } else { None },
+        flags.backdrop,
+        true,
     )
     .await?;
 
@@ -657,9 +687,20 @@ pub(super) async fn render_and_send_quote(
     show_role_badge: bool,
     show_topic_badge: bool,
     smart_crop: bool,
+    show_avatar: bool,
+    layout_preset: QuoteLayoutPreset,
     quote_ctx: Option<(&super::actions::StoredQuoteContext, Option<i32>)>,
     command_msg_id: Option<teloxide::types::MessageId>,
+    fallback_backdrop: QuoteBackdrop,
+    allow_overflow_prompt: bool,
 ) -> AppResult<bool> {
+    let fallback_bubbles = bubbles.clone();
+    let exact_512_edge = matches!(
+        output_format,
+        QuoteOutputFormat::WebpSticker {
+            exact_512_edge: true
+        }
+    );
     let twemoji_texts = collect_twemoji_texts(&bubbles);
     let twemoji_map = state
         .assets
@@ -675,10 +716,12 @@ pub(super) async fn render_and_send_quote(
         show_role_badge,
         show_topic_badge,
         smart_crop,
+        show_avatar,
+        layout_preset,
         twemoji_map,
     };
 
-    let rendered = match state.renderer.render(job).await {
+    let (rendered, inspection) = match state.renderer.render_inspected(job).await {
         Ok(r) => {
             state
                 .metrics
@@ -740,6 +783,49 @@ pub(super) async fn render_and_send_quote(
             .await;
         }
         QuoteOutputFormat::WebpSticker { .. } => {
+            if !inspection.fits_readability_budget {
+                if !allow_overflow_prompt {
+                    send_quote_photo_fallback(
+                        bot,
+                        state,
+                        chat_id,
+                        thread_id,
+                        reply_to,
+                        fallback_bubbles,
+                        fallback_backdrop,
+                        style,
+                        show_role_badge,
+                        show_topic_badge,
+                        smart_crop,
+                        show_avatar,
+                        layout_preset,
+                        command_msg_id,
+                        quote_ctx,
+                    )
+                    .await?;
+                    return Ok(true);
+                }
+                send_quote_overflow_prompt(
+                    bot,
+                    state,
+                    chat_id,
+                    thread_id,
+                    reply_to,
+                    &fallback_bubbles,
+                    style,
+                    fallback_backdrop,
+                    show_role_badge,
+                    show_topic_badge,
+                    smart_crop,
+                    show_avatar,
+                    layout_preset,
+                    exact_512_edge,
+                    command_msg_id,
+                    quote_ctx,
+                )
+                .await?;
+                return Ok(false);
+            }
             if let Some((ctx, source_msg_id)) = quote_ctx {
                 // Стикер и панель кнопок отправляются отдельными сообщениями:
                 // на нативном macOS Telegram кнопки под самим стикером сразу не видны.
@@ -802,6 +888,207 @@ pub(super) async fn render_and_send_quote(
         }
     }
     Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_quote_photo_fallback(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: ChatId,
+    thread_id: Option<ThreadId>,
+    reply_to: Option<teloxide::types::MessageId>,
+    bubbles: Vec<QuoteBubbleInput>,
+    backdrop: QuoteBackdrop,
+    style: QuoteBubbleStyle,
+    show_role_badge: bool,
+    show_topic_badge: bool,
+    smart_crop: bool,
+    show_avatar: bool,
+    layout_preset: QuoteLayoutPreset,
+    command_msg_id: Option<teloxide::types::MessageId>,
+    quote_ctx: Option<(&super::actions::StoredQuoteContext, Option<i32>)>,
+) -> AppResult<()> {
+    let twemoji_texts = collect_twemoji_texts(&bubbles);
+    let twemoji_map = state
+        .assets
+        .prefetch_twemojis_for_texts(twemoji_texts)
+        .await;
+    let job = QuoteRenderJob {
+        messages: bubbles,
+        scale: state.cfg.quotes.default_scale.clamp(1.0, 4.0),
+        style,
+        output_format: QuoteOutputFormat::BackdropPhoto { backdrop },
+        show_role_badge,
+        show_topic_badge,
+        smart_crop,
+        show_avatar,
+        layout_preset,
+        twemoji_map,
+    };
+    let rendered = state.renderer.render(job).await.inspect_err(|err| {
+        state.metrics.record_quote_render_failure();
+        warn!(target: super::LOG_TARGET, error = %err, "quote photo fallback render failed");
+    })?;
+    let group_with_trigger = chat_id.0 < 0 && command_msg_id.is_some();
+    let owner_uid = if group_with_trigger {
+        lookup_command_owner(state, chat_id, command_msg_id)
+    } else {
+        None
+    };
+    let markup = if group_with_trigger {
+        Some(delete_button_markup(owner_uid.unwrap_or(0), None))
+    } else {
+        None
+    };
+    let sent = send_png_photo_with_markup(
+        bot,
+        &state.metrics,
+        chat_id,
+        thread_id,
+        reply_to,
+        rendered.bytes,
+        markup,
+    )
+    .await?;
+    if group_with_trigger {
+        record_bot_message_owner(state, chat_id, sent.id, owner_uid);
+        record_bot_message_trigger(state, chat_id, sent.id, command_msg_id);
+    }
+    let _ = crate::bot::telegram::schedule_content_message_cleanup(
+        bot,
+        state,
+        chat_id,
+        sent.id,
+        command_msg_id,
+        command_msg_id.or(Some(sent.id)),
+    )
+    .await;
+    let _ = quote_ctx;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_quote_overflow_prompt(
+    bot: &AppBot,
+    state: &AppState,
+    chat_id: ChatId,
+    thread_id: Option<ThreadId>,
+    reply_to: Option<teloxide::types::MessageId>,
+    bubbles: &[QuoteBubbleInput],
+    style: QuoteBubbleStyle,
+    fallback_backdrop: QuoteBackdrop,
+    show_role_badge: bool,
+    show_topic_badge: bool,
+    smart_crop: bool,
+    show_avatar: bool,
+    layout_preset: QuoteLayoutPreset,
+    exact_512_edge: bool,
+    command_msg_id: Option<teloxide::types::MessageId>,
+    quote_ctx: Option<(&super::actions::StoredQuoteContext, Option<i32>)>,
+) -> AppResult<()> {
+    let is_group = chat_id.0 < 0;
+    let plan = super::overflow::plan_readable_split(
+        state,
+        bubbles,
+        style,
+        show_role_badge,
+        show_topic_badge,
+        smart_crop,
+        show_avatar,
+        layout_preset,
+        exact_512_edge,
+    )
+    .await;
+    let series_n = plan.as_ref().map(|p| p.chunks.len()).unwrap_or(0);
+    let owner_user_id = if is_group {
+        lookup_command_owner(state, chat_id, command_msg_id)
+    } else {
+        Some(chat_id.0)
+    };
+    let pending = super::overflow::PendingQuoteOverflow {
+        chat_id: chat_id.0,
+        thread_id,
+        reply_to,
+        owner_user_id,
+        command_msg_id,
+        bubbles: bubbles.to_vec(),
+        style,
+        backdrop: fallback_backdrop,
+        show_role_badge,
+        show_topic_badge,
+        smart_crop,
+        show_avatar,
+        layout_preset,
+        stored_ctx: quote_ctx.map(|(ctx, _)| ctx.clone()),
+        source_message_id: quote_ctx.and_then(|(_, src)| src),
+        split_plan: plan,
+        is_group,
+    };
+    let token = super::overflow::store_pending_quote_overflow(pending);
+    let img_data = format!("qt:ov:img:{token}");
+    let sp_data = format!("qt:ov:sp:{token}");
+    let x_data = format!("qt:ov:x:{token}");
+    if img_data.len() > 64 || x_data.len() > 64 {
+        return Ok(());
+    }
+    let mut row1: Vec<teloxide::types::InlineKeyboardButton> =
+        vec![teloxide::types::InlineKeyboardButton::callback(
+            "🖼 Картинкой (/q i)",
+            img_data,
+        )];
+    if series_n > 1 && sp_data.len() <= 64 {
+        row1.push(teloxide::types::InlineKeyboardButton::callback(
+            format!(
+                "🧩 Разбить на {series_n} {}",
+                super::overflow::format_stickers_word(series_n)
+            ),
+            sp_data,
+        ));
+    }
+    let kb = teloxide::types::InlineKeyboardMarkup::new(vec![
+        row1,
+        vec![teloxide::types::InlineKeyboardButton::callback(
+            "✖️ Отмена",
+            x_data,
+        )],
+    ]);
+    let html = if series_n > 1 {
+        format!(
+            "Цитата не помещается в один читаемый стикер.\n\
+             Можно отправить картинкой или разбить на {series_n} {}.",
+            super::overflow::format_stickers_word(series_n),
+        )
+    } else {
+        "Цитата не помещается в один читаемый стикер.\nМожно отправить картинкой (/q i).".to_owned()
+    };
+    let sent =
+        super::send_html_kb_message(bot, &state.metrics, chat_id, thread_id, reply_to, &html, kb)
+            .await?;
+    if is_group {
+        record_bot_message_owner(state, chat_id, sent.id, owner_user_id);
+        record_bot_message_trigger(state, chat_id, sent.id, command_msg_id);
+        if state
+            .chat_settings()
+            .auto_cleanup_secs(chat_id.0)
+            .await
+            .unwrap_or(0)
+            > 0
+        {
+            let _ = crate::bot::telegram::schedule_content_message_cleanup(
+                bot,
+                state,
+                chat_id,
+                sent.id,
+                command_msg_id,
+                command_msg_id.or(Some(sent.id)),
+            )
+            .await;
+        } else {
+            let _ =
+                crate::bot::telegram::schedule_interactive_panel_cleanup(bot, state, &sent).await;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn collect_twemoji_texts(bubbles: &[QuoteBubbleInput]) -> Vec<&str> {
@@ -868,6 +1155,7 @@ pub(super) struct HydrateOptions {
     pub(super) show_role_badge: bool,
     pub(super) show_topic_badge: bool,
     pub(super) first_quote_override: Option<(PartialQuoteMode, QuotedFragment)>,
+    pub(super) show_avatar: bool,
 }
 
 struct BubbleSource {
@@ -1134,7 +1422,13 @@ pub(super) async fn hydrate_bubbles_with_avatars(
     }
 
     // 4. Start the custom emoji batch as soon as the status ids are known.
-    let avatars_fut = stream::iter(avatar_uids.clone())
+    // Список uid для emoji-статусов не трогаем, пропускаем только аватарки.
+    let avatar_fetch_uids = if opts.show_avatar {
+        avatar_uids.clone()
+    } else {
+        Vec::new()
+    };
+    let avatars_fut = stream::iter(avatar_fetch_uids)
         .map(|uid| async move { (uid, fetch_user_avatar(bot, state, uid).await) })
         .buffer_unordered(4)
         .filter_map(|(uid, avatar)| async move { avatar.map(|img| (uid, img)) })

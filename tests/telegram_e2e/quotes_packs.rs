@@ -864,3 +864,954 @@ async fn v1_14_1_group_self_text_quote_renders_with_delete_button_only() {
     );
     ctx.mock.take_requests();
 }
+
+#[cfg(feature = "quotes")]
+#[tokio::test]
+async fn q86_overflow_prompt_authorizes_and_supports_image_and_split_series() {
+    const GROUP: i64 = -100_986_000_001;
+    const AUTHOR: i64 = 86001;
+    const ADMIN: i64 = 86002;
+    const OTHER: i64 = 86003;
+
+    let Some(ctx) = TestContext::new(&[GROUP], &[AUTHOR, ADMIN, OTHER]).await else {
+        return;
+    };
+    ctx.enable_all_modules(&[GROUP]).await;
+
+    let long_text = format!(
+        "{}\n\n{}\n\n{}",
+        "Первый абзац длинного сообщения для проверки переполнения. Здесь достаточно текста чтобы превысить лимит одного стикера. Бот должен предложить варианты действий с сообщением и не рендерить стикер сразу. ",
+        "Второй абзац тоже содержит много текста. Бот распознает что сообщение не помещается в один стикер и покажет панель с кнопками для выбора формата. ",
+        "Третий абзац завершающий. Достаточно длинный чтобы точно вызвать переполнение и проверить все варианты ответа."
+    );
+    assert!(
+        long_text.chars().count() >= 600,
+        "test text must be at least 600 chars, got {}",
+        long_text.chars().count()
+    );
+
+    let source = message(GROUP, 1, AUTHOR, &long_text);
+    ctx.send(source.clone()).await;
+    ctx.drain().await;
+    ctx.mock.take_requests();
+
+    ctx.send(reply(message(GROUP, 2, AUTHOR, "/q"), source.clone()))
+        .await;
+    ctx.drain().await;
+
+    assert!(
+        ctx.mock.requests("sendSticker").is_empty(),
+        "overflow prompt must not send sticker yet"
+    );
+
+    let prompt = only_request(&ctx.mock, "sendMessage");
+    let prompt_text = prompt.fields["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let markup = prompt.fields["reply_markup"].clone();
+
+    let all_cb: Vec<String> = markup["inline_keyboard"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|row| row.as_array().unwrap())
+        .filter_map(|btn| btn["callback_data"].as_str())
+        .map(String::from)
+        .collect();
+
+    assert!(
+        all_cb.iter().any(|c| c.starts_with("qt:ov:img:")),
+        "missing qt:ov:img: in {all_cb:?}"
+    );
+    assert!(
+        all_cb.iter().any(|c| c.starts_with("qt:ov:sp:")),
+        "missing qt:ov:sp: in {all_cb:?}"
+    );
+    assert!(
+        all_cb.iter().any(|c| c.starts_with("qt:ov:x:")),
+        "missing qt:ov:x: in {all_cb:?}"
+    );
+
+    let img_cb = all_cb
+        .iter()
+        .find(|c| c.starts_with("qt:ov:img:"))
+        .unwrap()
+        .clone();
+    ctx.mock.take_requests();
+
+    // Non-owner, non-admin clicks qt:ov:img:* -> alert rejected, no sendPhoto
+    ctx.mock
+        .set_response("getChatMember", member(OTHER, "member"));
+    let mut prompt_msg = message(GROUP, 200, BOT_ID, &prompt_text);
+    prompt_msg["reply_markup"] = markup.clone();
+    ctx.callback("ov-img-other", OTHER, img_cb.as_str(), prompt_msg)
+        .await;
+    ctx.drain().await;
+
+    let answers = ctx.mock.requests("answerCallbackQuery");
+    assert!(
+        !answers.is_empty(),
+        "expected answerCallbackQuery for non-admin rejection"
+    );
+    assert!(
+        ctx.mock.requests("sendPhoto").is_empty(),
+        "non-admin must not trigger sendPhoto"
+    );
+    ctx.mock.take_requests();
+
+    // Author clicks qt:ov:img:* -> sendPhoto + delete prompt
+    ctx.mock
+        .set_response("getChatMember", member(AUTHOR, "creator"));
+    let mut prompt_msg2 = message(GROUP, 200, BOT_ID, &prompt_text);
+    prompt_msg2["reply_markup"] = markup.clone();
+    ctx.callback("ov-img-author", AUTHOR, img_cb.as_str(), prompt_msg2)
+        .await;
+    ctx.drain().await;
+
+    assert!(
+        !ctx.mock.requests("sendPhoto").is_empty(),
+        "author must trigger sendPhoto"
+    );
+    assert!(
+        !ctx.mock.requests("deleteMessage").is_empty(),
+        "prompt must be deleted after image"
+    );
+    ctx.mock.take_requests();
+
+    // Second /q on same message -> author clicks qt:ov:sp:* -> N sendSticker + 1 panel
+    ctx.send(reply(message(GROUP, 3, AUTHOR, "/q"), source.clone()))
+        .await;
+    ctx.drain().await;
+
+    let prompt2 = only_request(&ctx.mock, "sendMessage");
+    let markup2 = prompt2.fields["reply_markup"].clone();
+    let all_cb2: Vec<String> = markup2["inline_keyboard"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|row| row.as_array().unwrap())
+        .filter_map(|btn| btn["callback_data"].as_str())
+        .map(String::from)
+        .collect();
+    let sp_cb2 = all_cb2
+        .iter()
+        .find(|c| c.starts_with("qt:ov:sp:"))
+        .unwrap()
+        .clone();
+    let prompt_text2 = prompt2.fields["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    ctx.mock.take_requests();
+
+    let mut prompt_msg3 = message(GROUP, 201, BOT_ID, &prompt_text2);
+    prompt_msg3["reply_markup"] = markup2.clone();
+    ctx.callback("ov-sp-author", AUTHOR, sp_cb2.as_str(), prompt_msg3)
+        .await;
+    ctx.drain().await;
+
+    let stickers = ctx.mock.requests("sendSticker");
+    assert!(
+        (2..=4).contains(&stickers.len()),
+        "expected 2..=4 sendSticker calls, got {}",
+        stickers.len()
+    );
+
+    let panels = ctx.mock.requests("sendMessage");
+    assert_eq!(
+        panels.len(),
+        1,
+        "expected exactly 1 shared sendMessage panel, got {}",
+        panels.len()
+    );
+    let panel_text = panels[0].fields["text"].as_str().unwrap_or_default();
+    assert!(
+        panel_text.contains("Действия с серией"),
+        "panel must contain «Действия с серией»: {panel_text}"
+    );
+
+    assert!(
+        panel_text.contains("Серию в пак"),
+        "panel must contain «Серию в пак»: {panel_text}"
+    );
+}
+
+#[cfg(feature = "quotes")]
+#[tokio::test]
+async fn q86_series_pack_vote_checks_free_slots_and_never_splits_mid_pack() {
+    const GROUP: i64 = -100_986_000_002;
+    const USER: i64 = 86004;
+    const ADMIN: i64 = 86005;
+    const PACK: &str = "g100860000002_p1_by_e2etestbot";
+
+    let Some(ctx) = TestContext::new(&[GROUP], &[USER, ADMIN]).await else {
+        return;
+    };
+    ctx.enable_all_modules(&[GROUP]).await;
+
+    let long_text = format!(
+        "{}\n\n{}\n\n{}",
+        "Первый абзац длинного сообщения. Достаточно текста чтобы превысить лимит одного стикера и вызвать переполнение. Бот должен разбить сообщение на серию стикеров. ",
+        "Второй абзац тоже содержит много текста. Каждый абзац проверяется отдельно. Серия должна корректно разбиваться на части. ",
+        "Третий абзац завершающий. Вызываем переполнение и проверяем голосование за серию в пак."
+    );
+
+    let source = message(GROUP, 1, USER, &long_text);
+    ctx.send(source.clone()).await;
+    ctx.drain().await;
+    ctx.mock.take_requests();
+
+    ctx.send(reply(message(GROUP, 2, USER, "/q"), source.clone()))
+        .await;
+    ctx.drain().await;
+
+    let prompt = only_request(&ctx.mock, "sendMessage");
+    let markup = prompt.fields["reply_markup"].clone();
+    let all_cb: Vec<String> = markup["inline_keyboard"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|row| row.as_array().unwrap())
+        .filter_map(|btn| btn["callback_data"].as_str())
+        .map(String::from)
+        .collect();
+    let sp_cb = all_cb
+        .iter()
+        .find(|c| c.starts_with("qt:ov:sp:"))
+        .unwrap()
+        .clone();
+    let prompt_text = prompt.fields["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    ctx.mock.take_requests();
+
+    ctx.mock
+        .set_response("getChatMember", member(USER, "creator"));
+    let mut prompt_msg = message(GROUP, 200, BOT_ID, &prompt_text);
+    prompt_msg["reply_markup"] = markup.clone();
+    ctx.callback("ov-sp", USER, sp_cb.as_str(), prompt_msg)
+        .await;
+    ctx.drain().await;
+
+    let stickers = ctx.mock.requests("sendSticker");
+    let n = stickers.len();
+    assert!(n >= 2, "expected at least 2 stickers in series, got {n}");
+
+    let panels = ctx.mock.requests("sendMessage");
+    let panel = panels.last().unwrap();
+    let panel_text = panel.fields["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let panel_markup = panel.fields["reply_markup"].clone();
+
+    let vote_cb = panel_markup["inline_keyboard"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|row| row.as_array().unwrap())
+        .filter_map(|btn| btn["callback_data"].as_str())
+        .find(|cd| cd.contains(":v"))
+        .unwrap()
+        .to_string();
+    let sticker_msg_id: i32 = vote_cb.split(':').nth(1).unwrap().parse().unwrap();
+    ctx.mock.take_requests();
+
+    sqlx::query(
+        "INSERT INTO sticker_packs (chat_id, owner_user_id, pack_name, pack_title, sticker_count, pack_index) VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(GROUP)
+    .bind(ADMIN)
+    .bind(PACK)
+    .bind("Test pack")
+    .bind(119)
+    .bind(1)
+    .execute(ctx.pool())
+    .await
+    .unwrap();
+
+    let pack_stickers_119 = (1..=119)
+        .map(|i| sticker(&format!("ps-{i}"), Some(PACK)))
+        .collect::<Vec<_>>();
+    ctx.mock.enqueue_ok(
+        "getStickerSet",
+        sticker_set(PACK, "Test pack", &pack_stickers_119),
+    );
+
+    ctx.mock
+        .set_response("getChatMember", member(ADMIN, "administrator"));
+    let mut panel_msg = message(GROUP, 300, BOT_ID, &panel_text);
+    panel_msg["reply_markup"] = panel_markup.clone();
+    ctx.callback("vote-full", ADMIN, vote_cb.as_str(), panel_msg)
+        .await;
+    ctx.drain().await;
+
+    assert!(
+        ctx.mock.requests("addStickerToSet").is_empty(),
+        "must not add stickers when pack is full (119 + {n} > 120)"
+    );
+
+    let offers = ctx.mock.requests("sendMessage");
+    let has_new_offer = offers.iter().any(|msg| {
+        msg.fields["reply_markup"]["inline_keyboard"]
+            .as_array()
+            .is_some_and(|rows| {
+                rows.iter().any(|row| {
+                    row.as_array().is_some_and(|buttons| {
+                        buttons.iter().any(|btn| {
+                            btn["callback_data"]
+                                .as_str()
+                                .is_some_and(|cd| cd.starts_with("qpack:new:"))
+                        })
+                    })
+                })
+            })
+    });
+    assert!(
+        has_new_offer,
+        "expected sendMessage offering qpack:new: when pack is full"
+    );
+
+    let saved: (bool,) = sqlx::query_as(
+        "SELECT saved_to_pack FROM quote_sticker_contexts WHERE chat_id = $1 AND sticker_message_id = $2",
+    )
+    .bind(GROUP)
+    .bind(sticker_msg_id)
+    .fetch_one(ctx.pool())
+    .await
+    .unwrap();
+    assert!(
+        !saved.0,
+        "saved_to_pack must remain FALSE after full-pack rejection"
+    );
+    ctx.mock.take_requests();
+
+    sqlx::query(
+        "UPDATE sticker_packs SET sticker_count = 110 WHERE chat_id = $1 AND pack_index = 1",
+    )
+    .bind(GROUP)
+    .execute(ctx.pool())
+    .await
+    .unwrap();
+
+    let pack_stickers_110 = (1..=110)
+        .map(|i| sticker(&format!("ps-{i}"), Some(PACK)))
+        .collect::<Vec<_>>();
+    let pack_stickers_110n = (1..=(110 + n))
+        .map(|i| sticker(&format!("ps-{i}"), Some(PACK)))
+        .collect::<Vec<_>>();
+    ctx.mock.enqueue_ok(
+        "getStickerSet",
+        sticker_set(PACK, "Test pack", &pack_stickers_110),
+    );
+    ctx.mock.enqueue_ok(
+        "getStickerSet",
+        sticker_set(PACK, "Test pack", &pack_stickers_110n),
+    );
+
+    ctx.mock
+        .set_response("getChatMember", member(ADMIN, "administrator"));
+    let mut panel_msg2 = message(GROUP, 300, BOT_ID, &panel_text);
+    panel_msg2["reply_markup"] = panel_markup.clone();
+    ctx.callback("vote-free", ADMIN, vote_cb.as_str(), panel_msg2)
+        .await;
+    ctx.drain().await;
+
+    let adds = ctx.mock.requests("addStickerToSet");
+    assert_eq!(
+        adds.len(),
+        n,
+        "expected {n} addStickerToSet calls, got {}",
+        adds.len()
+    );
+
+    let edits = ctx.mock.requests("editMessageText");
+    assert!(
+        !edits.is_empty(),
+        "expected editMessageText after successful pack vote"
+    );
+    let edit_text = edits[0].fields["text"].as_str().unwrap_or_default();
+    assert!(
+        edit_text.contains("Серия в паке"),
+        "panel must be edited to «Серия в паке»: {edit_text}"
+    );
+}
+
+#[cfg(feature = "quotes")]
+#[tokio::test]
+async fn q86_qs_overflow_admin_confirmation_and_non_admin_rejection() {
+    const GROUP: i64 = -100_986_000_003;
+    const ADMIN: i64 = 86006;
+    const OTHER: i64 = 86007;
+
+    let Some(ctx) = TestContext::new(&[GROUP], &[ADMIN, OTHER]).await else {
+        return;
+    };
+    ctx.enable_all_modules(&[GROUP]).await;
+
+    let long_text = format!(
+        "{}\n\n{}\n\n{}",
+        "Первый абзац длинного сообщения для проверки /qs переполнения. Здесь достаточно текста чтобы превысить лимит одного стикера. Бот должен предложить варианты подтверждения. ",
+        "Второй абзац тоже содержит много текста. Проверяем кнопки подтверждения для /qs в группе. ",
+        "Третий абзац завершающий. Вызываем переполнение и проверяем все кнопки панели подтверждения."
+    );
+
+    let source = message(GROUP, 1, OTHER, &long_text);
+    ctx.send(source.clone()).await;
+    ctx.drain().await;
+    ctx.mock.take_requests();
+
+    ctx.mock
+        .set_response("getChatMember", member(ADMIN, "administrator"));
+    ctx.send(reply(message(GROUP, 2, ADMIN, "/qs"), source.clone()))
+        .await;
+    ctx.drain().await;
+
+    assert!(
+        ctx.mock.requests("createNewStickerSet").is_empty(),
+        "must not create pack yet"
+    );
+    assert!(
+        ctx.mock.requests("addStickerToSet").is_empty(),
+        "must not add stickers yet"
+    );
+
+    let panel = only_request(&ctx.mock, "sendMessage");
+    let panel_text = panel.fields["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let markup = panel.fields["reply_markup"].clone();
+
+    let all_cb: Vec<String> = markup["inline_keyboard"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|row| row.as_array().unwrap())
+        .filter_map(|btn| btn["callback_data"].as_str())
+        .map(String::from)
+        .collect();
+
+    assert!(
+        all_cb.iter().any(|c| c.starts_with("qt:qso:sp:")),
+        "missing qt:qso:sp: in {all_cb:?}"
+    );
+    assert!(
+        all_cb.iter().any(|c| c.starts_with("qt:qso:one:")),
+        "missing qt:qso:one: in {all_cb:?}"
+    );
+    assert!(
+        all_cb.iter().any(|c| c.starts_with("qt:qso:img:")),
+        "missing qt:qso:img: in {all_cb:?}"
+    );
+    assert!(
+        all_cb.iter().any(|c| c.starts_with("qt:qso:x:")),
+        "missing qt:qso:x: in {all_cb:?}"
+    );
+
+    let one_cb = all_cb
+        .iter()
+        .find(|c| c.starts_with("qt:qso:one:"))
+        .unwrap()
+        .clone();
+    ctx.mock.take_requests();
+
+    // Non-admin clicks qt:qso:one:* -> alert rejected, no createNewStickerSet
+    ctx.mock
+        .set_response("getChatMember", member(OTHER, "member"));
+    let mut panel_msg = message(GROUP, 300, BOT_ID, &panel_text);
+    panel_msg["reply_markup"] = markup.clone();
+    ctx.callback("qso-one-other", OTHER, one_cb.as_str(), panel_msg)
+        .await;
+    ctx.drain().await;
+
+    let answers = ctx.mock.requests("answerCallbackQuery");
+    assert!(
+        !answers.is_empty(),
+        "expected answerCallbackQuery for non-admin rejection"
+    );
+    assert!(
+        ctx.mock.requests("createNewStickerSet").is_empty(),
+        "non-admin must not create pack"
+    );
+    ctx.mock.take_requests();
+
+    // Admin clicks qt:qso:one:* -> creates pack with 1 WebP sticker
+    ctx.mock
+        .set_response("getChatMember", member(ADMIN, "administrator"));
+    let mut panel_msg2 = message(GROUP, 300, BOT_ID, &panel_text);
+    panel_msg2["reply_markup"] = markup.clone();
+    ctx.callback("qso-one-admin", ADMIN, one_cb.as_str(), panel_msg2)
+        .await;
+    ctx.drain().await;
+
+    let create = only_request(&ctx.mock, "createNewStickerSet");
+    assert_eq!(create.fields["user_id"], ADMIN);
+    assert_eq!(create.files.len(), 1);
+    assert_eq!(create.files[0].filename, "quote.webp");
+    assert!(is_webp(&create.files[0].bytes));
+    ctx.mock.take_requests();
+
+    // Second /qs on a new long message -> admin clicks qt:qso:sp:* -> adds N WebP stickers
+    let long_text2 = format!(
+        "{}\n\n{}\n\n{}",
+        "Новый первый абзац для второго /qs. Достаточно текста чтобы вызвать переполнение стикера. ",
+        "Второй абзац нового сообщения. Проверяем добавление серии в существующий пак. ",
+        "Третий абзац. Все кнопки должны работать корректно."
+    );
+    let source2 = message(GROUP, 10, OTHER, &long_text2);
+    ctx.send(source2.clone()).await;
+    ctx.drain().await;
+    ctx.mock.take_requests();
+
+    ctx.mock
+        .set_response("getChatMember", member(ADMIN, "administrator"));
+    ctx.send(reply(message(GROUP, 11, ADMIN, "/qs"), source2.clone()))
+        .await;
+    ctx.drain().await;
+
+    let panel2 = only_request(&ctx.mock, "sendMessage");
+    let markup2 = panel2.fields["reply_markup"].clone();
+    let all_cb2: Vec<String> = markup2["inline_keyboard"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|row| row.as_array().unwrap())
+        .filter_map(|btn| btn["callback_data"].as_str())
+        .map(String::from)
+        .collect();
+    let sp_cb2 = all_cb2
+        .iter()
+        .find(|c| c.starts_with("qt:qso:sp:"))
+        .unwrap()
+        .clone();
+    let panel_text2 = panel2.fields["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    ctx.mock.take_requests();
+
+    ctx.mock
+        .set_response("getChatMember", member(ADMIN, "administrator"));
+    let mut panel_msg3 = message(GROUP, 301, BOT_ID, &panel_text2);
+    panel_msg3["reply_markup"] = markup2.clone();
+    ctx.callback("qso-sp-admin", ADMIN, sp_cb2.as_str(), panel_msg3)
+        .await;
+    ctx.drain().await;
+
+    let adds = ctx.mock.requests("addStickerToSet");
+    assert!(
+        !adds.is_empty(),
+        "expected addStickerToSet calls after qt:qso:sp:"
+    );
+    for add in &adds {
+        assert_eq!(add.files.len(), 1, "each addStickerToSet must have 1 file");
+        assert!(is_webp(&add.files[0].bytes), "sticker must be WebP");
+    }
+}
+
+#[cfg(feature = "quotes")]
+#[tokio::test]
+async fn q86_legacy_context_without_v2_fields_completes_pack_vote() {
+    const GROUP: i64 = -100_986_000_004;
+    const ADMIN: i64 = 86008;
+    const USER: i64 = 86009;
+    const STICKER_MSG_ID: i32 = 501;
+
+    let Some(ctx) = TestContext::new(&[GROUP], &[ADMIN, USER]).await else {
+        return;
+    };
+    ctx.enable_all_modules(&[GROUP]).await;
+
+    let source = message(GROUP, 1, USER, "Legacy quote source text for pack vote");
+    ctx.send(source.clone()).await;
+    ctx.drain().await;
+    ctx.mock.take_requests();
+
+    let legacy_payload = serde_json::json!({
+        "message_ids": [1],
+        "fallback_bubbles": [{
+            "sender_id": USER,
+            "sender_name": "Test User",
+            "text": "Legacy quote text for pack vote without v2 fields"
+        }],
+        "include_reply": true,
+        "include_media": true,
+        "text_only": false,
+        "smart_crop": true,
+        "show_role_badge": false,
+        "show_topic_badge": false,
+        "style": "glass",
+        "backdrop": "aurora",
+        "sticker_emoji": "💜",
+        "is_group": true
+    });
+    sqlx::query(
+        "INSERT INTO quote_sticker_contexts (chat_id, sticker_message_id, source_message_id, thread_id, payload_json, expires_at, saved_to_pack) VALUES ($1, $2, $3, $4, $5, NOW() + INTERVAL '1 hour', $6)",
+    )
+    .bind(GROUP)
+    .bind(STICKER_MSG_ID)
+    .bind(1)
+    .bind(None::<i64>)
+    .bind(&legacy_payload)
+    .bind(false)
+    .execute(ctx.pool())
+    .await
+    .unwrap();
+
+    let vote_cb = format!("qt:{STICKER_MSG_ID}:v");
+    ctx.mock
+        .set_response("getChatMember", member(ADMIN, "administrator"));
+
+    let mut panel_msg = message(GROUP, STICKER_MSG_ID + 1, BOT_ID, "👇 Действия с цитатой");
+    let vote_markup = serde_json::json!({
+        "inline_keyboard": [[
+            { "text": "📌 В пак (0/5)", "callback_data": vote_cb.as_str() }
+        ]]
+    });
+    panel_msg["reply_markup"] = vote_markup;
+
+    ctx.callback("legacy-vote", ADMIN, vote_cb.as_str(), panel_msg)
+        .await;
+    ctx.drain().await;
+
+    let create = only_request(&ctx.mock, "createNewStickerSet");
+    assert_eq!(create.fields["user_id"], ADMIN);
+    assert_eq!(create.files.len(), 1);
+    assert!(is_webp(&create.files[0].bytes));
+}
+
+#[cfg(feature = "quotes")]
+#[tokio::test]
+async fn q86_no_avatar_flag_skips_avatar_and_persists_show_avatar_false() {
+    const GROUP: i64 = -100_986_000_005;
+    const USER: i64 = 86010;
+
+    let Some(ctx) = TestContext::new(&[GROUP], &[USER]).await else {
+        return;
+    };
+    ctx.enable_all_modules(&[GROUP]).await;
+
+    let source = message(GROUP, 1, USER, "Короткое сообщение для проверки флага na");
+    ctx.send(source.clone()).await;
+    ctx.drain().await;
+    ctx.mock.take_requests();
+
+    ctx.send(reply(message(GROUP, 2, USER, "/q na"), source.clone()))
+        .await;
+    ctx.drain().await;
+
+    let stickers = ctx.mock.requests("sendSticker");
+    assert_eq!(
+        stickers.len(),
+        1,
+        "expected exactly 1 sendSticker for /q na, got {}",
+        stickers.len()
+    );
+
+    let payload: (serde_json::Value,) = sqlx::query_as(
+        "SELECT payload_json FROM quote_sticker_contexts WHERE chat_id = $1 ORDER BY sticker_message_id DESC LIMIT 1",
+    )
+    .bind(GROUP)
+    .fetch_one(ctx.pool())
+    .await
+    .unwrap();
+
+    assert_eq!(
+        payload.0["show_avatar"].as_bool(),
+        Some(false),
+        "show_avatar must be false in payload_json: {:?}",
+        payload.0
+    );
+}
+
+#[cfg(feature = "quotes")]
+fn callback_data_prefix(markup: &Value, prefix: &str) -> String {
+    let rows = markup["inline_keyboard"]
+        .as_array()
+        .unwrap_or_else(|| panic!("markup must contain inline_keyboard: {markup}"));
+    rows.iter()
+        .flat_map(|row| row.as_array().unwrap())
+        .filter_map(|btn| btn["callback_data"].as_str())
+        .find(|data| data.starts_with(prefix))
+        .map(str::to_owned)
+        .unwrap_or_else(|| panic!("missing {prefix} token in {markup}"))
+}
+
+#[cfg(feature = "quotes")]
+async fn set_delete_trigger_commands(ctx: &TestContext, chat_id: i64, enabled: bool) {
+    sqlx::query("UPDATE chats SET delete_trigger_commands = $1 WHERE chat_id = $2")
+        .bind(enabled)
+        .bind(chat_id)
+        .execute(ctx.pool())
+        .await
+        .unwrap();
+    ctx.state.delete_trigger_commands.invalidate(&chat_id);
+}
+
+#[cfg(feature = "quotes")]
+#[tokio::test]
+async fn q86_overflow_cancel_deletes_prompt_and_trigger_command_and_consumes_token() {
+    const GROUP: i64 = -100_986_000_006;
+    const AUTHOR: i64 = 86020;
+    const ADMIN: i64 = 86021;
+
+    let Some(ctx) = TestContext::new(&[GROUP], &[AUTHOR, ADMIN]).await else {
+        return;
+    };
+    ctx.enable_all_modules(&[GROUP]).await;
+
+    let long_text = format!(
+        "{}\n\n{}\n\n{}",
+        "Первый абзац длинного сообщения для проверки переполнения. Здесь достаточно текста чтобы превысить лимит одного стикера. Бот должен предложить варианты действий с сообщением и не рендерить стикер сразу. ",
+        "Второй абзац тоже содержит много текста. Бот распознает что сообщение не помещается в один стикер и покажет панель с кнопками для выбора формата. ",
+        "Третий абзац завершающий. Достаточно длинный чтобы точно вызвать переполнение и проверить все варианты ответа."
+    );
+    assert!(
+        long_text.chars().count() >= 600,
+        "test text must be at least 600 chars, got {}",
+        long_text.chars().count()
+    );
+
+    let source = message(GROUP, 1, AUTHOR, &long_text);
+    ctx.send(source.clone()).await;
+    ctx.drain().await;
+    ctx.mock.take_requests();
+
+    // Фаза 1: delete_trigger_commands включен, отмена удаляет и панель, и команду-триггер.
+    set_delete_trigger_commands(&ctx, GROUP, true).await;
+    ctx.mock
+        .set_response("getChatMember", member(AUTHOR, "creator"));
+    ctx.send(reply(message(GROUP, 2, AUTHOR, "/q"), source.clone()))
+        .await;
+    ctx.drain().await;
+
+    let prompt = only_request(&ctx.mock, "sendMessage");
+    let prompt_text = prompt.fields["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let markup = prompt.fields["reply_markup"].clone();
+    let cancel_cb = callback_data_prefix(&markup, "qt:ov:x:");
+    ctx.mock.take_requests();
+
+    let mut prompt_msg = message(GROUP, 200, BOT_ID, &prompt_text);
+    prompt_msg["reply_markup"] = markup.clone();
+    ctx.callback("ov-cancel-on", AUTHOR, cancel_cb.as_str(), prompt_msg)
+        .await;
+    ctx.drain().await;
+
+    let answers: Vec<String> = ctx
+        .mock
+        .requests("answerCallbackQuery")
+        .iter()
+        .filter_map(|request| request.fields["text"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        answers.iter().any(|text| text == "Отменено"),
+        "cancel must answer Отменено: {answers:?}"
+    );
+    let deleted: Vec<i64> = ctx
+        .mock
+        .requests("deleteMessage")
+        .iter()
+        .filter_map(|request| request.fields["message_id"].as_i64())
+        .collect();
+    assert!(
+        deleted.contains(&200),
+        "overflow prompt must be deleted on cancel: {deleted:?}"
+    );
+    assert!(
+        deleted.contains(&2),
+        "trigger command must be deleted when delete_trigger_commands is true: {deleted:?}"
+    );
+
+    // Токен потреблен: повторный клик по той же кнопке получает устаревание.
+    ctx.mock.take_requests();
+    let mut prompt_msg_again = message(GROUP, 200, BOT_ID, &prompt_text);
+    prompt_msg_again["reply_markup"] = markup.clone();
+    ctx.callback(
+        "ov-cancel-replay",
+        AUTHOR,
+        cancel_cb.as_str(),
+        prompt_msg_again,
+    )
+    .await;
+    ctx.drain().await;
+
+    let replayed: Vec<String> = ctx
+        .mock
+        .requests("answerCallbackQuery")
+        .iter()
+        .filter_map(|request| request.fields["text"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        replayed.iter().any(|text| text == "Кнопка устарела."),
+        "consumed token must answer Кнопка устарела.: {replayed:?}"
+    );
+    assert!(
+        ctx.mock.requests("deleteMessage").is_empty(),
+        "consumed token must not delete anything again"
+    );
+
+    // Фаза 2: delete_trigger_commands выключен, команда-триггер остается на месте.
+    set_delete_trigger_commands(&ctx, GROUP, false).await;
+    let source2 = message(GROUP, 10, AUTHOR, &long_text);
+    ctx.send(source2.clone()).await;
+    ctx.drain().await;
+    ctx.mock.take_requests();
+
+    ctx.send(reply(message(GROUP, 11, AUTHOR, "/q"), source2.clone()))
+        .await;
+    ctx.drain().await;
+
+    let prompt2 = only_request(&ctx.mock, "sendMessage");
+    let prompt_text2 = prompt2.fields["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let markup2 = prompt2.fields["reply_markup"].clone();
+    let cancel_cb2 = callback_data_prefix(&markup2, "qt:ov:x:");
+    ctx.mock.take_requests();
+
+    let mut prompt_msg2 = message(GROUP, 201, BOT_ID, &prompt_text2);
+    prompt_msg2["reply_markup"] = markup2.clone();
+    ctx.callback("ov-cancel-off", AUTHOR, cancel_cb2.as_str(), prompt_msg2)
+        .await;
+    ctx.drain().await;
+
+    let deleted2: Vec<i64> = ctx
+        .mock
+        .requests("deleteMessage")
+        .iter()
+        .filter_map(|request| request.fields["message_id"].as_i64())
+        .collect();
+    assert!(
+        deleted2.contains(&201),
+        "overflow prompt must be deleted on cancel: {deleted2:?}"
+    );
+    assert!(
+        !deleted2.contains(&11),
+        "trigger command must stay when delete_trigger_commands is false: {deleted2:?}"
+    );
+}
+
+#[cfg(feature = "quotes")]
+#[tokio::test]
+async fn q86_qs_overflow_pack_save_deletes_panel_when_notification_fails() {
+    const GROUP: i64 = -100_986_000_007;
+    const USER: i64 = 86022;
+    const ADMIN: i64 = 86023;
+    const PACK: &str = "g100860000007_p1_by_e2etestbot";
+
+    let Some(ctx) = TestContext::new(&[GROUP], &[USER, ADMIN]).await else {
+        return;
+    };
+    ctx.enable_all_modules(&[GROUP]).await;
+
+    // Активный пак сеется как в q86_series_pack_vote: 110 стикеров, чтобы 110 + n влезло в 120.
+    sqlx::query(
+        "INSERT INTO sticker_packs (chat_id, owner_user_id, pack_name, pack_title, sticker_count, pack_index) VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(GROUP)
+    .bind(ADMIN)
+    .bind(PACK)
+    .bind("Test pack")
+    .bind(110)
+    .bind(1)
+    .execute(ctx.pool())
+    .await
+    .unwrap();
+
+    let pack_stickers_110 = (1..=110)
+        .map(|index| sticker(&format!("qso-{index}"), Some(PACK)))
+        .collect::<Vec<_>>();
+    let pack_stickers_full = (1..=120)
+        .map(|index| sticker(&format!("qso-{index}"), Some(PACK)))
+        .collect::<Vec<_>>();
+    ctx.mock.enqueue_ok(
+        "getStickerSet",
+        sticker_set(PACK, "Test pack", &pack_stickers_110),
+    );
+    ctx.mock.enqueue_ok(
+        "getStickerSet",
+        sticker_set(PACK, "Test pack", &pack_stickers_full),
+    );
+
+    let long_text = format!(
+        "{}\n\n{}\n\n{}",
+        "Первый абзац длинного сообщения для проверки /qs переполнения. Здесь достаточно текста чтобы превысить лимит одного стикера. Бот должен предложить варианты подтверждения. ",
+        "Второй абзац тоже содержит много текста. Проверяем кнопки подтверждения для /qs в группе. ",
+        "Третий абзац завершающий. Вызываем переполнение и проверяем все кнопки панели подтверждения."
+    );
+    let source = message(GROUP, 1, USER, &long_text);
+    ctx.send(source.clone()).await;
+    ctx.drain().await;
+    ctx.mock.take_requests();
+
+    ctx.mock
+        .set_response("getChatMember", member(ADMIN, "administrator"));
+    ctx.send(reply(message(GROUP, 2, ADMIN, "/qs"), source.clone()))
+        .await;
+    ctx.drain().await;
+
+    let panel = only_request(&ctx.mock, "sendMessage");
+    let panel_text = panel.fields["text"]
+        .as_str()
+        .unwrap_or_default()
+        .to_string();
+    let markup = panel.fields["reply_markup"].clone();
+    let save_cb = callback_data_prefix(&markup, "qt:qso:sp:");
+    ctx.mock.take_requests();
+
+    // Уведомление после добавления падает с 500, панель все равно должна удалиться.
+    ctx.mock
+        .enqueue_error("sendMessage", 500, "Internal Server Error");
+    let mut panel_msg = message(GROUP, 300, BOT_ID, &panel_text);
+    panel_msg["reply_markup"] = markup.clone();
+    ctx.callback("qso-sp-broken", ADMIN, save_cb.as_str(), panel_msg)
+        .await;
+    ctx.drain().await;
+
+    let adds = ctx.mock.requests("addStickerToSet");
+    assert!(
+        !adds.is_empty(),
+        "qt:qso:sp: must add stickers to the active pack"
+    );
+    let deleted: Vec<i64> = ctx
+        .mock
+        .requests("deleteMessage")
+        .iter()
+        .filter_map(|request| request.fields["message_id"].as_i64())
+        .collect();
+    assert!(
+        deleted.contains(&300),
+        "overflow panel must be deleted even when the post-add notification fails: {deleted:?}"
+    );
+    ctx.mock.take_requests();
+
+    // Второй клик по тому же токену: токен потреблен, дубликатов стикеров нет.
+    let mut panel_msg_again = message(GROUP, 300, BOT_ID, &panel_text);
+    panel_msg_again["reply_markup"] = markup.clone();
+    ctx.callback("qso-sp-replay", ADMIN, save_cb.as_str(), panel_msg_again)
+        .await;
+    ctx.drain().await;
+
+    let replayed: Vec<String> = ctx
+        .mock
+        .requests("answerCallbackQuery")
+        .iter()
+        .filter_map(|request| request.fields["text"].as_str().map(str::to_owned))
+        .collect();
+    assert!(
+        replayed.iter().any(|text| text == "Кнопка устарела."),
+        "consumed token must answer Кнопка устарела.: {replayed:?}"
+    );
+    assert_eq!(
+        ctx.mock.requests("addStickerToSet").len(),
+        0,
+        "replayed token must not add duplicate stickers"
+    );
+}

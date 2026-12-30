@@ -438,6 +438,59 @@ pub struct QuoteFlags {
     pub output_mode: QuoteFlagOutput,
     pub style: QuoteBubbleStyle,
     pub backdrop: QuoteBackdrop,
+    pub show_avatar: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CompactToken {
+    NoReply,
+    NoAvatar,
+    Reply,
+    Media,
+    Crop,
+    Img,
+    Text,
+}
+
+type CompactCombo = Vec<CompactToken>;
+
+/// Разбирает слитную комбинацию флагов `/q`, например `nrna` или `nrnam`.
+/// Двухбуквенные отрицания `nr`/`na` допускаются только в префиксе (0..=2 уникальных),
+/// а за ними идут уникальные одиночные флаги `r`/`m`/`c`/`i`/`t` (без `r` после `nr`).
+fn parse_compact_quote_combo(other: &str) -> Option<CompactCombo> {
+    if other.len() < 2 {
+        return None;
+    }
+    let mut rest = other;
+    let mut combo = CompactCombo::new();
+    while rest.starts_with("nr") || rest.starts_with("na") {
+        let token = if rest.starts_with("nr") {
+            CompactToken::NoReply
+        } else {
+            CompactToken::NoAvatar
+        };
+        if combo.contains(&token) {
+            return None;
+        }
+        combo.push(token);
+        rest = &rest[2..];
+    }
+    while !rest.is_empty() {
+        let token = match rest.as_bytes()[0] {
+            b'r' if !combo.contains(&CompactToken::NoReply) => CompactToken::Reply,
+            b'm' => CompactToken::Media,
+            b'c' => CompactToken::Crop,
+            b'i' => CompactToken::Img,
+            b't' => CompactToken::Text,
+            _ => return None,
+        };
+        if combo.contains(&token) {
+            return None;
+        }
+        combo.push(token);
+        rest = &rest[1..];
+    }
+    Some(combo)
 }
 
 /// Parse `/q` command flags:
@@ -450,7 +503,8 @@ pub struct QuoteFlags {
 /// - `webp` / `sticker` (force WebP sticker)
 /// - `glass` / `classic` (bubble style override)
 /// - `aurora` / `mesh` / `doodle` (backdrop override)
-/// - Compact combinations like `rmc`, `nri`, `nrt`
+/// - `na` / `noavatar` / `no_avatar` или `avatar`
+/// - Compact combinations like `rmc`, `nri`, `nrt`, `nrna`
 pub fn parse_quote_flags(args: &str, defaults: &QuoteSettings, max_messages: usize) -> QuoteFlags {
     let default_output = if defaults.output_format.eq_ignore_ascii_case("img")
         || defaults.output_format.eq_ignore_ascii_case("image")
@@ -469,6 +523,7 @@ pub fn parse_quote_flags(args: &str, defaults: &QuoteSettings, max_messages: usi
         output_mode: default_output,
         style: QuoteBubbleStyle::from_db(&defaults.bubble_style),
         backdrop: QuoteBackdrop::from_db(&defaults.backdrop_style),
+        show_avatar: true,
     };
 
     let max_n = (max_messages as i32).max(1);
@@ -487,6 +542,8 @@ pub fn parse_quote_flags(args: &str, defaults: &QuoteSettings, max_messages: usi
         match tok.as_str() {
             "r" | "reply" => flags.include_reply = true,
             "nr" | "noreply" | "no_reply" => flags.include_reply = false,
+            "na" | "noavatar" | "no_avatar" => flags.show_avatar = false,
+            "avatar" => flags.show_avatar = true,
             "m" | "media" => {
                 flags.include_media = true;
                 flags.text_only = false;
@@ -509,36 +566,26 @@ pub fn parse_quote_flags(args: &str, defaults: &QuoteSettings, max_messages: usi
             "mesh" => flags.backdrop = QuoteBackdrop::Mesh,
             "doodle" => flags.backdrop = QuoteBackdrop::Doodle,
             other => {
-                let compact = other.strip_prefix("nr").unwrap_or(other);
-                if other.len() >= 2
-                    && other.len() <= 6
-                    && compact
-                        .chars()
-                        .all(|c| matches!(c, 'r' | 'm' | 'c' | 'i' | 't'))
-                {
-                    if compact.len() != other.len() {
-                        flags.include_reply = false;
-                    }
-                    for c in compact.chars() {
-                        match c {
-                            'r' => flags.include_reply = true,
-                            'm' => {
-                                flags.include_media = true;
-                                flags.text_only = false;
-                            }
-                            't' => {
-                                flags.text_only = true;
-                                flags.include_media = false;
-                                flags.smart_crop = false;
-                            }
-                            'c' => {
-                                flags.include_media = true;
-                                flags.text_only = false;
-                                flags.smart_crop = true;
-                            }
-                            'i' => flags.output_mode = QuoteFlagOutput::BackdropPhoto,
-                            _ => {}
+                for token in parse_compact_quote_combo(other).unwrap_or_default() {
+                    match token {
+                        CompactToken::NoReply => flags.include_reply = false,
+                        CompactToken::NoAvatar => flags.show_avatar = false,
+                        CompactToken::Reply => flags.include_reply = true,
+                        CompactToken::Media => {
+                            flags.include_media = true;
+                            flags.text_only = false;
                         }
+                        CompactToken::Text => {
+                            flags.text_only = true;
+                            flags.include_media = false;
+                            flags.smart_crop = false;
+                        }
+                        CompactToken::Crop => {
+                            flags.include_media = true;
+                            flags.text_only = false;
+                            flags.smart_crop = true;
+                        }
+                        CompactToken::Img => flags.output_mode = QuoteFlagOutput::BackdropPhoto,
                     }
                 }
             }
@@ -564,20 +611,8 @@ fn is_quote_flag_token(tok: &str) -> bool {
     match tok.as_str() {
         "r" | "reply" | "nr" | "noreply" | "no_reply" | "m" | "media" | "t" | "text" | "c"
         | "crop" | "i" | "img" | "image" | "webp" | "sticker" | "glass" | "classic" | "aurora"
-        | "mesh" | "doodle" => true,
-        other => {
-            let compact = other.strip_prefix("nr").unwrap_or(other);
-            let chars: Vec<char> = compact.chars().collect();
-            other.len() >= 2
-                && other.len() <= 6
-                && chars
-                    .iter()
-                    .all(|c| matches!(c, 'r' | 'm' | 'c' | 'i' | 't'))
-                && chars
-                    .iter()
-                    .enumerate()
-                    .all(|(idx, c)| !chars[idx + 1..].contains(c))
-        }
+        | "mesh" | "doodle" | "na" | "noavatar" | "no_avatar" | "avatar" => true,
+        other => parse_compact_quote_combo(other).is_some(),
     }
 }
 
@@ -718,6 +753,42 @@ mod tests {
         let nri = parse_quote_flags("nri", &defaults, 10);
         assert!(!nri.include_reply);
         assert_eq!(nri.output_mode, QuoteFlagOutput::BackdropPhoto);
+    }
+
+    #[test]
+    fn parses_no_avatar_flags_and_combos() {
+        let defaults = QuoteSettings::default_for(1, 2.0);
+        let base = parse_quote_flags("", &defaults, 10);
+        assert!(base.show_avatar);
+        for arg in [
+            "na",
+            "noavatar",
+            "no_avatar",
+            "nrna",
+            "nat",
+            "nai",
+            "nam",
+            "nrnam",
+        ] {
+            assert!(is_pure_quote_flags(arg), "{arg:?}");
+            assert!(
+                !parse_quote_flags(arg, &defaults, 10).show_avatar,
+                "{arg:?}"
+            );
+        }
+        assert!(is_pure_quote_flags("avatar"));
+        assert!(parse_quote_flags("na avatar", &defaults, 10).show_avatar);
+        assert!(!parse_quote_flags("nrna", &defaults, 10).include_reply);
+        assert!(parse_quote_flags("nat", &defaults, 10).text_only);
+        assert_eq!(
+            parse_quote_flags("nai", &defaults, 10).output_mode,
+            QuoteFlagOutput::BackdropPhoto
+        );
+        assert!(parse_quote_flags("nam", &defaults, 10).include_media);
+        for arg in ["name", "narod", "anna", "tina", "nina", "mina", "rina"] {
+            assert!(!is_pure_quote_flags(arg), "{arg:?}");
+            assert_eq!(parse_quote_flags(arg, &defaults, 10), base, "{arg:?}");
+        }
     }
 
     #[test]

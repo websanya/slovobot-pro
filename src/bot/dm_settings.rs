@@ -43,8 +43,8 @@ use crate::features::daily_games::{DailyGameKind, DailyPoolMode};
 use crate::features::text::escape_html;
 #[cfg(feature = "quotes")]
 use crate::render::{
-    QuoteBackdrop, QuoteBadgeRole, QuoteBubbleInput, QuoteBubbleStyle, QuoteMediaKind,
-    QuoteOutputFormat, QuoteRenderJob, QuoteRoleBadge,
+    QuoteBackdrop, QuoteBadgeRole, QuoteBubbleInput, QuoteBubbleStyle, QuoteLayoutPreset,
+    QuoteMediaKind, QuoteOutputFormat, QuoteRenderJob, QuoteRoleBadge,
 };
 
 const CALLBACK_PREFIX: &str = "cfg:";
@@ -2279,6 +2279,8 @@ pub(crate) async fn send_quote_preview(
         show_role_badge: settings.show_role_badge,
         show_topic_badge: settings.show_topic_badge,
         smart_crop: settings.smart_crop,
+        show_avatar: true,
+        layout_preset: QuoteLayoutPreset::default(),
         twemoji_map: HashMap::new(),
     };
     let rendered = state.renderer.render(job).await?;
