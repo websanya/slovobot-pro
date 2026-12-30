@@ -880,9 +880,9 @@ async fn q86_overflow_prompt_authorizes_and_supports_image_and_split_series() {
 
     let long_text = format!(
         "{}\n\n{}\n\n{}",
-        "Первый абзац длинного сообщения для проверки переполнения. Здесь достаточно текста чтобы превысить лимит одного стикера. Бот должен предложить варианты действий с сообщением и не рендерить стикер сразу. ",
-        "Второй абзац тоже содержит много текста. Бот распознает что сообщение не помещается в один стикер и покажет панель с кнопками для выбора формата. ",
-        "Третий абзац завершающий. Достаточно длинный чтобы точно вызвать переполнение и проверить все варианты ответа."
+        "Первый абзац длинного сообщения для проверки переполнения. Здесь достаточно текста чтобы превысить лимит одного стикера. Бот должен предложить варианты действий с сообщением и не рендерить стикер сразу, а показать панель с кнопками выбора формата.",
+        "Второй абзац тоже содержит много текста. Бот распознает что сообщение не помещается в один стикер и покажет панель с кнопками для выбора формата. Серия должна разбиваться на несколько читаемых частей без потери смысла и без обрезки слов.",
+        "Третий абзац завершающий. Достаточно длинный чтобы точно вызвать переполнение и проверить все варианты ответа. Бот должен гарантированно разбить текст на серию стикеров и показать панель действий с серией в пак одним нажатием."
     );
     assert!(
         long_text.chars().count() >= 600,
@@ -962,7 +962,7 @@ async fn q86_overflow_prompt_authorizes_and_supports_image_and_split_series() {
 
     // Author clicks qt:ov:img:* -> sendPhoto + delete prompt
     ctx.mock
-        .set_response("getChatMember", member(AUTHOR, "creator"));
+        .set_response("getChatMember", member(AUTHOR, "member"));
     let mut prompt_msg2 = message(GROUP, 200, BOT_ID, &prompt_text);
     prompt_msg2["reply_markup"] = markup.clone();
     ctx.callback("ov-img-author", AUTHOR, img_cb.as_str(), prompt_msg2)
@@ -1031,9 +1031,10 @@ async fn q86_overflow_prompt_authorizes_and_supports_image_and_split_series() {
         "panel must contain «Действия с серией»: {panel_text}"
     );
 
+    let panel_markup = panels[0].fields["reply_markup"].to_string();
     assert!(
-        panel_text.contains("Серию в пак"),
-        "panel must contain «Серию в пак»: {panel_text}"
+        panel_markup.contains("Серию в пак"),
+        "panel keyboard must contain «Серию в пак»: {panel_markup}"
     );
 }
 
@@ -1052,9 +1053,9 @@ async fn q86_series_pack_vote_checks_free_slots_and_never_splits_mid_pack() {
 
     let long_text = format!(
         "{}\n\n{}\n\n{}",
-        "Первый абзац длинного сообщения. Достаточно текста чтобы превысить лимит одного стикера и вызвать переполнение. Бот должен разбить сообщение на серию стикеров. ",
-        "Второй абзац тоже содержит много текста. Каждый абзац проверяется отдельно. Серия должна корректно разбиваться на части. ",
-        "Третий абзац завершающий. Вызываем переполнение и проверяем голосование за серию в пак."
+        "Первый абзац длинного сообщения. Достаточно текста чтобы превысить лимит одного стикера и вызвать переполнение. Бот должен разбить сообщение на серию стикеров и показать панель с голосованием за сохранение серии в пак. Текст должен быть заведомо длинным. Бот обязан корректно обработать переполнение. Проверяем все сценарии.",
+        "Второй абзац тоже содержит много текста. Каждый абзац проверяется отдельно. Серия должна корректно разбиваться на части и не терять смысл при делении на стикеры. Каждая часть остается читабельной и понятной.",
+        "Третий абзац завершающий. Вызываем переполнение и проверяем голосование за серию в пак. После успеха серия должна сохраниться в пак и панель должна обновиться. Проверяем что сохранение проходит без ошибок и дубликатов."
     );
 
     let source = message(GROUP, 1, USER, &long_text);
@@ -1088,7 +1089,7 @@ async fn q86_series_pack_vote_checks_free_slots_and_never_splits_mid_pack() {
     ctx.mock.take_requests();
 
     ctx.mock
-        .set_response("getChatMember", member(USER, "creator"));
+        .set_response("getChatMember", member(USER, "member"));
     let mut prompt_msg = message(GROUP, 200, BOT_ID, &prompt_text);
     prompt_msg["reply_markup"] = markup.clone();
     ctx.callback("ov-sp", USER, sp_cb.as_str(), prompt_msg)
@@ -1227,15 +1228,38 @@ async fn q86_series_pack_vote_checks_free_slots_and_never_splits_mid_pack() {
         adds.len()
     );
 
-    let edits = ctx.mock.requests("editMessageText");
+    let edits = ctx.mock.requests("editMessageReplyMarkup");
     assert!(
         !edits.is_empty(),
-        "expected editMessageText after successful pack vote"
+        "expected editMessageReplyMarkup after successful pack vote"
     );
-    let edit_text = edits[0].fields["text"].as_str().unwrap_or_default();
+    let edit_markup = edits[0].fields["reply_markup"].to_string();
     assert!(
-        edit_text.contains("Серия в паке"),
-        "panel must be edited to «Серия в паке»: {edit_text}"
+        edit_markup.contains("Серия в паке"),
+        "panel must be edited to «Серия в паке»: {edit_markup}"
+    );
+
+    let notices = ctx.mock.requests("sendMessage");
+    let has_notice = notices.iter().any(|notice| {
+        let text = notice.fields["text"].as_str().unwrap_or_default();
+        text.contains("добавлена в стикерпак")
+    });
+    assert!(
+        has_notice,
+        "expected sendMessage notice containing «добавлена в стикерпак»"
+    );
+
+    let saved_after: (bool,) = sqlx::query_as(
+        "SELECT saved_to_pack FROM quote_sticker_contexts WHERE chat_id = $1 AND sticker_message_id = $2",
+    )
+    .bind(GROUP)
+    .bind(sticker_msg_id)
+    .fetch_one(ctx.pool())
+    .await
+    .unwrap();
+    assert!(
+        saved_after.0,
+        "saved_to_pack must be TRUE after successful pack vote"
     );
 }
 
@@ -1245,6 +1269,7 @@ async fn q86_qs_overflow_admin_confirmation_and_non_admin_rejection() {
     const GROUP: i64 = -100_986_000_003;
     const ADMIN: i64 = 86006;
     const OTHER: i64 = 86007;
+    const PACK: &str = "g100986000003_p1_by_e2etestbot";
 
     let Some(ctx) = TestContext::new(&[GROUP], &[ADMIN, OTHER]).await else {
         return;
@@ -1253,9 +1278,9 @@ async fn q86_qs_overflow_admin_confirmation_and_non_admin_rejection() {
 
     let long_text = format!(
         "{}\n\n{}\n\n{}",
-        "Первый абзац длинного сообщения для проверки /qs переполнения. Здесь достаточно текста чтобы превысить лимит одного стикера. Бот должен предложить варианты подтверждения. ",
-        "Второй абзац тоже содержит много текста. Проверяем кнопки подтверждения для /qs в группе. ",
-        "Третий абзац завершающий. Вызываем переполнение и проверяем все кнопки панели подтверждения."
+        "Первый абзац длинного сообщения для проверки /qs переполнения. Здесь достаточно текста чтобы превысить лимит одного стикера. Бот должен предложить варианты подтверждения и не создавать пак сразу до решения администратора. Панель подтверждения должна содержать все возможные варианты.",
+        "Второй абзац тоже содержит много текста. Проверяем кнопки подтверждения для /qs в группе. Каждая кнопка должна вести к своему действию и корректно обрабатывать права администратора. Обычный участник получает уведомление об отказе.",
+        "Третий абзац завершающий. Вызываем переполнение и проверяем все кнопки панели подтверждения. Панель должна отображаться только администратору и быть недоступна обычным участникам. Все кнопки должны работать стабильно."
     );
 
     let source = message(GROUP, 1, OTHER, &long_text);
@@ -1357,9 +1382,9 @@ async fn q86_qs_overflow_admin_confirmation_and_non_admin_rejection() {
     // Second /qs on a new long message -> admin clicks qt:qso:sp:* -> adds N WebP stickers
     let long_text2 = format!(
         "{}\n\n{}\n\n{}",
-        "Новый первый абзац для второго /qs. Достаточно текста чтобы вызвать переполнение стикера. ",
-        "Второй абзац нового сообщения. Проверяем добавление серии в существующий пак. ",
-        "Третий абзац. Все кнопки должны работать корректно."
+        "Новый первый абзац для второго /qs. Достаточно текста чтобы вызвать переполнение стикера и показать панель подтверждения с кнопками сохранения серии. Бот должен предложить серию в пак и подтверждение администратора. Все ветки должны быть доступны для проверки.",
+        "Второй абзац нового сообщения. Проверяем добавление серии в существующий пак. Каждый стикер серии должен быть отдельным файлом и корректно добавляться в пак. Серия не должна терять порядок частей. Каждое сообщение остается связным.",
+        "Третий абзац. Все кнопки должны работать корректно. Добавление серии в пак завершается уведомлением и обновлением панели действий. Повторное нажатие не должно создавать дубликаты. Уведомление приходит тому же администратору."
     );
     let source2 = message(GROUP, 10, OTHER, &long_text2);
     ctx.send(source2.clone()).await;
@@ -1393,6 +1418,19 @@ async fn q86_qs_overflow_admin_confirmation_and_non_admin_rejection() {
         .to_string();
     ctx.mock.take_requests();
 
+    let pack_stickers_before = vec![sticker("qso-existing", Some(PACK))];
+    ctx.mock.enqueue_ok(
+        "getStickerSet",
+        sticker_set(PACK, "Test pack", &pack_stickers_before),
+    );
+    let pack_stickers_after = (1..=4)
+        .map(|index| sticker(&format!("qso-{index}"), Some(PACK)))
+        .collect::<Vec<_>>();
+    ctx.mock.enqueue_ok(
+        "getStickerSet",
+        sticker_set(PACK, "Test pack", &pack_stickers_after),
+    );
+
     ctx.mock
         .set_response("getChatMember", member(ADMIN, "administrator"));
     let mut panel_msg3 = message(GROUP, 301, BOT_ID, &panel_text2);
@@ -1419,6 +1457,7 @@ async fn q86_legacy_context_without_v2_fields_completes_pack_vote() {
     const ADMIN: i64 = 86008;
     const USER: i64 = 86009;
     const STICKER_MSG_ID: i32 = 501;
+    const PACK: &str = "g100986000004_p1_by_e2etestbot";
 
     let Some(ctx) = TestContext::new(&[GROUP], &[ADMIN, USER]).await else {
         return;
@@ -1461,6 +1500,27 @@ async fn q86_legacy_context_without_v2_fields_completes_pack_vote() {
     .await
     .unwrap();
 
+    sqlx::query(
+        "INSERT INTO sticker_packs (chat_id, owner_user_id, pack_name, pack_title, sticker_count, pack_index) VALUES ($1, $2, $3, $4, $5, $6)",
+    )
+    .bind(GROUP)
+    .bind(ADMIN)
+    .bind(PACK)
+    .bind("Test pack")
+    .bind(5)
+    .bind(1)
+    .execute(ctx.pool())
+    .await
+    .unwrap();
+
+    let pack_stickers = (1..=6)
+        .map(|index| sticker(&format!("legacy-{index}"), Some(PACK)))
+        .collect::<Vec<_>>();
+    ctx.mock.enqueue_ok(
+        "getStickerSet",
+        sticker_set(PACK, "Test pack", &pack_stickers),
+    );
+
     let vote_cb = format!("qt:{STICKER_MSG_ID}:v");
     ctx.mock
         .set_response("getChatMember", member(ADMIN, "administrator"));
@@ -1477,10 +1537,23 @@ async fn q86_legacy_context_without_v2_fields_completes_pack_vote() {
         .await;
     ctx.drain().await;
 
-    let create = only_request(&ctx.mock, "createNewStickerSet");
-    assert_eq!(create.fields["user_id"], ADMIN);
-    assert_eq!(create.files.len(), 1);
-    assert!(is_webp(&create.files[0].bytes));
+    let add = only_request(&ctx.mock, "addStickerToSet");
+    assert_eq!(add.fields["user_id"], ADMIN);
+    assert_eq!(add.files.len(), 1);
+    assert!(is_webp(&add.files[0].bytes));
+
+    let saved: (bool,) = sqlx::query_as(
+        "SELECT saved_to_pack FROM quote_sticker_contexts WHERE chat_id = $1 AND sticker_message_id = $2",
+    )
+    .bind(GROUP)
+    .bind(STICKER_MSG_ID)
+    .fetch_one(ctx.pool())
+    .await
+    .unwrap();
+    assert!(
+        saved.0,
+        "saved_to_pack must be TRUE after legacy pack vote with an active pack"
+    );
 }
 
 #[cfg(feature = "quotes")]
@@ -1565,9 +1638,9 @@ async fn q86_overflow_cancel_deletes_prompt_and_trigger_command_and_consumes_tok
 
     let long_text = format!(
         "{}\n\n{}\n\n{}",
-        "Первый абзац длинного сообщения для проверки переполнения. Здесь достаточно текста чтобы превысить лимит одного стикера. Бот должен предложить варианты действий с сообщением и не рендерить стикер сразу. ",
-        "Второй абзац тоже содержит много текста. Бот распознает что сообщение не помещается в один стикер и покажет панель с кнопками для выбора формата. ",
-        "Третий абзац завершающий. Достаточно длинный чтобы точно вызвать переполнение и проверить все варианты ответа."
+        "Первый абзац длинного сообщения для проверки переполнения. Здесь достаточно текста чтобы превысить лимит одного стикера. Бот должен предложить варианты действий с сообщением и не рендерить стикер сразу, а показать панель с кнопками выбора формата.",
+        "Второй абзац тоже содержит много текста. Бот распознает что сообщение не помещается в один стикер и покажет панель с кнопками для выбора формата. Серия должна разбиваться на несколько читаемых частей без потери смысла и без обрезки слов.",
+        "Третий абзац завершающий. Достаточно длинный чтобы точно вызвать переполнение и проверить все варианты ответа. Бот должен гарантированно разбить текст на серию стикеров и показать панель действий с серией в пак одним нажатием."
     );
     assert!(
         long_text.chars().count() >= 600,
@@ -1583,7 +1656,7 @@ async fn q86_overflow_cancel_deletes_prompt_and_trigger_command_and_consumes_tok
     // Фаза 1: delete_trigger_commands включен, отмена удаляет и панель, и команду-триггер.
     set_delete_trigger_commands(&ctx, GROUP, true).await;
     ctx.mock
-        .set_response("getChatMember", member(AUTHOR, "creator"));
+        .set_response("getChatMember", member(AUTHOR, "member"));
     ctx.send(reply(message(GROUP, 2, AUTHOR, "/q"), source.clone()))
         .await;
     ctx.drain().await;
