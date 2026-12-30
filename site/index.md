@@ -56,7 +56,9 @@ Try it · Reply `/q` to any memorable message (or `/q 3` to chain three messages
 - Rename a pack with a button and a reply to the bot's message within 300 seconds.
 - Supports glass and classic bubbles, Telegram partial quotes in an accent frame, admin badges, and Forum topic pills.
 - Renders polls, voice waveforms, video notes, documents, audio tracks, albums, custom emoji, and Twemoji. Shows sticker and GIF previews, available public profile photos when the main avatar is hidden, active Telegram Premium status emoji next to sender names, and color-coded role or member tag badges.
-- Switch output with `/q i` (backdrop image), `/q t` (text only), or `/q nr` (no reply header), and check `/qtop` for most-used stickers.
+- Switch output with `/q i` (backdrop image), `/q t` (text only), `/q nr` (no reply header), or `/q na` (no avatar column), and check `/qtop` for most-used stickers.
+- When a long quote misses the readability threshold, the bot offers a backdrop photo, a series of 2–4 stickers, or cancel instead of shrinking it silently.
+- A series of 2–4 stickers votes on one shared panel under the last sticker. Pack saves check free slots against the live sticker set and never split a series across two packs.
 - Admins preview and switch styles in private `/settings` (or `/qsettings`) and manage group packs with `/qs`, `/qd`, `/qpos`, and `/qpack`. Resetting the quote style keeps the active pack and scale.
 
 ### Daily Games (`#daily`)
