@@ -47,9 +47,81 @@ labels!(AiFeatureOutcome { Ok => "ok", Fallback => "fallback", Quota => "quota",
 labels!(HandlerOp { Update => "update", Command => "command", Ia => "ia", Summary => "summary", Db => "db" });
 labels!(ScheduledJob { Cleanup => "cleanup", DailySummary => "daily_summary", WeeklyDigest => "weekly_digest", DailyGames => "daily_games", WeeklyMatQuiz => "weekly_mat_quiz" });
 
+labels!(AiPrimaryErrorClass { Auth => "auth", Billing => "billing", Quota => "quota", BadRequest => "bad_request", NotFound => "not_found", Timeout => "timeout", Http5xx => "http_5xx", Network => "network", Other => "other" });
+labels!(CommandGroup { Quote => "quote", Game => "game", Stats => "stats", Moderation => "moderation", Ai => "ai", Media => "media", Settings => "settings", Other => "other" });
+
+impl AiPrimaryErrorClass {
+    fn from_label(label: &str) -> Self {
+        match label {
+            "auth" => Self::Auth,
+            "billing" => Self::Billing,
+            "quota" => Self::Quota,
+            "bad_request" => Self::BadRequest,
+            "not_found" => Self::NotFound,
+            "timeout" => Self::Timeout,
+            "http_5xx" => Self::Http5xx,
+            "network" => Self::Network,
+            _ => Self::Other,
+        }
+    }
+}
+
+impl CommandGroup {
+    pub fn from_command(cmd: BotCommand) -> Self {
+        match cmd {
+            BotCommand::Quote
+            | BotCommand::QuoteSave
+            | BotCommand::QuoteDelete
+            | BotCommand::QuotePack
+            | BotCommand::QuotePosition
+            | BotCommand::QuoteTop
+            | BotCommand::QuoteSettings => Self::Quote,
+            BotCommand::Pidor
+            | BotCommand::Human
+            | BotCommand::Reg
+            | BotCommand::Unreg
+            | BotCommand::DayStats => Self::Game,
+            BotCommand::Stat
+            | BotCommand::Me
+            | BotCommand::Top
+            | BotCommand::Rating
+            | BotCommand::WordsTop
+            | BotCommand::WordsDict
+            | BotCommand::Mat => Self::Stats,
+            BotCommand::Cleanup
+            | BotCommand::Toxic
+            | BotCommand::Nomat
+            | BotCommand::NofuckHardcore
+            | BotCommand::Pardon
+            | BotCommand::Tag
+            | BotCommand::Untag
+            | BotCommand::Taboo
+            | BotCommand::Delete => Self::Moderation,
+            BotCommand::AiAnek | BotCommand::Summary => Self::Ai,
+            BotCommand::Anek | BotCommand::Gif | BotCommand::Sticker => Self::Media,
+            BotCommand::Settings
+            | BotCommand::RatingCommands
+            | BotCommand::RatingSwitch
+            | BotCommand::GifOff
+            | BotCommand::Cooldown
+            | BotCommand::DaySettings
+            | BotCommand::QuizOff => Self::Settings,
+            BotCommand::Start
+            | BotCommand::Help
+            | BotCommand::Changelog
+            | BotCommand::ChangelogPost
+            | BotCommand::ChangelogStatus
+            | BotCommand::Privacy
+            | BotCommand::ForgetMe
+            | BotCommand::App => Self::Other,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct RuntimeSnapshot {
     pub in_flight_tasks: usize,
+    pub background_tasks: usize,
     pub outbound_queue_depth: usize,
     pub dm_batches_pending: usize,
     pub active_nofuck_participants: usize,
@@ -153,6 +225,9 @@ pub struct Metrics {
     quote_duration: FixedHistogram<10>,
     command_duration: FixedHistogram<12>,
     command_duration_by_name: [FixedHistogram<6>; BotCommand::ALL.len()],
+    command_duration_by_group_ms: [FixedHistogram<6>; CommandGroup::LABELS.len()],
+    notice_deletions_pending: AtomicU64,
+    ai_primary_errors: [AtomicU64; AiPrimaryErrorClass::LABELS.len()],
     db_duration: FixedHistogram<11>,
     webapp_duration: FixedHistogram<8>,
     update_lag_secs: FixedHistogram<7>,
@@ -195,6 +270,9 @@ pub struct Metrics {
 impl Default for Metrics {
     fn default() -> Self {
         Self {
+            command_duration_by_group_ms: std::array::from_fn(|_| FixedHistogram::default()),
+            notice_deletions_pending: AtomicU64::new(0),
+            ai_primary_errors: std::array::from_fn(|_| AtomicU64::new(0)),
             updates_total: AtomicU64::new(0),
             commands_total: AtomicU64::new(0),
             messages_archived_total: AtomicU64::new(0),
@@ -313,11 +391,24 @@ impl Metrics {
             .then(|| self.bot_can_read_all_group_messages.load(Ordering::Relaxed))
     }
     pub fn record_handler_error(&self, handler: HandlerKind, error: &AppError) {
+        let kind_str = error.kind_str();
         let kind = ERROR_KINDS
             .iter()
-            .position(|&s| s == error.kind_str())
+            .position(|&s| s == kind_str)
             .unwrap_or(ERROR_KINDS.len() - 1);
         self.handler_errors[handler as usize][kind].fetch_add(1, Ordering::Relaxed);
+        if matches!(kind_str, "database" | "config" | "render" | "other")
+            && let Some(gt) = crate::observability::glitchtip::global()
+        {
+            let h = HandlerKind::LABELS[handler as usize];
+            gt.capture_error(
+                &format!("handler:{h}:{kind_str}"),
+                "error",
+                &format!("unhandled {kind_str} error in {h} handler"),
+                &[("handler", h), ("error_kind", kind_str)],
+                true,
+            );
+        }
         self.record_app_error(error);
     }
     pub fn record_twemoji_fetch(&self, outcome: TwemojiOutcome) {
@@ -407,6 +498,7 @@ impl Metrics {
     pub fn record_command_duration_for(&self, command: BotCommand, ms: u64) {
         self.command_duration.record(&COMMAND_BOUNDS, ms);
         self.command_duration_by_name[command as usize].record(&COMMAND_BY_NAME_BOUNDS, ms);
+        self.record_command_group_duration(command, ms);
     }
     pub fn record_command_e2e_duration_for(&self, command: BotCommand, ms: u64) {
         self.command_e2e_duration.record(&COMMAND_BOUNDS, ms);
@@ -650,6 +742,18 @@ impl Metrics {
                 "slovobot_inline_chosen_total",
                 self.inline_chosen_total.load(Ordering::Relaxed),
             ),
+            (
+                "slovobot_handler_errors_all_total",
+                sum_counters(self.handler_errors.iter().flatten()),
+            ),
+            (
+                "slovobot_outbound_dropped_all_total",
+                sum_counters(&self.outbound_dropped),
+            ),
+            (
+                "slovobot_handler_slow_all_total",
+                sum_counters(&self.handler_slow_total),
+            ),
         ] {
             writeln!(output, "# TYPE {name} counter\n{name} {value}").unwrap();
         }
@@ -719,6 +823,30 @@ impl Metrics {
                 .unwrap();
             }
         }
+        output.push_str("# TYPE slovobot_command_duration_by_group_ms histogram\n");
+        for (group, hist) in CommandGroup::LABELS
+            .iter()
+            .zip(&self.command_duration_by_group_ms)
+        {
+            let mut count = 0u64;
+            for (bound, bucket) in COMMAND_BY_NAME_BOUNDS.iter().zip(&hist.buckets) {
+                count += bucket.load(Ordering::Relaxed);
+                writeln!(
+                    output,
+                    "slovobot_command_duration_by_group_ms_bucket{{group=\"{group}\",le=\"{bound}\"}} {count}"
+                )
+                .unwrap();
+            }
+            count += hist.overflow.load(Ordering::Relaxed);
+            writeln!(
+                output,
+                "slovobot_command_duration_by_group_ms_bucket{{group=\"{group}\",le=\"+Inf\"}} {count}\n\
+                 slovobot_command_duration_by_group_ms_sum{{group=\"{group}\"}} {}\n\
+                 slovobot_command_duration_by_group_ms_count{{group=\"{group}\"}} {count}",
+                hist.sum.load(Ordering::Relaxed)
+            )
+            .unwrap();
+        }
         for (name, value) in [
             ("slovobot_uptime_seconds", self.started.elapsed().as_secs()),
             (
@@ -744,6 +872,10 @@ impl Metrics {
             (
                 "slovobot_ai_oauth_expiry_timestamp_seconds",
                 self.ai_oauth_expiry_unix.load(Ordering::Relaxed),
+            ),
+            (
+                "slovobot_notice_deletions_pending",
+                self.notice_deletions_pending.load(Ordering::Relaxed),
             ),
         ] {
             gauge(&mut output, name, value);
@@ -800,6 +932,10 @@ impl Metrics {
             .unwrap_or_default();
         for (name, value) in [
             ("slovobot_in_flight_tasks", snapshot.in_flight_tasks as u64),
+            (
+                "slovobot_background_tasks",
+                snapshot.background_tasks as u64,
+            ),
             (
                 "slovobot_outbound_queue_depth",
                 snapshot.outbound_queue_depth as u64,
@@ -916,6 +1052,13 @@ impl Metrics {
                 .unwrap();
             }
         }
+        labelled(
+            &mut output,
+            "slovobot_ai_primary_errors_total",
+            "class",
+            AiPrimaryErrorClass::LABELS,
+            &self.ai_primary_errors,
+        );
         output.push_str("# TYPE slovobot_ai_tokens_total counter\n");
         for (provider, counts) in AiProvider::LABELS.iter().zip(&self.ai_tokens) {
             writeln!(
@@ -1030,6 +1173,31 @@ impl Metrics {
         }
         output
     }
+}
+impl Metrics {
+    pub fn set_notice_deletions_pending(&self, count: u64) {
+        self.notice_deletions_pending
+            .store(count, Ordering::Relaxed);
+    }
+
+    pub fn record_ai_primary_error(&self, class: AiPrimaryErrorClass) {
+        self.ai_primary_errors[class as usize].fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_ai_primary_error_str(&self, class: &str) {
+        self.record_ai_primary_error(AiPrimaryErrorClass::from_label(class));
+    }
+
+    fn record_command_group_duration(&self, command: BotCommand, ms: u64) {
+        self.command_duration_by_group_ms[CommandGroup::from_command(command) as usize]
+            .record(&COMMAND_BY_NAME_BOUNDS, ms);
+    }
+}
+fn sum_counters<'a>(counters: impl IntoIterator<Item = &'a AtomicU64>) -> u64 {
+    counters
+        .into_iter()
+        .map(|count| count.load(Ordering::Relaxed))
+        .sum()
 }
 fn gauge(output: &mut String, name: &str, value: u64) {
     writeln!(output, "# TYPE {name} gauge\n{name} {value}").unwrap();
@@ -1212,5 +1380,71 @@ mod tests {
         metrics.mark_shutting_down();
         metrics.record_poll_ok();
         assert!(!metrics.is_ready());
+    }
+
+    #[tokio::test]
+    async fn renders_scalar_counters_gauges_and_group_histogram() {
+        let metrics = Metrics::default();
+        metrics.handler_errors[HandlerKind::Message as usize][0].fetch_add(2, Ordering::Relaxed);
+        metrics.handler_errors[HandlerKind::CallbackQuery as usize][1]
+            .fetch_add(1, Ordering::Relaxed);
+        metrics.outbound_dropped[OutboundDropReason::Full as usize].fetch_add(1, Ordering::Relaxed);
+        metrics.outbound_dropped[OutboundDropReason::Closed as usize]
+            .fetch_add(4, Ordering::Relaxed);
+        metrics.handler_slow_total[HandlerOp::Update as usize].fetch_add(2, Ordering::Relaxed);
+        metrics.handler_slow_total[HandlerOp::Command as usize].fetch_add(5, Ordering::Relaxed);
+        metrics.set_notice_deletions_pending(9);
+        metrics.set_notice_deletions_pending(4);
+        metrics.record_ai_primary_error(AiPrimaryErrorClass::Auth);
+        metrics.record_ai_primary_error_str("http_5xx");
+        metrics.record_ai_primary_error_str("unexpected");
+        metrics.record_command_duration_for(BotCommand::Quote, 40);
+        metrics.record_command_duration_for(BotCommand::Summary, 3000);
+        assert!(
+            metrics
+                .runtime_probe
+                .set(Arc::new(|| RuntimeSnapshot {
+                    in_flight_tasks: 2,
+                    background_tasks: 3,
+                    ..Default::default()
+                }))
+                .is_ok()
+        );
+
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_lazy("postgres://localhost/test")
+            .unwrap();
+        let output = metrics.render_prometheus(&pool);
+
+        for expected in [
+            "# TYPE slovobot_handler_errors_all_total counter",
+            "slovobot_handler_errors_all_total 3",
+            "# TYPE slovobot_outbound_dropped_all_total counter",
+            "slovobot_outbound_dropped_all_total 5",
+            "# TYPE slovobot_handler_slow_all_total counter",
+            "slovobot_handler_slow_all_total 7",
+            "# TYPE slovobot_notice_deletions_pending gauge",
+            "slovobot_notice_deletions_pending 4",
+            "slovobot_in_flight_tasks 2",
+            "# TYPE slovobot_background_tasks gauge",
+            "slovobot_background_tasks 3",
+            "# TYPE slovobot_ai_primary_errors_total counter",
+            "slovobot_ai_primary_errors_total{class=\"auth\"} 1",
+            "slovobot_ai_primary_errors_total{class=\"http_5xx\"} 1",
+            "slovobot_ai_primary_errors_total{class=\"other\"} 1",
+            "slovobot_ai_primary_errors_total{class=\"billing\"} 0",
+            "# TYPE slovobot_command_duration_by_group_ms histogram",
+            "slovobot_command_duration_by_group_ms_bucket{group=\"quote\",le=\"50\"} 1",
+            "slovobot_command_duration_by_group_ms_sum{group=\"quote\"} 40",
+            "slovobot_command_duration_by_group_ms_bucket{group=\"ai\",le=\"2500\"} 0",
+            "slovobot_command_duration_by_group_ms_bucket{group=\"ai\",le=\"5000\"} 1",
+            "slovobot_command_duration_by_group_ms_count{group=\"ai\"} 1",
+            "slovobot_command_duration_by_group_ms_count{group=\"game\"} 0",
+        ] {
+            assert!(
+                output.lines().any(|line| line == expected),
+                "missing line: {expected}"
+            );
+        }
     }
 }

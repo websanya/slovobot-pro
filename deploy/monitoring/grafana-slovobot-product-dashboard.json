@@ -1,22 +1,4 @@
 {
-  "uid": "slovobot-product-v1",
-  "title": "Slovobot Pro: Product & AI Analytics",
-  "tags": [
-    "slovobot",
-    "product",
-    "analytics"
-  ],
-  "timezone": "browser",
-  "editable": true,
-  "schemaVersion": 38,
-  "version": 1,
-  "refresh": "1m",
-  "style": "dark",
-  "graphTooltip": 1,
-  "time": {
-    "from": "now-7d",
-    "to": "now"
-  },
   "annotations": {
     "list": [
       {
@@ -32,153 +14,33 @@
       }
     ]
   },
-  "__inputs": [
-    {
-      "name": "DS_POSTGRES",
-      "label": "PostgreSQL (analytics)",
-      "description": "Read-only PostgreSQL, схема analytics, роль grafana_ro",
-      "type": "datasource",
-      "pluginId": "grafana-postgresql-datasource",
-      "pluginName": "PostgreSQL"
-    },
-    {
-      "name": "DS_ZABBIX",
-      "label": "Zabbix",
-      "description": "Реалтайм-счетчики и гейджи",
-      "type": "datasource",
-      "pluginId": "alexanderzobnin-zabbix-datasource",
-      "pluginName": "Zabbix"
-    },
-    {
-      "name": "DS_TEMPO",
-      "label": "Tempo",
-      "description": "Трассировки",
-      "type": "datasource",
-      "pluginId": "tempo",
-      "pluginName": "Tempo"
-    },
-    {
-      "name": "DS_LOKI",
-      "label": "Loki",
-      "description": "Журналы",
-      "type": "datasource",
-      "pluginId": "loki",
-      "pluginName": "Loki"
-    }
-  ],
-  "__requires": [
-    {
-      "type": "grafana",
-      "id": "grafana",
-      "name": "Grafana",
-      "version": "9.4.0"
-    },
-    {
-      "type": "datasource",
-      "id": "grafana-postgresql-datasource",
-      "name": "PostgreSQL",
-      "version": "1.0.0"
-    },
-    {
-      "type": "datasource",
-      "id": "alexanderzobnin-zabbix-app",
-      "name": "Zabbix",
-      "version": "4.0.0"
-    },
-    {
-      "type": "datasource",
-      "id": "tempo",
-      "name": "Tempo",
-      "version": "1.0.0"
-    },
-    {
-      "type": "datasource",
-      "id": "loki",
-      "name": "Loki",
-      "version": "1.0.0"
-    }
-  ],
-  "templating": {
-    "list": [
-      {
-        "name": "DS_POSTGRES",
-        "label": "PostgreSQL (analytics, grafana_ro)",
-        "type": "datasource",
-        "query": "grafana-postgresql-datasource",
-        "current": {},
-        "hide": 0,
-        "includeAll": false,
-        "multi": false,
-        "refresh": 1,
-        "regex": "",
-        "skipUrlSync": false,
-        "options": []
-      },
-      {
-        "name": "DS_ZABBIX",
-        "label": "Zabbix",
-        "type": "datasource",
-        "query": "alexanderzobnin-zabbix-app",
-        "current": {},
-        "hide": 0,
-        "includeAll": false,
-        "multi": false,
-        "refresh": 1,
-        "regex": "",
-        "skipUrlSync": false,
-        "options": []
-      },
-      {
-        "name": "DS_TEMPO",
-        "label": "Tempo",
-        "type": "datasource",
-        "query": "tempo",
-        "current": {},
-        "hide": 0,
-        "includeAll": false,
-        "multi": false,
-        "refresh": 1,
-        "regex": "",
-        "skipUrlSync": false,
-        "options": []
-      },
-      {
-        "name": "DS_LOKI",
-        "label": "Loki",
-        "type": "datasource",
-        "query": "loki",
-        "current": {},
-        "hide": 0,
-        "includeAll": false,
-        "multi": false,
-        "refresh": 1,
-        "regex": "",
-        "skipUrlSync": false,
-        "options": []
-      }
-    ]
-  },
+  "editable": true,
+  "graphTooltip": 1,
   "panels": [
     {
-      "type": "row",
-      "id": 1,
-      "title": "Обзор чатов и вовлеченность",
       "collapsed": false,
-      "panels": [],
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
         "y": 0
-      }
+      },
+      "id": 1,
+      "panels": [],
+      "title": "Обзор чатов и вовлеченность",
+      "type": "row"
     },
     {
-      "type": "stat",
-      "id": 2,
-      "title": "Активных чатов",
       "datasource": {
         "type": "grafana-postgresql-datasource",
-        "uid": "${DS_POSTGRES}"
+        "uid": "slovobot-analytics"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 0,
+          "unit": "short"
+        },
+        "overrides": []
       },
       "gridPos": {
         "h": 4,
@@ -186,14 +48,12 @@
         "x": 0,
         "y": 1
       },
-      "targets": [
-        {
-          "refId": "A",
-          "format": "table",
-          "rawSql": "SELECT COUNT(*) AS active_chats FROM analytics.chats_overview WHERE COALESCE(bot_status,'') NOT IN ('left','kicked')"
-        }
-      ],
+      "id": 2,
       "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto",
         "reduceOptions": {
           "calcs": [
             "lastNotNull"
@@ -201,27 +61,29 @@
           "fields": "",
           "values": false
         },
-        "colorMode": "value",
-        "graphMode": "area",
-        "textMode": "auto",
-        "justifyMode": "auto",
-        "orientation": "auto"
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "format": "table",
+          "rawSql": "SELECT COUNT(*) AS active_chats FROM analytics.chats_overview WHERE COALESCE(bot_status,'') NOT IN ('left','kicked')",
+          "refId": "A"
+        }
+      ],
+      "title": "Активных чатов",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "slovobot-analytics"
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
-          "decimals": 0
+          "decimals": 0,
+          "unit": "short"
         },
         "overrides": []
-      }
-    },
-    {
-      "type": "stat",
-      "id": 3,
-      "title": "DAU сегодня",
-      "datasource": {
-        "type": "grafana-postgresql-datasource",
-        "uid": "${DS_POSTGRES}"
       },
       "gridPos": {
         "h": 4,
@@ -229,14 +91,12 @@
         "x": 6,
         "y": 1
       },
-      "targets": [
-        {
-          "refId": "A",
-          "format": "table",
-          "rawSql": "SELECT dau FROM analytics.dau_wau_mau ORDER BY day DESC LIMIT 1"
-        }
-      ],
+      "id": 3,
       "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto",
         "reduceOptions": {
           "calcs": [
             "lastNotNull"
@@ -244,27 +104,29 @@
           "fields": "",
           "values": false
         },
-        "colorMode": "value",
-        "graphMode": "area",
-        "textMode": "auto",
-        "justifyMode": "auto",
-        "orientation": "auto"
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "format": "table",
+          "rawSql": "SELECT dau FROM analytics.dau_wau_mau ORDER BY day DESC LIMIT 1",
+          "refId": "A"
+        }
+      ],
+      "title": "DAU сегодня",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "slovobot-analytics"
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
-          "decimals": 0
+          "decimals": 0,
+          "unit": "short"
         },
         "overrides": []
-      }
-    },
-    {
-      "type": "stat",
-      "id": 4,
-      "title": "Сообщений за 24ч",
-      "datasource": {
-        "type": "grafana-postgresql-datasource",
-        "uid": "${DS_POSTGRES}"
       },
       "gridPos": {
         "h": 4,
@@ -272,14 +134,12 @@
         "x": 12,
         "y": 1
       },
-      "targets": [
-        {
-          "refId": "A",
-          "format": "table",
-          "rawSql": "SELECT SUM(msgs_24h) AS msgs_24h FROM analytics.chats_overview"
-        }
-      ],
+      "id": 4,
       "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto",
         "reduceOptions": {
           "calcs": [
             "lastNotNull"
@@ -287,27 +147,29 @@
           "fields": "",
           "values": false
         },
-        "colorMode": "value",
-        "graphMode": "area",
-        "textMode": "auto",
-        "justifyMode": "auto",
-        "orientation": "auto"
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "format": "table",
+          "rawSql": "SELECT SUM(msgs_24h) AS msgs_24h FROM analytics.chats_overview",
+          "refId": "A"
+        }
+      ],
+      "title": "Сообщений за 24ч",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "slovobot-analytics"
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
-          "decimals": 0
+          "decimals": 0,
+          "unit": "short"
         },
         "overrides": []
-      }
-    },
-    {
-      "type": "stat",
-      "id": 5,
-      "title": "Запусков /ia за 7д",
-      "datasource": {
-        "type": "grafana-postgresql-datasource",
-        "uid": "${DS_POSTGRES}"
       },
       "gridPos": {
         "h": 4,
@@ -315,14 +177,12 @@
         "x": 18,
         "y": 1
       },
-      "targets": [
-        {
-          "refId": "A",
-          "format": "table",
-          "rawSql": "SELECT SUM(requests) AS ia_7d FROM analytics.ia_daily WHERE day >= CURRENT_DATE - 7"
-        }
-      ],
+      "id": 5,
       "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto",
         "reduceOptions": {
           "calcs": [
             "lastNotNull"
@@ -330,61 +190,68 @@
           "fields": "",
           "values": false
         },
-        "colorMode": "value",
-        "graphMode": "area",
-        "textMode": "auto",
-        "justifyMode": "auto",
-        "orientation": "auto"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "decimals": 0
-        },
-        "overrides": []
-      }
-    },
-    {
-      "type": "timeseries",
-      "id": 6,
-      "title": "DAU и активные чаты по дням",
-      "datasource": {
-        "type": "grafana-postgresql-datasource",
-        "uid": "${DS_POSTGRES}"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 5
+        "textMode": "auto"
       },
       "targets": [
         {
-          "refId": "A",
-          "format": "time_series",
-          "rawSql": "SELECT day AS time, dau, active_chats_1d FROM analytics.dau_wau_mau ORDER BY 1"
+          "format": "table",
+          "rawSql": "SELECT SUM(requests) AS ia_7d FROM analytics.ia_daily WHERE day >= CURRENT_DATE - 7",
+          "refId": "A"
         }
       ],
+      "title": "Запусков /ia за 7д",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "slovobot-analytics"
+      },
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
           "custom": {
             "drawStyle": "line",
             "fillOpacity": 10,
             "lineWidth": 2,
             "showPoints": "never"
-          }
+          },
+          "unit": "short"
         },
         "overrides": []
-      }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 5
+      },
+      "id": 6,
+      "targets": [
+        {
+          "format": "time_series",
+          "rawSql": "SELECT day AS time, dau, active_chats_1d FROM analytics.dau_wau_mau ORDER BY 1",
+          "refId": "A"
+        }
+      ],
+      "title": "DAU и активные чаты по дням",
+      "type": "timeseries"
     },
     {
-      "type": "timeseries",
-      "id": 7,
-      "title": "Активность сообщений по дням и чатам",
       "datasource": {
         "type": "grafana-postgresql-datasource",
-        "uid": "${DS_POSTGRES}"
+        "uid": "slovobot-analytics"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 1,
+            "showPoints": "never"
+          },
+          "unit": "short"
+        },
+        "overrides": []
       },
       "gridPos": {
         "h": 8,
@@ -392,46 +259,38 @@
         "x": 12,
         "y": 5
       },
+      "id": 7,
       "targets": [
         {
-          "refId": "A",
           "format": "time_series",
-          "rawSql": "SELECT day AS time, COALESCE(chat_title, chat_id::text) AS metric, messages FROM analytics.daily_activity WHERE day >= CURRENT_DATE - 30 ORDER BY 1"
+          "rawSql": "SELECT day AS time, COALESCE(chat_title, chat_id::text) AS metric, messages FROM analytics.daily_activity WHERE day >= CURRENT_DATE - 30 ORDER BY 1",
+          "refId": "A"
         }
       ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "custom": {
-            "drawStyle": "line",
-            "fillOpacity": 10,
-            "lineWidth": 1,
-            "showPoints": "never"
-          }
-        },
-        "overrides": []
-      }
+      "title": "Активность сообщений по дням и чатам",
+      "type": "timeseries"
     },
     {
-      "type": "row",
-      "id": 8,
-      "title": "Чаты и участники",
       "collapsed": false,
-      "panels": [],
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
         "y": 13
-      }
+      },
+      "id": 8,
+      "panels": [],
+      "title": "Чаты и участники",
+      "type": "row"
     },
     {
-      "type": "table",
-      "id": 9,
-      "title": "Все чаты",
       "datasource": {
         "type": "grafana-postgresql-datasource",
-        "uid": "${DS_POSTGRES}"
+        "uid": "slovobot-analytics"
+      },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
       },
       "gridPos": {
         "h": 9,
@@ -439,13 +298,7 @@
         "x": 0,
         "y": 14
       },
-      "targets": [
-        {
-          "refId": "A",
-          "format": "table",
-          "rawSql": "SELECT chat_id, title, chat_type, bot_status, member_count, msgs_24h, msgs_7d, msgs_30d, daily_summary_enabled, archive_texts, last_msg_at FROM analytics.chats_overview ORDER BY msgs_7d DESC"
-        }
-      ],
+      "id": 9,
       "options": {
         "cellHeight": "sm",
         "footer": {
@@ -453,23 +306,29 @@
         },
         "sortBy": [
           {
-            "displayName": "msgs_7d",
-            "desc": true
+            "desc": true,
+            "displayName": "msgs_7d"
           }
         ]
+      },
+      "targets": [
+        {
+          "format": "table",
+          "rawSql": "SELECT chat_id, title, chat_type, bot_status, member_count, msgs_24h, msgs_7d, msgs_30d, daily_summary_enabled, archive_texts, last_msg_at FROM analytics.chats_overview ORDER BY msgs_7d DESC",
+          "refId": "A"
+        }
+      ],
+      "title": "Все чаты",
+      "type": "table"
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "slovobot-analytics"
       },
       "fieldConfig": {
         "defaults": {},
         "overrides": []
-      }
-    },
-    {
-      "type": "table",
-      "id": 10,
-      "title": "Топ активных участников за 7 дней",
-      "datasource": {
-        "type": "grafana-postgresql-datasource",
-        "uid": "${DS_POSTGRES}"
       },
       "gridPos": {
         "h": 9,
@@ -477,13 +336,7 @@
         "x": 12,
         "y": 14
       },
-      "targets": [
-        {
-          "refId": "A",
-          "format": "table",
-          "rawSql": "SELECT chat_title, display_name, msg_count, last_msg_at FROM analytics.top_chat_members_7d ORDER BY msg_count DESC LIMIT 50"
-        }
-      ],
+      "id": 10,
       "options": {
         "cellHeight": "sm",
         "footer": {
@@ -491,23 +344,32 @@
         },
         "sortBy": [
           {
-            "displayName": "msg_count",
-            "desc": true
+            "desc": true,
+            "displayName": "msg_count"
           }
         ]
       },
-      "fieldConfig": {
-        "defaults": {},
-        "overrides": []
-      }
+      "targets": [
+        {
+          "format": "table",
+          "rawSql": "SELECT chat_title, display_name, msg_count, last_msg_at FROM analytics.top_chat_members_7d ORDER BY msg_count DESC LIMIT 50",
+          "refId": "A"
+        }
+      ],
+      "title": "Топ активных участников за 7 дней",
+      "type": "table"
     },
     {
-      "type": "barchart",
-      "id": 11,
-      "title": "Новые чаты по дням",
       "datasource": {
         "type": "grafana-postgresql-datasource",
-        "uid": "${DS_POSTGRES}"
+        "uid": "slovobot-analytics"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 0,
+          "unit": "short"
+        },
+        "overrides": []
       },
       "gridPos": {
         "h": 7,
@@ -515,46 +377,46 @@
         "x": 0,
         "y": 23
       },
+      "id": 11,
+      "options": {
+        "groupWidth": 0.7,
+        "showValue": "auto",
+        "stacking": "none"
+      },
       "targets": [
         {
-          "refId": "A",
           "format": "time_series",
-          "rawSql": "SELECT day AS time, new_chats FROM analytics.new_chats_daily ORDER BY 1"
+          "rawSql": "SELECT day AS time, new_chats FROM analytics.new_chats_daily ORDER BY 1",
+          "refId": "A"
         }
       ],
-      "options": {
-        "showValue": "auto",
-        "stacking": "none",
-        "groupWidth": 0.7
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "decimals": 0
-        },
-        "overrides": []
-      }
+      "title": "Новые чаты по дням",
+      "type": "barchart"
     },
     {
-      "type": "row",
-      "id": 12,
-      "title": "Использование фич и модулей",
       "collapsed": false,
-      "panels": [],
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
         "y": 30
-      }
+      },
+      "id": 12,
+      "panels": [],
+      "title": "Использование фич и модулей",
+      "type": "row"
     },
     {
-      "type": "bargauge",
-      "id": 13,
-      "title": "Adoption модулей",
       "datasource": {
         "type": "grafana-postgresql-datasource",
-        "uid": "${DS_POSTGRES}"
+        "uid": "slovobot-analytics"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 0,
+          "unit": "short"
+        },
+        "overrides": []
       },
       "gridPos": {
         "h": 8,
@@ -562,14 +424,10 @@
         "x": 0,
         "y": 31
       },
-      "targets": [
-        {
-          "refId": "A",
-          "format": "table",
-          "rawSql": "SELECT module_name, enabled_chats, total_active_chats FROM analytics.feature_adoption ORDER BY enabled_chats DESC"
-        }
-      ],
+      "id": 13,
       "options": {
+        "displayMode": "gradient",
+        "orientation": "horizontal",
         "reduceOptions": {
           "calcs": [
             "lastNotNull"
@@ -577,25 +435,26 @@
           "fields": "",
           "values": false
         },
-        "displayMode": "gradient",
-        "orientation": "horizontal",
         "showUnfilled": true
       },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "decimals": 0
-        },
-        "overrides": []
-      }
+      "targets": [
+        {
+          "format": "table",
+          "rawSql": "SELECT module_name, enabled_chats, total_active_chats FROM analytics.feature_adoption ORDER BY enabled_chats DESC",
+          "refId": "A"
+        }
+      ],
+      "title": "Adoption модулей",
+      "type": "bargauge"
     },
     {
-      "type": "table",
-      "id": 14,
-      "title": "Топ фич за 30 дней",
       "datasource": {
         "type": "grafana-postgresql-datasource",
-        "uid": "${DS_POSTGRES}"
+        "uid": "slovobot-analytics"
+      },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
       },
       "gridPos": {
         "h": 8,
@@ -603,13 +462,7 @@
         "x": 8,
         "y": 31
       },
-      "targets": [
-        {
-          "refId": "A",
-          "format": "table",
-          "rawSql": "SELECT feature, source, SUM(ok_count) AS ok_total, SUM(err_count) AS err_total, MAX(active_chats) AS chats FROM analytics.feature_usage_daily WHERE day >= CURRENT_DATE - 30 GROUP BY 1, 2 ORDER BY ok_total DESC"
-        }
-      ],
+      "id": 14,
       "options": {
         "cellHeight": "sm",
         "footer": {
@@ -617,23 +470,37 @@
         },
         "sortBy": [
           {
-            "displayName": "ok_total",
-            "desc": true
+            "desc": true,
+            "displayName": "ok_total"
           }
         ]
       },
-      "fieldConfig": {
-        "defaults": {},
-        "overrides": []
-      }
+      "targets": [
+        {
+          "format": "table",
+          "rawSql": "SELECT feature, source, SUM(ok_count) AS ok_total, SUM(err_count) AS err_total, MAX(active_chats) AS chats FROM analytics.feature_usage_daily WHERE day >= CURRENT_DATE - 30 GROUP BY 1, 2 ORDER BY ok_total DESC",
+          "refId": "A"
+        }
+      ],
+      "title": "Топ фич за 30 дней",
+      "type": "table"
     },
     {
-      "type": "timeseries",
-      "id": 15,
-      "title": "Использование фич по дням",
       "datasource": {
         "type": "grafana-postgresql-datasource",
-        "uid": "${DS_POSTGRES}"
+        "uid": "slovobot-analytics"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 1,
+            "showPoints": "never"
+          },
+          "unit": "short"
+        },
+        "overrides": []
       },
       "gridPos": {
         "h": 8,
@@ -641,69 +508,44 @@
         "x": 0,
         "y": 39
       },
+      "id": 15,
       "targets": [
         {
-          "refId": "A",
           "format": "time_series",
-          "rawSql": "SELECT day AS time, feature AS metric, SUM(ok_count) AS count FROM analytics.feature_usage_daily WHERE day >= CURRENT_DATE - 30 GROUP BY 1, 2 ORDER BY 1"
+          "rawSql": "SELECT day AS time, feature AS metric, SUM(ok_count) AS count FROM analytics.feature_usage_daily WHERE day >= CURRENT_DATE - 30 GROUP BY 1, 2 ORDER BY 1",
+          "refId": "A"
         }
       ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "custom": {
-            "drawStyle": "line",
-            "fillOpacity": 10,
-            "lineWidth": 1,
-            "showPoints": "never"
-          }
-        },
-        "overrides": []
-      }
+      "title": "Использование фич по дням",
+      "type": "timeseries"
     },
     {
-      "type": "row",
-      "id": 16,
-      "title": "ИИ-анекдоты (/ia) и ИИ-саммари дня",
       "collapsed": false,
-      "panels": [],
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
         "y": 47
-      }
+      },
+      "id": 16,
+      "panels": [],
+      "title": "ИИ-анекдоты (/ia) и ИИ-саммари дня",
+      "type": "row"
     },
     {
-      "type": "timeseries",
-      "id": 17,
-      "title": "/ia по дням (ok vs quota_exceeded vs err)",
       "datasource": {
         "type": "grafana-postgresql-datasource",
-        "uid": "${DS_POSTGRES}"
+        "uid": "slovobot-analytics"
       },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 48
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "format": "time_series",
-          "rawSql": "SELECT day AS time, ok_count AS ok, quota_exceeded_count AS quota_exceeded, err_count AS err FROM analytics.ia_daily ORDER BY 1"
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
           "custom": {
             "drawStyle": "line",
             "fillOpacity": 10,
             "lineWidth": 2,
             "showPoints": "never"
-          }
+          },
+          "unit": "short"
         },
         "overrides": [
           {
@@ -715,45 +557,45 @@
               {
                 "id": "color",
                 "value": {
-                  "mode": "fixed",
-                  "fixedColor": "red"
+                  "fixedColor": "red",
+                  "mode": "fixed"
                 }
               }
             ]
           }
         ]
-      }
-    },
-    {
-      "type": "timeseries",
-      "id": 18,
-      "title": "Токены /ia и средняя задержка",
-      "datasource": {
-        "type": "grafana-postgresql-datasource",
-        "uid": "${DS_POSTGRES}"
       },
       "gridPos": {
         "h": 8,
         "w": 12,
-        "x": 12,
+        "x": 0,
         "y": 48
       },
+      "id": 17,
       "targets": [
         {
-          "refId": "A",
           "format": "time_series",
-          "rawSql": "SELECT day AS time, tokens_in, tokens_out, avg_latency_ms FROM analytics.ia_daily ORDER BY 1"
+          "rawSql": "SELECT day AS time, ok_count AS ok, quota_exceeded_count AS quota_exceeded, err_count AS err FROM analytics.ia_daily ORDER BY 1",
+          "refId": "A"
         }
       ],
+      "title": "/ia по дням (ok vs quota_exceeded vs err)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "slovobot-analytics"
+      },
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
           "custom": {
             "drawStyle": "line",
             "fillOpacity": 10,
             "lineWidth": 2,
             "showPoints": "never"
-          }
+          },
+          "unit": "short"
         },
         "overrides": [
           {
@@ -773,15 +615,32 @@
             ]
           }
         ]
-      }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 48
+      },
+      "id": 18,
+      "targets": [
+        {
+          "format": "time_series",
+          "rawSql": "SELECT day AS time, tokens_in, tokens_out, avg_latency_ms FROM analytics.ia_daily ORDER BY 1",
+          "refId": "A"
+        }
+      ],
+      "title": "Токены /ia и средняя задержка",
+      "type": "timeseries"
     },
     {
-      "type": "table",
-      "id": 19,
-      "title": "Последние запуски ИИ-саммари дня",
       "datasource": {
         "type": "grafana-postgresql-datasource",
-        "uid": "${DS_POSTGRES}"
+        "uid": "slovobot-analytics"
+      },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
       },
       "gridPos": {
         "h": 8,
@@ -789,13 +648,7 @@
         "x": 0,
         "y": 56
       },
-      "targets": [
-        {
-          "refId": "A",
-          "format": "table",
-          "rawSql": "SELECT summary_date, chat_title, provider, model, effort, status, messages_considered, tokens_in, tokens_out, latency_ms, error_class, created_at, cached_tokens, reasoning_tokens, visible_output_tokens, billed_tokens_in, billed_tokens_out, attempts_count, ROUND(shadow_cost_musd::NUMERIC / 1000000.0, 4) AS shadow_usd, ROUND(cash_cost_musd::NUMERIC / 1000000.0, 4) AS cash_usd FROM analytics.ai_summary_runs_v ORDER BY created_at DESC LIMIT 50"
-        }
-      ],
+      "id": 19,
       "options": {
         "cellHeight": "sm",
         "footer": {
@@ -803,82 +656,90 @@
         },
         "sortBy": [
           {
-            "displayName": "created_at",
-            "desc": true
+            "desc": true,
+            "displayName": "created_at"
           }
         ]
       },
-      "fieldConfig": {
-        "defaults": {},
-        "overrides": []
-      }
-    },
-    {
-      "type": "timeseries",
-      "id": 20,
-      "title": "Realtime: updates/s и commands/s (Zabbix)",
-      "datasource": {
-        "type": "alexanderzobnin-zabbix-datasource",
-        "uid": "${DS_ZABBIX}"
-      },
-      "gridPos": {
-        "h": 7,
-        "w": 12,
-        "x": 0,
-        "y": 64
-      },
       "targets": [
         {
-          "refId": "A",
-          "datasource": {
-            "type": "alexanderzobnin-zabbix-datasource",
-            "uid": "${DS_ZABBIX}"
-          },
-          "queryType": "0",
-          "group": {
-            "filter": "/.*/"
-          },
-          "host": {
-            "filter": "/.*/"
-          },
-          "item": {
-            "filter": "/slovobot_updates_total|slovobot_commands_total/"
-          }
+          "format": "table",
+          "rawSql": "SELECT summary_date, chat_title, origin, provider, model, effort, status, messages_considered, tokens_in, tokens_out, cached_tokens, reasoning_tokens, remarks_requested, remarks_accepted, remarks_dropped, latency_ms, error_class, created_at FROM analytics.ai_summary_runs_v ORDER BY created_at DESC LIMIT 50",
+          "refId": "A"
         }
       ],
+      "title": "Последние запуски ИИ-саммари дня",
+      "type": "table"
+    },
+    {
+      "datasource": {
+        "type": "alexanderzobnin-zabbix-datasource",
+        "uid": "fleet-zabbix"
+      },
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
           "custom": {
             "drawStyle": "line",
             "fillOpacity": 10,
             "lineWidth": 2,
             "showPoints": "never"
-          }
+          },
+          "unit": "short"
         },
         "overrides": []
-      }
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 24,
+        "x": 0,
+        "y": 64
+      },
+      "id": 20,
+      "targets": [
+        {
+          "datasource": {
+            "type": "alexanderzobnin-zabbix-datasource",
+            "uid": "fleet-zabbix"
+          },
+          "group": "/.*/",
+          "host": "/^nvme$/",
+          "item": "/^Slovobot: (Updates|Commands|Archived messages) \\/s$/",
+          "refId": "A",
+          "units": "short"
+        }
+      ],
+      "title": "Realtime: updates/s и commands/s (Zabbix)",
+      "type": "timeseries"
     },
     {
-      "type": "row",
-      "id": 21,
-      "title": "Расходы LLM и юнит-экономика (PostgreSQL)",
       "collapsed": false,
-      "panels": [],
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
         "y": 71
-      }
+      },
+      "id": 21,
+      "panels": [],
+      "title": "Расходы LLM и юнит-экономика (PostgreSQL)",
+      "type": "row"
     },
     {
-      "type": "timeseries",
-      "id": 22,
-      "title": "Дневные расходы LLM: shadow vs cash (USD)",
       "datasource": {
         "type": "grafana-postgresql-datasource",
-        "uid": "${DS_POSTGRES}"
+        "uid": "slovobot-analytics"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "bars",
+            "fillOpacity": 50,
+            "lineWidth": 1
+          },
+          "decimals": 4,
+          "unit": "currencyUSD"
+        },
+        "overrides": []
       },
       "gridPos": {
         "h": 8,
@@ -886,33 +747,25 @@
         "x": 0,
         "y": 72
       },
+      "id": 22,
       "targets": [
         {
-          "refId": "A",
           "format": "time_series",
-          "rawSql": "SELECT (day::TIMESTAMP AT TIME ZONE 'UTC') AS time, SUM(shadow_cost_usd) AS shadow_usd, SUM(cash_cost_usd) AS cash_usd FROM analytics.llm_cost_daily_v WHERE $__timeFilter(day::TIMESTAMP AT TIME ZONE 'UTC') GROUP BY 1 ORDER BY 1"
+          "rawSql": "SELECT (day::TIMESTAMP AT TIME ZONE 'UTC') AS time, SUM(shadow_cost_usd) AS shadow_usd, SUM(cash_cost_usd) AS cash_usd FROM analytics.llm_cost_daily_v WHERE $__timeFilter(day::TIMESTAMP AT TIME ZONE 'UTC') GROUP BY 1 ORDER BY 1",
+          "refId": "A"
         }
       ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "currencyUSD",
-          "decimals": 4,
-          "custom": {
-            "drawStyle": "bars",
-            "fillOpacity": 50,
-            "lineWidth": 1
-          }
-        },
-        "overrides": []
-      }
+      "title": "Дневные расходы LLM: shadow vs cash (USD)",
+      "type": "timeseries"
     },
     {
-      "type": "table",
-      "id": 23,
-      "title": "Топ чатов по shadow-расходам и отказам квоты (текущий месяц)",
       "datasource": {
         "type": "grafana-postgresql-datasource",
-        "uid": "${DS_POSTGRES}"
+        "uid": "slovobot-analytics"
+      },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
       },
       "gridPos": {
         "h": 8,
@@ -920,31 +773,31 @@
         "x": 12,
         "y": 72
       },
-      "targets": [
-        {
-          "refId": "A",
-          "format": "table",
-          "rawSql": "SELECT m.chat_id, COALESCE(c.title, CASE WHEN m.chat_id = 0 THEN '[Личные чаты]' ELSE m.chat_id::TEXT END) AS chat_title, m.feature, m.requests, m.denied, ROUND(m.shadow_cost_musd::NUMERIC / 1000000.0, 4) AS shadow_usd FROM analytics.llm_usage_chat_monthly m LEFT JOIN analytics.chat_titles_v c ON c.chat_id = m.chat_id WHERE m.month = date_trunc('month', (NOW() AT TIME ZONE 'UTC')::DATE)::DATE ORDER BY m.shadow_cost_musd DESC, m.denied DESC LIMIT 30"
-        }
-      ],
+      "id": 23,
       "options": {
         "cellHeight": "sm",
         "footer": {
           "show": false
         }
       },
+      "targets": [
+        {
+          "format": "table",
+          "rawSql": "SELECT m.chat_id, COALESCE(c.title, CASE WHEN m.chat_id = 0 THEN '[Личные чаты]' ELSE m.chat_id::TEXT END) AS chat_title, m.feature, m.requests, m.denied, ROUND(m.shadow_cost_musd::NUMERIC / 1000000.0, 4) AS shadow_usd FROM analytics.llm_usage_chat_monthly m LEFT JOIN analytics.chat_titles_v c ON c.chat_id = m.chat_id WHERE m.month = date_trunc('month', (NOW() AT TIME ZONE 'UTC')::DATE)::DATE ORDER BY m.shadow_cost_musd DESC, m.denied DESC LIMIT 30",
+          "refId": "A"
+        }
+      ],
+      "title": "Топ чатов по shadow-расходам и отказам квоты (текущий месяц)",
+      "type": "table"
+    },
+    {
+      "datasource": {
+        "type": "grafana-postgresql-datasource",
+        "uid": "slovobot-analytics"
+      },
       "fieldConfig": {
         "defaults": {},
         "overrides": []
-      }
-    },
-    {
-      "type": "table",
-      "id": 24,
-      "title": "Ночной KPI-снимок бота (bot_kpi_daily)",
-      "datasource": {
-        "type": "grafana-postgresql-datasource",
-        "uid": "${DS_POSTGRES}"
       },
       "gridPos": {
         "h": 7,
@@ -952,102 +805,40 @@
         "x": 0,
         "y": 80
       },
-      "targets": [
-        {
-          "refId": "A",
-          "format": "table",
-          "rawSql": "SELECT day, active_chats, ai_active_chats, new_chats, left_chats, quota_denied_chats, quota_denied_users, ROUND(shadow_cost_musd::NUMERIC / 1000000.0, 4) AS shadow_usd, ROUND(cash_cost_musd::NUMERIC / 1000000.0, 4) AS cash_usd, stars_gross FROM analytics.bot_kpi_daily ORDER BY day DESC LIMIT 30"
-        }
-      ],
+      "id": 24,
       "options": {
         "cellHeight": "sm",
         "footer": {
           "show": false
         }
       },
-      "fieldConfig": {
-        "defaults": {},
-        "overrides": []
-      }
-    },
-    {
-      "type": "timeseries",
-      "id": 25,
-      "title": "Realtime inline и guest запросы/s (Zabbix)",
-      "datasource": {
-        "type": "alexanderzobnin-zabbix-datasource",
-        "uid": "${DS_ZABBIX}"
-      },
-      "gridPos": {
-        "h": 7,
-        "w": 12,
-        "x": 12,
-        "y": 64
-      },
       "targets": [
         {
-          "refId": "A",
-          "datasource": {
-            "type": "alexanderzobnin-zabbix-datasource",
-            "uid": "${DS_ZABBIX}"
-          },
-          "queryType": "0",
-          "group": {
-            "filter": "/.*/"
-          },
-          "host": {
-            "filter": "/.*/"
-          },
-          "item": {
-            "filter": "/slovobot_inline_queries_total|slovobot_inline_chosen_total|slovobot_guest_queries_total/"
-          }
+          "format": "table",
+          "rawSql": "SELECT day, active_chats, ai_active_chats, new_chats, left_chats, quota_denied_chats, quota_denied_users, ROUND(shadow_cost_musd::NUMERIC / 1000000.0, 4) AS shadow_usd, ROUND(cash_cost_musd::NUMERIC / 1000000.0, 4) AS cash_usd, stars_gross FROM analytics.bot_kpi_daily ORDER BY day DESC LIMIT 30",
+          "refId": "A"
         }
       ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "custom": {
-            "drawStyle": "line",
-            "fillOpacity": 10,
-            "lineWidth": 2,
-            "showPoints": "never"
-          }
-        },
-        "overrides": []
-      }
-    },
-    {
-      "type": "timeseries",
-      "id": 26,
-      "title": "Токены ИИ-саммари по дням (input, cache, visible, reasoning)",
-      "datasource": {
-        "type": "grafana-postgresql-datasource",
-        "uid": "${DS_POSTGRES}"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 24,
-        "x": 0,
-        "y": 87
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "format": "time_series",
-          "rawSql": "SELECT (date_trunc('day', created_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') AS time, COALESCE(SUM(tokens_in), 0)::BIGINT AS tokens_in, COALESCE(SUM(cached_tokens), 0)::BIGINT AS cached_tokens, COALESCE(SUM(visible_output_tokens), 0)::BIGINT AS visible_output_tokens, COALESCE(SUM(reasoning_tokens), 0)::BIGINT AS reasoning_tokens FROM analytics.ai_summary_runs_v WHERE $__timeFilter(created_at) GROUP BY 1 ORDER BY 1"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "custom": {
-            "drawStyle": "bars",
-            "fillOpacity": 50,
-            "lineWidth": 1
-          }
-        },
-        "overrides": []
-      }
+      "title": "Ночной KPI-снимок бота (bot_kpi_daily)",
+      "type": "table"
     }
-  ]
+  ],
+  "refresh": "1m",
+  "schemaVersion": 38,
+  "style": "dark",
+  "tags": [
+    "slovobot",
+    "product",
+    "analytics"
+  ],
+  "templating": {
+    "list": []
+  },
+  "time": {
+    "from": "now-7d",
+    "to": "now"
+  },
+  "timezone": "browser",
+  "title": "Slovobot Pro: Product & AI Analytics",
+  "uid": "slovobot-product-v1"
 }

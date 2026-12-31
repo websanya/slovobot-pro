@@ -763,13 +763,9 @@ impl OutboundSender {
 
         if should_spawn {
             let sender = self.clone();
-            let span = info_span!("outbound.chat_worker", telegram.chat_id = chat_id);
-            self.worker_tasks.spawn(
-                async move {
-                    sender.run_chat_worker(chat_id, queue, bot, state).await;
-                }
-                .instrument(span),
-            );
+            self.worker_tasks.spawn(async move {
+                sender.run_chat_worker(chat_id, queue, bot, state).await;
+            });
         }
         true
     }
@@ -866,10 +862,18 @@ impl OutboundSender {
                 .min(u128::from(u64::MAX)) as u64;
             self.metrics.record_outbound_queue_wait_ms(wait_ms);
 
-            if std::panic::AssertUnwindSafe(self.execute_job(&bot, &state, job))
-                .catch_unwind()
-                .await
-                .is_err()
+            let send_span = info_span!(
+                "outbound.send",
+                otel.kind = "client",
+                outbound.queue_wait_ms = wait_ms,
+                error.kind = tracing::field::Empty,
+            );
+            if std::panic::AssertUnwindSafe(
+                self.execute_job(&bot, &state, job).instrument(send_span),
+            )
+            .catch_unwind()
+            .await
+            .is_err()
             {
                 let err = AppError::Other(anyhow::anyhow!("outbound chat worker job panicked"));
                 self.metrics
@@ -911,6 +915,7 @@ impl OutboundSender {
                     )
                     .await
                     {
+                        crate::observability::record_span_error(&err);
                         state
                             .metrics
                             .record_handler_error(HandlerKind::OffloadedCommand, &err);
@@ -932,6 +937,7 @@ impl OutboundSender {
                         send_content_html_chunks(bot, state, chat_id, thread_id, reply_to, &chunks)
                             .await
                     {
+                        crate::observability::record_span_error(&err);
                         state
                             .metrics
                             .record_handler_error(HandlerKind::OffloadedCommand, &err);
@@ -958,6 +964,7 @@ impl OutboundSender {
                     }
                 };
                 if let Err(err) = res {
+                    crate::observability::record_span_error(&err);
                     state
                         .metrics
                         .record_handler_error(HandlerKind::OffloadedCommand, &err);

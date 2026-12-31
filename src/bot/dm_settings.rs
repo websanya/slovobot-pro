@@ -2081,10 +2081,7 @@ fn render_social(chat_id: i64, view: &PanelView) -> (String, InlineKeyboardMarku
         rows.push(vec![button(chat_id, "social", "daily_summary", &label)]);
     }
     {
-        let label = format!(
-            "🐾 Ремарки Словобота: {}",
-            on_off(view.daily_summary_remarks)
-        );
+        let label = format!("Ремарки Словобота: {}", on_off(view.daily_summary_remarks));
         text.push_str(&format!("{label}\n"));
         rows.push(vec![button(
             chat_id,

@@ -269,6 +269,8 @@ fn known_span(name: &str) -> bool {
             | "webapp.request"
             | "tg.inline_query"
             | "outbound.chat_worker"
+            | "outbound.send"
+            | "llm.attempt"
             | "scheduler.cleanup"
             | "scheduler.daily_summary"
             | "scheduler.weekly_digest"
@@ -319,6 +321,15 @@ fn allowed_key(span: &str, key: &str) -> bool {
                 | (
                     "llm.chat_completions" | "ai.daily_summary",
                     "ai.provider" | "ai.status" | "ai.tokens_in" | "ai.tokens_out" | "ai.messages"
+                )
+                | ("outbound.send", "outbound.queue_wait_ms")
+                | ("llm.attempt", "ai.provider" | "ai.status")
+                | (
+                    "ai.daily_summary",
+                    "ai.origin"
+                        | "ai.remarks_requested"
+                        | "ai.remarks_accepted"
+                        | "ai.remarks_dropped"
                 )
         )
 }
@@ -395,6 +406,7 @@ fn allowed_string(key: &str, value: &str) -> bool {
             .iter()
             .any(|command| command.metric_name() == value),
         "ai.provider" => matches!(value, "openai" | "zai" | "gemini" | "custom" | "local"),
+        "ai.origin" => matches!(value, "scheduler" | "command" | "regen"),
         "ai.status" => matches!(
             value,
             "ok" | "fallback_zai"
@@ -407,6 +419,25 @@ fn allowed_string(key: &str, value: &str) -> bool {
                 | "filtered"
                 | "cooldown"
                 | "not_configured"
+                | "http_400"
+                | "http_401"
+                | "http_402"
+                | "http_403"
+                | "http_404"
+                | "http_429"
+                | "http_5xx"
+                | "timeout"
+                | "network"
+                | "oauth_relogin"
+                | "oauth_read"
+                | "invalid_json"
+                | "empty"
+                | "safety"
+                | "incomplete"
+                | "response_too_large"
+                | "circuit_open"
+                | "http_4xx"
+                | "sse_error"
         ),
         _ => false,
     }
@@ -437,6 +468,7 @@ impl Visit for SpanVisitor<'_> {
                 | "quotly.smart_crop"
                 | "quotly.show_avatar"
                 | "quotly.fits_budget"
+                | "ai.remarks_requested"
         ) && allowed_key(self.name, field.name())
         {
             self.fields
@@ -464,6 +496,26 @@ impl Visit for SpanVisitor<'_> {
     }
 }
 
+const PROBE_SLOW_THRESHOLD: std::time::Duration = std::time::Duration::from_millis(500);
+
+fn is_routine_probe(data: &SpanData, elapsed: std::time::Duration) -> bool {
+    if data.ids.parent_span_id.is_some() || data.name != "webapp.request" {
+        return false;
+    }
+    let route = data
+        .fields
+        .get("http.route")
+        .and_then(|value| value["stringValue"].as_str());
+    let status = data
+        .fields
+        .get("http.status_code")
+        .and_then(|value| value["intValue"].as_str())
+        .and_then(|value| value.parse::<u64>().ok());
+    matches!(route, Some("healthz" | "static"))
+        && status.is_some_and(|status| status < 400)
+        && elapsed < PROBE_SLOW_THRESHOLD
+}
+
 fn is_allowed_numeric_key(key: &str) -> bool {
     matches!(
         key,
@@ -477,6 +529,9 @@ fn is_allowed_numeric_key(key: &str) -> bool {
             | "ai.tokens_in"
             | "ai.tokens_out"
             | "ai.messages"
+            | "outbound.queue_wait_ms"
+            | "ai.remarks_accepted"
+            | "ai.remarks_dropped"
     )
 }
 
@@ -533,6 +588,9 @@ where
         let Some(mut data) = span.extensions_mut().remove::<SpanData>() else {
             return;
         };
+        if is_routine_probe(&data, data.start_instant.elapsed()) {
+            return;
+        }
         let kind = match data
             .fields
             .remove("otel.kind")
@@ -1065,5 +1123,65 @@ mod tests {
             queue.back().unwrap()["attributes"][0]["value"]["intValue"],
             MAX_SPAN_QUEUE.to_string()
         );
+    }
+
+    #[test]
+    fn suppresses_only_fast_successful_root_probes() {
+        let fast = Duration::from_millis(499);
+        let slow = Duration::from_millis(500);
+        let req = |route: &str, status: Option<u16>| {
+            let mut fields = BTreeMap::new();
+            fields.insert("http.route".to_owned(), json!({"stringValue": route}));
+            if let Some(s) = status {
+                fields.insert(
+                    "http.status_code".to_owned(),
+                    json!({"intValue": s.to_string()}),
+                );
+            }
+            SpanData {
+                ids: SpanTraceIds {
+                    trace_id: random_id(),
+                    span_id: random_id(),
+                    parent_span_id: None,
+                },
+                name: "webapp.request",
+                start: now_nanos(),
+                start_instant: Instant::now(),
+                fields,
+            }
+        };
+        for route in ["healthz", "static"] {
+            assert!(is_routine_probe(&req(route, Some(200)), fast));
+            assert!(is_routine_probe(&req(route, Some(304)), fast));
+            assert!(!is_routine_probe(&req(route, Some(200)), slow));
+            assert!(!is_routine_probe(&req(route, Some(404)), fast));
+            assert!(!is_routine_probe(&req(route, Some(500)), fast));
+            assert!(!is_routine_probe(&req(route, None), fast));
+        }
+        assert!(!is_routine_probe(&req("stats", Some(200)), fast));
+        let mut child = req("healthz", Some(200));
+        child.ids.parent_span_id = Some(random_id());
+        assert!(!is_routine_probe(&child, fast));
+    }
+
+    #[test]
+    fn allows_new_spans_and_ai_origin_and_remarks_keys() {
+        assert!(known_span("outbound.send"));
+        assert!(known_span("llm.attempt"));
+        assert!(allowed_key("outbound.send", "outbound.queue_wait_ms"));
+        assert!(allowed_key("llm.attempt", "ai.provider"));
+        assert!(allowed_key("llm.attempt", "ai.status"));
+        assert!(allowed_key("ai.daily_summary", "ai.origin"));
+        assert!(allowed_string("ai.origin", "scheduler"));
+        assert!(allowed_string("ai.origin", "regen"));
+        assert!(allowed_string("ai.origin", "command"));
+        assert!(!allowed_string("ai.origin", "unknown"));
+        assert!(allowed_string("ai.status", "http_402"));
+        assert!(allowed_string("ai.status", "http_4xx"));
+        assert!(allowed_string("ai.status", "sse_error"));
+        assert!(allowed_string("ai.status", "circuit_open"));
+        assert!(allowed_key("ai.daily_summary", "ai.remarks_requested"));
+        assert!(allowed_key("ai.daily_summary", "ai.remarks_accepted"));
+        assert!(allowed_key("ai.daily_summary", "ai.remarks_dropped"));
     }
 }

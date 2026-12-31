@@ -484,6 +484,10 @@ struct PreparedBubble<'a> {
     inline_assets: Vec<Arc<RgbaImage>>,
     bubble_w: f32,
     bubble_h: f32,
+    /// Ширина нижней визуальной строки контента для safe-zone таймстампа.
+    bottom_right_w: f32,
+    /// Высота контента до резерва под таймстамп.
+    raw_content_h: f32,
     y_offset: f32,
 }
 
@@ -785,6 +789,8 @@ fn prepare_bubbles<'a>(
                 inline_assets,
                 bubble_w: pill_w,
                 bubble_h: pill_h,
+                bottom_right_w: 0.0,
+                raw_content_h: 0.0,
                 y_offset: cur_y,
             });
             cur_y += pill_h;
@@ -794,6 +800,7 @@ fn prepare_bubbles<'a>(
         let mut inline_assets: Vec<Arc<RgbaImage>> = Vec::new();
         let mut content_w = 0.0f32;
         let mut content_h = 0.0f32;
+        let mut bottom_right_w = 0.0f32;
 
         // 0. Forum topic pill
         let (topic_buf, topic_w) = if is_first
@@ -835,6 +842,10 @@ fn prepare_bubbles<'a>(
         } else {
             (None, 0.0)
         };
+
+        if topic_buf.is_some() {
+            bottom_right_w = topic_w;
+        }
 
         // 1. Body: shaped BEFORE header so the short-header clamp knows body_w.
         //    (Asset indices stay valid: spans record their index at shape time and
@@ -1126,6 +1137,18 @@ fn prepare_bubbles<'a>(
             }
         }
 
+        if header_buf.is_some() {
+            let status_extra = status_gap + status_sz;
+            let row_right_w = header_line_widths.last().copied().unwrap_or(0.0) + status_extra;
+            bottom_right_w = if badge_buf.is_some() && badge_placement != BadgePlacement::SubRow {
+                row_right_w.max(content_w)
+            } else if badge_buf.is_some() {
+                badge_w
+            } else {
+                row_right_w
+            };
+        }
+
         // 3. Reply preview bar
         let (reply_author_buf, reply_text_buf, reply_h) = if let Some(ref rep) = msg.reply {
             let (rr, rg, rb) = author_color_rgb(rep.author_id);
@@ -1176,6 +1199,7 @@ fn prepare_bubbles<'a>(
             let rh = reply_line_h * 2.0 + 7.0 * s;
             content_w = content_w.max(rw);
             content_h += rh + 4.0 * s;
+            bottom_right_w = rw;
             (Some(ra), Some(rt), rh)
         } else {
             (None, None, 0.0)
@@ -1209,11 +1233,13 @@ fn prepare_bubbles<'a>(
                 };
                 content_w = content_w.max(aw);
                 content_h += ah + text_gap;
+                bottom_right_w = aw;
                 (Some(pm), ov_buf, ah)
             } else {
                 let (aw, ah) = album_collage_dims(msg.album_media.len(), max_content_w, s);
                 content_w = content_w.max(aw);
                 content_h += ah + text_gap;
+                bottom_right_w = aw;
                 (None, None, ah)
             }
         } else {
@@ -1287,6 +1313,7 @@ fn prepare_bubbles<'a>(
                 } else {
                     1.0 * s
                 };
+            bottom_right_w = mw as f32;
             (resized, mh as f32)
         } else {
             (None, 0.0)
@@ -1326,6 +1353,9 @@ fn prepare_bubbles<'a>(
                 } else {
                     1.0 * s
                 };
+            // draw_special_card заполняет inner_w, поэтому для safe-zone
+            // таймстампа берем всю внутреннюю ширину.
+            bottom_right_w = max_content_w;
             (Some(prepared_spec), sh)
         } else {
             (None, 0.0)
@@ -1363,10 +1393,18 @@ fn prepare_bubbles<'a>(
             let qh = lines as f32 * body_line_h + 9.0 * s;
             content_w = content_w.max(qw.min(max_content_w));
             content_h += qh + if !msg.text.is_empty() { 4.0 * s } else { 0.0 };
+            // Для safe-zone таймстампа ширина фрагмента ограничена
+            // внутренней шириной пузыря.
+            bottom_right_w = qw.min(max_content_w);
             (Some(qb), qh)
         } else {
             (None, 0.0)
         };
+
+        // Тело цитаты всегда идет ниже остальных блоков.
+        if let Some(ref bb) = body_buf {
+            bottom_right_w = bb.layout_runs().last().map(|r| r.line_w).unwrap_or(0.0);
+        }
 
         let bubble_w = (content_w + 2.0 * bubble_pad_x).clamp(min_bubble_w, max_bubble_w);
         let bubble_h = if has_avatar_col {
@@ -1412,6 +1450,8 @@ fn prepare_bubbles<'a>(
             inline_assets,
             bubble_w,
             bubble_h,
+            bottom_right_w,
+            raw_content_h: content_h,
             y_offset: cur_y,
         });
 
@@ -1432,6 +1472,51 @@ fn prepare_bubbles<'a>(
     } else {
         (canvas_pad * 2.0 + max_bw).ceil() as u32
     };
+    let prelim_total_h = (cur_y + canvas_pad).ceil() as u32;
+    // Резерв под таймстамп Telegram в правом нижнем углу стикера.
+    if matches!(job.output_format, QuoteOutputFormat::WebpSticker { .. })
+        && let Some(last) = prepared.last_mut()
+    {
+        // Размер таймстампа пропорционален большей стороне холста, а не s:
+        // на вытянутых цитатах s уже уменьшен относительно logical_max.
+        let eff_h = (prelim_total_h as f32).max(total_w as f32 * 3.0 / 8.0);
+        let ref_dim = (total_w as f32).max(eff_h);
+        let ts_outer_w = ref_dim * 0.23;
+        let ts_clear_h = ref_dim * 0.075;
+        // encode_webp_sticker выставляет y_off = (min_h - fh) / 3, поэтому
+        // 2/3 дефицита до соотношения 3:8 остается под холстом. Рост пузыря
+        // на k урезает дефицит на k, запас снизу равен 2/3 * D + k/3,
+        // отсюда нужное k = 3T - 2D с ограничением сверху на T.
+        let deficit = (total_w as f32 * 3.0 / 8.0 - prelim_total_h as f32).max(0.0);
+        let needed_h = (3.0 * ts_clear_h - 2.0 * deficit)
+            .clamp(0.0, ts_clear_h)
+            .ceil();
+        if needed_h > 0.0 {
+            if !last.is_service {
+                let bubble_x = if has_avatar_col {
+                    canvas_pad + avatar_size + avatar_gap
+                } else {
+                    canvas_pad
+                };
+                let right_edge = bubble_x + bubble_pad_x + last.bottom_right_w;
+                if right_edge > total_w as f32 - ts_outer_w {
+                    let old_bh = last.bubble_h;
+                    let new_bh = if has_avatar_col {
+                        (last.raw_content_h + needed_h + 2.0 * bubble_pad_y).max(avatar_size)
+                    } else {
+                        last.raw_content_h + needed_h + 2.0 * bubble_pad_y
+                    };
+                    last.bubble_h = new_bh;
+                    cur_y += new_bh - old_bh;
+                }
+            } else {
+                let px = (total_w as f32 - last.bubble_w) * 0.5;
+                if px + last.bubble_w > total_w as f32 - ts_outer_w {
+                    cur_y += needed_h;
+                }
+            }
+        }
+    }
     let total_h = (cur_y + canvas_pad).ceil() as u32;
 
     Ok((prepared, total_w, total_h, message_width))

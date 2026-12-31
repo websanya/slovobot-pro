@@ -47,6 +47,14 @@ services:
       - max_wal_size=512MB
       - -c
       - random_page_cost=1.1
+      - -c
+      - shared_preload_libraries=pg_stat_statements
+      - -c
+      - pg_stat_statements.track=top
+      - -c
+      - pg_stat_statements.max=5000
+      - -c
+      - pg_stat_statements.track_utility=off
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-slovobot}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
@@ -144,6 +152,9 @@ services:
       OTEL_ENVIRONMENT: ${OTEL_ENVIRONMENT:-}
       DEPLOYMENT_ENVIRONMENT: ${DEPLOYMENT_ENVIRONMENT:-}
       OTEL_SERVICE_NAME: ${OTEL_SERVICE_NAME:-slovobot-pro}
+      SENTRY_DSN: ${SENTRY_DSN:-}
+      GLITCHTIP_DSN: ${GLITCHTIP_DSN:-}
+      SENTRY_ENVIRONMENT: ${SENTRY_ENVIRONMENT:-${DEPLOYMENT_ENVIRONMENT:-production}}
       WEBAPP_ENABLED: ${WEBAPP_ENABLED:-false}
       WEBAPP_BIND: ${WEBAPP_BIND:-0.0.0.0:8080}
       WEBAPP_PUBLIC_URL: ${WEBAPP_PUBLIC_URL:-}
