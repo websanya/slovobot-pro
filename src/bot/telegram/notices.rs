@@ -1487,7 +1487,7 @@ mod notice_deletion_tests {
 
     #[test]
     fn classifies_network_error() {
-        let err = reqwest::Client::new().get("http://[").build().unwrap_err();
+        let err = reqwest::Client::new().get("https://[").build().unwrap_err();
         assert_eq!(
             classify_delete_error(&RequestError::Network(err.into())),
             DeleteFailureKind::Transient("network", None)
