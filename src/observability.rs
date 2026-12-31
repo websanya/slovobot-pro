@@ -12,6 +12,7 @@ use tracing_subscriber::filter::{FilterExt, filter_fn};
 
 use crate::error::AppError;
 
+pub mod glitchtip;
 mod metrics;
 pub mod otel;
 

@@ -3,8 +3,11 @@
 //! - Еженедельный дайджест чата по воскресеньям в 20:00 по времени чата (тихие чаты пропускаются).
 
 use std::collections::HashSet;
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
+
+use futures_util::{StreamExt, stream};
 
 use chrono::{DateTime, NaiveDate, Utc};
 use sqlx::FromRow;
@@ -21,6 +24,7 @@ use crate::bot::modules::ChatModules;
 use crate::bot::telegram::send_content_html;
 use crate::bot::{AppBot, AppState};
 use crate::error::AppResult;
+use crate::features::ai_summary::{SummaryRunOptions, map_primary_error_class};
 use crate::features::text::{escape_html, format_number, plural_ru};
 
 const MIN_WEEKLY_DIGEST_MESSAGES: i64 = 10;
@@ -1074,6 +1078,101 @@ struct DueDailySummaryCandidate {
     tz_offset_secs: i32,
 }
 
+#[derive(Debug, Default)]
+pub struct SummaryBatchBreaker {
+    consecutive_primary_failures: AtomicUsize,
+    tripped: AtomicBool,
+}
+
+impl SummaryBatchBreaker {
+    const TRIP_THRESHOLD: usize = 2;
+
+    pub fn is_open(&self) -> bool {
+        self.tripped.load(Ordering::Acquire)
+    }
+
+    pub fn record_primary_outcome(&self, primary_succeeded: bool, error_class: Option<&str>) {
+        if primary_succeeded {
+            self.consecutive_primary_failures
+                .store(0, Ordering::Release);
+            return;
+        }
+        if !matches!(
+            error_class,
+            Some(
+                "http_401"
+                    | "http_402"
+                    | "http_403"
+                    | "http_404"
+                    | "http_429"
+                    | "http_5xx"
+                    | "timeout"
+                    | "network"
+                    | "oauth_relogin"
+            )
+        ) {
+            // Non-upstream failure (e.g. invalid_json/ungrounded) means primary answered.
+            self.consecutive_primary_failures
+                .store(0, Ordering::Release);
+            return;
+        }
+        let streak = self
+            .consecutive_primary_failures
+            .fetch_add(1, Ordering::AcqRel)
+            + 1;
+        if streak >= Self::TRIP_THRESHOLD && !self.tripped.swap(true, Ordering::AcqRel) {
+            warn!(
+                event = "llm_primary_circuit_open",
+                error_class = error_class.unwrap_or("unknown"),
+                "tripping summary primary circuit breaker for remainder of batch"
+            );
+        }
+    }
+}
+
+fn snapshot_origin_for(status: &str) -> &'static str {
+    match status {
+        "ok" => "llm",
+        "fallback_zai" => "fallback",
+        _ => "template",
+    }
+}
+
+fn alert_summary_failures(status: &str, raw_primary_class: Option<&str>) {
+    let Some(gt) = crate::observability::glitchtip::global() else {
+        return;
+    };
+    if status == "failed" {
+        gt.capture_error(
+            "summary:failed",
+            "error",
+            "daily summary exhausted across all providers",
+            &[("feature", "summary"), ("status", "failed")],
+            true,
+        );
+    }
+    if let Some(class @ ("http_401" | "http_402" | "http_403" | "oauth_relogin")) =
+        raw_primary_class
+    {
+        gt.capture_error(
+            &format!("summary:primary:{class}"),
+            "error",
+            &format!("daily summary primary auth/billing error ({class})"),
+            &[("feature", "summary"), ("error_class", class)],
+            true,
+        );
+    }
+}
+
+struct PreparedSummary {
+    cand: DueDailySummaryCandidate,
+    chat: ClaimedDailySummaryChat,
+    html: String,
+    summary_ach_items: Vec<(i64, String, i16)>,
+    snapshot_origin: &'static str,
+    llm_called: bool,
+}
+
 #[derive(FromRow)]
 struct ClaimedDailySummaryChat {
     title: String,
@@ -1176,19 +1275,73 @@ pub async fn run_daily_summary_tick_for_chat(
         candidates.retain(|c| c.chat_id == target_cid);
     }
 
+    let breaker = Arc::new(SummaryBatchBreaker::default());
     let mut sent = 0usize;
     let mut handled_chat_ids: HashSet<i64> = HashSet::new();
+    let mut queue = candidates.into_iter();
 
-    for cand in candidates {
-        if handled_chat_ids.contains(&cand.chat_id) {
-            continue;
-        }
+    for cand in queue.by_ref() {
         if state.shutdown.is_cancelled() {
             break;
         }
-        // Атомарно бронируем дату саммари и читаем актуальные флаги модулей + home_thread_id + archive_texts.
-        let claimed = match sqlx::query_as::<_, ClaimedDailySummaryChat>(
-            r#"
+        if handled_chat_ids.contains(&cand.chat_id) {
+            continue;
+        }
+        let Some(prepared) = prepare_daily_summary(state, &breaker, cand, now).await else {
+            continue;
+        };
+        let warmed = prepared.llm_called;
+        deliver_daily_summary(bot, state, prepared, &mut handled_chat_ids, &mut sent).await;
+        if warmed {
+            break;
+        }
+    }
+
+    let rest: Vec<_> = queue
+        .filter(|c| !handled_chat_ids.contains(&c.chat_id))
+        .collect();
+    if !rest.is_empty() && !state.shutdown.is_cancelled() {
+        let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+        let breaker_ref: &SummaryBatchBreaker = &breaker;
+        let produce = async move {
+            stream::iter(rest)
+                .map(|cand| prepare_daily_summary(state, breaker_ref, cand, now))
+                .buffer_unordered(2)
+                .for_each(|prepared| {
+                    let tx = tx.clone();
+                    async move {
+                        if let Some(prepared) = prepared {
+                            let _ = tx.send(prepared).await;
+                        }
+                    }
+                })
+                .await;
+        };
+        let consume = async {
+            while let Some(prepared) = rx.recv().await {
+                deliver_daily_summary(bot, state, prepared, &mut handled_chat_ids, &mut sent).await;
+            }
+        };
+        tokio::join!(produce, consume);
+    }
+
+    Ok(sent)
+}
+
+async fn prepare_daily_summary(
+    state: &AppState,
+    breaker: &SummaryBatchBreaker,
+    cand: DueDailySummaryCandidate,
+    now: DateTime<Utc>,
+) -> Option<PreparedSummary> {
+    if state.shutdown.is_cancelled() {
+        return None;
+    }
+    let mut snapshot_origin: &'static str = "template";
+    let mut llm_called = false;
+    // Атомарно бронируем дату саммари и читаем актуальные флаги модулей + home_thread_id + archive_texts.
+    let claimed = match sqlx::query_as::<_, ClaimedDailySummaryChat>(
+        r#"
             UPDATE chats
             SET daily_summary_last_sent_date = $2
             WHERE chat_id = $1
@@ -1208,408 +1361,457 @@ pub async fn run_daily_summary_tick_for_chat(
                 module_miniapp,
                 daily_summary_remarks_enabled
             "#,
-        )
-        .bind(cand.chat_id)
-        .bind(cand.local_date)
-        .fetch_optional(state.db.pool())
-        .await
-        {
-            Ok(v) => v,
-            Err(err) => {
-                warn!(chat_id = cand.chat_id, error = %err, "failed claiming daily summary slot");
-                continue;
-            }
-        };
-        let Some(chat) = claimed else {
-            continue;
-        };
-
-        let daily_msgs = match count_report_messages(
-            state.db.pool(),
-            cand.chat_id,
-            cand.day_start_utc,
-            cand.day_end_utc,
-            chat.module_stats,
-        )
-        .await
-        {
-            Ok(n) => n,
-            Err(err) => {
-                warn!(chat_id = cand.chat_id, error = %err, "failed counting daily messages");
-                release_daily_summary_claim(state.db.pool(), cand.chat_id, cand.local_date).await;
-                continue;
-            }
-        };
-
-        if daily_msgs < MIN_DAILY_SUMMARY_MESSAGES {
-            debug!(
-                chat_id = cand.chat_id,
-                daily_msgs,
-                local_date = %cand.local_date,
-                "skipping daily summary for quiet chat"
-            );
-            continue;
+    )
+    .bind(cand.chat_id)
+    .bind(cand.local_date)
+    .fetch_optional(state.db.pool())
+    .await
+    {
+        Ok(v) => v,
+        Err(err) => {
+            warn!(chat_id = cand.chat_id, error = %err, "failed claiming daily summary slot");
+            return None;
         }
+    };
+    let chat = claimed?;
 
-        let modules = ChatModules {
-            stats: chat.module_stats,
-            reputation: chat.module_reputation,
-            quotes: chat.module_quotes,
-            daily: chat.module_daily,
-            challenges: chat.module_challenges,
-            fun: chat.module_fun,
-            miniapp: chat.module_miniapp,
-        };
-        let profanity_highlight: Option<String> = {
-            #[cfg(feature = "stats")]
-            {
-                if chat.module_stats
-                    && let Ok(Some(hl)) = crate::db::profanity::get_chat_daily_profanity_highlights(
-                        state.db.pool(),
-                        cand.chat_id,
-                        now.date_naive(),
-                    )
-                    .await
-                {
-                    if let Some((top_name, swears, pct)) = hl.top_swearer {
-                        let clean_part = hl
-                            .cleanest
-                            .map(|(n, _)| {
-                                format!(
-                                    " · Святой дня: <b>{}</b>",
-                                    crate::features::text::escape_html(&n)
-                                )
-                            })
-                            .unwrap_or_default();
-                        let mat_word = crate::db::profanity::plural_mat(swears);
-                        Some(format!(
-                            "🤬 Сапожник дня: <b>{}</b> ({swears} {mat_word}, {pct:.1}%){clean_part}",
-                            crate::features::text::escape_html(&top_name)
-                        ))
-                    } else if hl.total_swears == 0 {
-                        Some("🧼 Чистый день: ни одного мата в чате!".to_owned())
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            }
-            #[cfg(not(feature = "stats"))]
-            {
-                None
-            }
-        };
+    let daily_msgs = match count_report_messages(
+        state.db.pool(),
+        cand.chat_id,
+        cand.day_start_utc,
+        cand.day_end_utc,
+        chat.module_stats,
+    )
+    .await
+    {
+        Ok(n) => n,
+        Err(err) => {
+            warn!(chat_id = cand.chat_id, error = %err, "failed counting daily messages");
+            release_daily_summary_claim(state.db.pool(), cand.chat_id, cand.local_date).await;
+            return None;
+        }
+    };
 
-        let (summary_ach_items, achievements_section): (Vec<(i64, String, i16)>, Option<String>) =
-            match crate::db::achievements::list_pending_summary_announcements(
-                state.db.pool(),
-                cand.chat_id,
-            )
-            .await
-            {
-                Ok(mut pending) => {
-                    pending.retain(|a| a.rarity.is_summary_eligible());
-                    pending.sort_by_key(|a| std::cmp::Reverse(a.rarity));
-                    pending.truncate(crate::features::achievements::MAX_SUMMARY_ITEMS);
-                    let section = crate::features::achievements::render_summary_block(&pending);
-                    let ids = pending
-                        .into_iter()
-                        .map(|a| (a.user_id, a.achievement_id, a.level))
-                        .collect();
-                    (ids, section)
-                }
-                Err(err) => {
-                    warn!(chat_id = cand.chat_id, error = %err, "failed loading pending summary achievements");
-                    (Vec::new(), None)
-                }
-            };
-
-        let ai_section = if state.cfg.summary.enabled && chat.archive_texts {
-            let utc_today = now.date_naive();
-            let (stage1_model, stage1_effort) = state
-                .cfg
-                .summary
-                .select_stage1_model_and_effort(daily_msgs.max(0) as usize);
-            let stage1_provider = state
-                .cfg
-                .summary
-                .base_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .filter(|_| !state.cfg.summary.api_key.trim().is_empty())
-                .map(|u| crate::features::ai_summary::infer_summary_provider(u, stage1_model))
-                .unwrap_or("openai");
-            let stage1_budget_blocked =
-                state
-                    .ai_cost
-                    .is_budget_exceeded_for(utc_today, stage1_provider, stage1_model);
-            let fallback_allowed_and_unblocked = state.cfg.summary.allow_fallback_provider
-                && !state.cfg.llm.api_key.trim().is_empty()
-                && !state.ai_cost.is_budget_exceeded_for(
-                    utc_today,
-                    crate::features::ai_summary::infer_summary_provider(
-                        state.cfg.llm.base_url.trim(),
-                        &state.cfg.summary.fallback_model,
-                    ),
-                    &state.cfg.summary.fallback_model,
-                );
-            if stage1_budget_blocked && !fallback_allowed_and_unblocked {
-                if daily_msgs >= state.cfg.summary.min_messages as i64 {
-                    let _ = crate::db::llm_cost::record_quota_denial(
-                        state.db.pool(),
-                        utc_today,
-                        crate::db::llm_cost::QUOTA_SCOPE_GLOBAL,
-                        0,
-                        "summary",
-                    )
-                    .await;
-                    state.metrics.record_summary_run_status(2);
-                    state.metrics.record_ai_feature_run(
-                        crate::observability::AiFeature::Summary,
-                        crate::observability::AiFeatureOutcome::Quota,
-                    );
-                }
-                None
-            } else {
-                #[cfg(feature = "fun")]
-                let fallback_http = &state.llm_http;
-                #[cfg(not(feature = "fun"))]
-                let fallback_http = &reqwest::Client::new();
-                // Respect billing-aware budget gating independently for Stage 1 and Stage 2 fallback.
-                let mut effective_summary_cfg = state.cfg.summary.clone();
-                effective_summary_cfg.model = stage1_model.to_owned();
-                effective_summary_cfg.effort = stage1_effort.to_owned();
-                // Сворачиваем явный override в max_output_tokens до очистки busy-полей,
-                // чтобы он не потерялся при генерации.
-                effective_summary_cfg.max_output_tokens = state
-                    .cfg
-                    .summary
-                    .explicit_stage1_max_output_tokens(daily_msgs.max(0) as usize);
-                effective_summary_cfg.busy_max_output_tokens = None;
-                effective_summary_cfg.busy_model = None;
-                effective_summary_cfg.allow_fallback_provider = fallback_allowed_and_unblocked;
-                let oauth_opt = if stage1_budget_blocked {
-                    effective_summary_cfg.base_url = None;
-                    effective_summary_cfg.api_key.clear();
-                    None
-                } else {
-                    state.openai_oauth.as_deref()
-                };
-                // Двухфазный бюджет UTF-16: сначала меряем не-AI часть сводки,
-                // затем выдаем AI-блоку точный лимит (общий хелпер с тихой регенерацией).
-                let non_ai_res = build_daily_summary_html(
-                    state.db.pool(),
-                    cand.chat_id,
-                    &chat.title,
-                    modules,
-                    daily_msgs,
-                    cand.day_start_utc,
-                    cand.day_end_utc,
-                    cand.local_date,
-                    None,
-                    profanity_highlight.as_deref(),
-                    achievements_section.as_deref(),
-                )
-                .await;
-                if let Some(max_ai_utf16) = compute_ai_section_utf16_budget(
-                    &non_ai_res,
-                    chat.daily_summary_remarks_enabled,
-                    cand.chat_id,
-                ) {
-                    let ai_res = crate::features::ai_summary::generate_daily_ai_summary(
-                        state.db.pool(),
-                        fallback_http,
-                        oauth_opt,
-                        &effective_summary_cfg,
-                        &state.cfg.llm,
-                        cand.chat_id,
-                        cand.local_date,
-                        cand.day_start_utc,
-                        cand.day_end_utc,
-                        cand.tz_offset_secs,
-                        Some(&state.ai_cost),
-                        chat.daily_summary_remarks_enabled,
-                        max_ai_utf16,
-                    )
-                    .await;
-                    for att in &ai_res.attempts {
-                        let prov_metric = match att.provider {
-                            "openai" => crate::observability::AiProvider::OpenAi,
-                            "zai" => crate::observability::AiProvider::Zai,
-                            "gemini" => crate::observability::AiProvider::Gemini,
-                            _ => crate::observability::AiProvider::Custom,
-                        };
-                        let res_metric = match att.outcome {
-                            "ok" => crate::observability::AiResult::Ok,
-                            "ratelimit" => crate::observability::AiResult::Ratelimit,
-                            "timeout" => crate::observability::AiResult::Timeout,
-                            _ => crate::observability::AiResult::Error,
-                        };
-                        state.metrics.record_ai_request(prov_metric, res_metric);
-                        state.metrics.record_ai_request_duration_ms(
-                            prov_metric,
-                            att.latency_ms.max(0) as u64,
-                        );
-                        state.metrics.record_ai_tokens(
-                            prov_metric,
-                            att.tokens_in.max(0) as u64,
-                            att.tokens_out.max(0) as u64,
-                        );
-                        // record_llm_call теперь внутри generate_daily_ai_summary; здесь оставлены только метрики Prometheus.
-                    }
-                    if !ai_res.attempts.is_empty() {
-                        state.metrics.record_handler_op_ms(
-                            crate::observability::HandlerOp::Summary,
-                            ai_res.latency_ms.max(0) as u64,
-                        );
-                    }
-                    if ai_res.messages_considered >= state.cfg.summary.min_messages as i32 {
-                        let (status_code, feat_outcome) = match ai_res.status {
-                            "ok" => (0, crate::observability::AiFeatureOutcome::Ok),
-                            "fallback_zai" => (1, crate::observability::AiFeatureOutcome::Fallback),
-                            "quota_exceeded" => (2, crate::observability::AiFeatureOutcome::Quota),
-                            "fallback_local" => {
-                                (2, crate::observability::AiFeatureOutcome::Fallback)
-                            }
-                            _ => (3, crate::observability::AiFeatureOutcome::Error),
-                        };
-                        state.metrics.record_summary_run_status(status_code);
-                        state.metrics.record_ai_feature_run(
-                            crate::observability::AiFeature::Summary,
-                            feat_outcome,
-                        );
-                    }
-                    ai_res.html_section
-                } else {
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
-        let html = match build_daily_summary_html(
-            state.db.pool(),
-            cand.chat_id,
-            &chat.title,
-            modules,
+    if daily_msgs < MIN_DAILY_SUMMARY_MESSAGES {
+        debug!(
+            chat_id = cand.chat_id,
             daily_msgs,
-            cand.day_start_utc,
-            cand.day_end_utc,
-            cand.local_date,
-            ai_section.as_deref(),
-            profanity_highlight.as_deref(),
-            achievements_section.as_deref(),
-        )
-        .await
-        {
-            Ok(Some(h)) => h,
-            Ok(None) => continue,
-            Err(err) => {
-                warn!(chat_id = cand.chat_id, error = %err, "failed building daily summary HTML");
-                release_daily_summary_claim(state.db.pool(), cand.chat_id, cand.local_date).await;
-                continue;
-            }
-        };
+            local_date = %cand.local_date,
+            "skipping daily summary for quiet chat"
+        );
+        return None;
+    }
 
-        let tid = home_thread(chat.home_thread_id);
-        let summary_markup = daily_badge_summary_markup(state, cand.chat_id, cand.local_date).await;
-        match send_content_html_migrating(
-            bot,
-            state,
-            cand.chat_id,
-            tid,
-            &html,
-            summary_markup,
-            Duration::from_secs(crate::bot::telegram::DAILY_SUMMARY_AUTO_CLEANUP_SECS),
-            &mut handled_chat_ids,
-        )
-        .await
+    let modules = ChatModules {
+        stats: chat.module_stats,
+        reputation: chat.module_reputation,
+        quotes: chat.module_quotes,
+        daily: chat.module_daily,
+        challenges: chat.module_challenges,
+        fun: chat.module_fun,
+        miniapp: chat.module_miniapp,
+    };
+    let profanity_highlight: Option<String> = {
+        #[cfg(feature = "stats")]
         {
-            MigratingSendOutcome::Sent { effective_chat_id } => {
-                if !summary_ach_items.is_empty()
-                    && let Err(err) = crate::db::achievements::mark_achievements_notified(
-                        state.db.pool(),
-                        effective_chat_id,
-                        &summary_ach_items,
-                    )
-                    .await
-                {
-                    warn!(
-                        chat_id = effective_chat_id,
-                        local_date = %cand.local_date,
-                        error = %err,
-                        "failed marking summary achievements notified"
-                    );
-                }
-                if let Err(err) = crate::features::ai_summary::save_daily_summary(
+            if chat.module_stats
+                && let Ok(Some(hl)) = crate::db::profanity::get_chat_daily_profanity_highlights(
                     state.db.pool(),
-                    effective_chat_id,
-                    cand.local_date,
-                    &html,
+                    cand.chat_id,
+                    now.date_naive(),
                 )
                 .await
+            {
+                if let Some((top_name, swears, pct)) = hl.top_swearer {
+                    let clean_part = hl
+                        .cleanest
+                        .map(|(n, _)| {
+                            format!(
+                                " · Святой дня: <b>{}</b>",
+                                crate::features::text::escape_html(&n)
+                            )
+                        })
+                        .unwrap_or_default();
+                    let mat_word = crate::db::profanity::plural_mat(swears);
+                    Some(format!(
+                        "🤬 Сапожник дня: <b>{}</b> ({swears} {mat_word}, {pct:.1}%){clean_part}",
+                        crate::features::text::escape_html(&top_name)
+                    ))
+                } else if hl.total_swears == 0 {
+                    Some("🧼 Чистый день: ни одного мата в чате!".to_owned())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+        #[cfg(not(feature = "stats"))]
+        {
+            None
+        }
+    };
+
+    let (summary_ach_items, achievements_section): (Vec<(i64, String, i16)>, Option<String>) =
+        match crate::db::achievements::list_pending_summary_announcements(
+            state.db.pool(),
+            cand.chat_id,
+        )
+        .await
+        {
+            Ok(mut pending) => {
+                pending.retain(|a| a.rarity.is_summary_eligible());
+                pending.sort_by_key(|a| std::cmp::Reverse(a.rarity));
+                pending.truncate(crate::features::achievements::MAX_SUMMARY_ITEMS);
+                let section = crate::features::achievements::render_summary_block(&pending);
+                let ids = pending
+                    .into_iter()
+                    .map(|a| (a.user_id, a.achievement_id, a.level))
+                    .collect();
+                (ids, section)
+            }
+            Err(err) => {
+                warn!(chat_id = cand.chat_id, error = %err, "failed loading pending summary achievements");
+                (Vec::new(), None)
+            }
+        };
+
+    let ai_section = if state.cfg.summary.enabled && chat.archive_texts {
+        let utc_today = now.date_naive();
+        let (stage1_model, stage1_effort) = state
+            .cfg
+            .summary
+            .select_stage1_model_and_effort(daily_msgs.max(0) as usize);
+        let stage1_provider = state
+            .cfg
+            .summary
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter(|_| !state.cfg.summary.api_key.trim().is_empty())
+            .map(|u| crate::features::ai_summary::infer_summary_provider(u, stage1_model))
+            .unwrap_or("openai");
+        let stage1_budget_blocked =
+            state
+                .ai_cost
+                .is_budget_exceeded_for(utc_today, stage1_provider, stage1_model);
+        let fallback_allowed_and_unblocked = state.cfg.summary.allow_fallback_provider
+            && !state.cfg.llm.api_key.trim().is_empty()
+            && !state.ai_cost.is_budget_exceeded_for(
+                utc_today,
+                crate::features::ai_summary::infer_summary_provider(
+                    state.cfg.llm.base_url.trim(),
+                    &state.cfg.summary.fallback_model,
+                ),
+                &state.cfg.summary.fallback_model,
+            );
+        if stage1_budget_blocked && !fallback_allowed_and_unblocked {
+            if daily_msgs >= state.cfg.summary.min_messages as i64 {
+                let _ = crate::db::llm_cost::record_quota_denial(
+                    state.db.pool(),
+                    utc_today,
+                    crate::db::llm_cost::QUOTA_SCOPE_GLOBAL,
+                    0,
+                    "summary",
+                )
+                .await;
+                state.metrics.record_summary_run_status(2);
+                state.metrics.record_ai_feature_run(
+                    crate::observability::AiFeature::Summary,
+                    crate::observability::AiFeatureOutcome::Quota,
+                );
+            }
+            None
+        } else {
+            #[cfg(feature = "fun")]
+            let fallback_http = &state.llm_http;
+            #[cfg(not(feature = "fun"))]
+            let fallback_http = &reqwest::Client::new();
+            // Respect billing-aware budget gating independently for Stage 1 and Stage 2 fallback.
+            let mut effective_summary_cfg = state.cfg.summary.clone();
+            effective_summary_cfg.model = stage1_model.to_owned();
+            effective_summary_cfg.effort = stage1_effort.to_owned();
+            // Сворачиваем явный override в max_output_tokens до очистки busy-полей,
+            // чтобы он не потерялся при генерации.
+            effective_summary_cfg.max_output_tokens = state
+                .cfg
+                .summary
+                .explicit_stage1_max_output_tokens(daily_msgs.max(0) as usize);
+            effective_summary_cfg.busy_max_output_tokens = None;
+            effective_summary_cfg.busy_model = None;
+            effective_summary_cfg.allow_fallback_provider = fallback_allowed_and_unblocked;
+            let oauth_opt = if stage1_budget_blocked {
+                effective_summary_cfg.base_url = None;
+                effective_summary_cfg.api_key.clear();
+                None
+            } else {
+                state.openai_oauth.as_deref()
+            };
+            // Двухфазный бюджет UTF-16: сначала меряем не-AI часть сводки,
+            // затем выдаем AI-блоку точный лимит (общий хелпер с тихой регенерацией).
+            let non_ai_res = build_daily_summary_html(
+                state.db.pool(),
+                cand.chat_id,
+                &chat.title,
+                modules,
+                daily_msgs,
+                cand.day_start_utc,
+                cand.day_end_utc,
+                cand.local_date,
+                None,
+                profanity_highlight.as_deref(),
+                achievements_section.as_deref(),
+            )
+            .await;
+            if let Some(max_ai_utf16) = compute_ai_section_utf16_budget(
+                &non_ai_res,
+                chat.daily_summary_remarks_enabled,
+                cand.chat_id,
+            ) {
+                let skip_primary = breaker.is_open() && fallback_allowed_and_unblocked;
+                let ai_res = crate::features::ai_summary::generate_daily_ai_summary(
+                    state.db.pool(),
+                    fallback_http,
+                    oauth_opt,
+                    &effective_summary_cfg,
+                    &state.cfg.llm,
+                    cand.chat_id,
+                    cand.local_date,
+                    cand.day_start_utc,
+                    cand.day_end_utc,
+                    cand.tz_offset_secs,
+                    Some(&state.ai_cost),
+                    chat.daily_summary_remarks_enabled,
+                    max_ai_utf16,
+                    SummaryRunOptions {
+                        origin: "scheduler",
+                        skip_primary,
+                    },
+                )
+                .await;
+                llm_called = !ai_res.attempts.is_empty();
+                snapshot_origin = snapshot_origin_for(ai_res.status);
+                if !skip_primary
+                    && !stage1_budget_blocked
+                    && ai_res.messages_considered >= state.cfg.summary.min_messages as i32
                 {
-                    warn!(
-                        chat_id = effective_chat_id,
-                        local_date = %cand.local_date,
-                        error = %err,
-                        "failed saving daily summary snapshot"
+                    let primary_ok = ai_res.status == "ok";
+                    breaker.record_primary_outcome(primary_ok, ai_res.primary_error_class);
+                    if let Some(raw_class) = ai_res.primary_error_class {
+                        state
+                            .metrics
+                            .record_ai_primary_error_str(map_primary_error_class(raw_class));
+                    }
+                }
+                alert_summary_failures(ai_res.status, ai_res.primary_error_class);
+                for att in &ai_res.attempts {
+                    let prov_metric = match att.provider {
+                        "openai" => crate::observability::AiProvider::OpenAi,
+                        "zai" => crate::observability::AiProvider::Zai,
+                        "gemini" => crate::observability::AiProvider::Gemini,
+                        _ => crate::observability::AiProvider::Custom,
+                    };
+                    let res_metric = match att.outcome {
+                        "ok" => crate::observability::AiResult::Ok,
+                        "ratelimit" => crate::observability::AiResult::Ratelimit,
+                        "timeout" => crate::observability::AiResult::Timeout,
+                        _ => crate::observability::AiResult::Error,
+                    };
+                    state.metrics.record_ai_request(prov_metric, res_metric);
+                    state
+                        .metrics
+                        .record_ai_request_duration_ms(prov_metric, att.latency_ms.max(0) as u64);
+                    state.metrics.record_ai_tokens(
+                        prov_metric,
+                        att.tokens_in.max(0) as u64,
+                        att.tokens_out.max(0) as u64,
+                    );
+                    // record_llm_call теперь внутри generate_daily_ai_summary; здесь оставлены только метрики Prometheus.
+                }
+                if !ai_res.attempts.is_empty() {
+                    state.metrics.record_handler_op_ms(
+                        crate::observability::HandlerOp::Summary,
+                        ai_res.latency_ms.max(0) as u64,
                     );
                 }
-                sent += 1;
-                state.metrics.record_daily_summary_sent();
-                state
-                    .metrics
-                    .bot_digest_sent_total
-                    .fetch_add(1, Ordering::Relaxed);
+                if ai_res.messages_considered >= state.cfg.summary.min_messages as i32 {
+                    let (status_code, feat_outcome) = match ai_res.status {
+                        "ok" => (0, crate::observability::AiFeatureOutcome::Ok),
+                        "fallback_zai" => (1, crate::observability::AiFeatureOutcome::Fallback),
+                        "quota_exceeded" => (2, crate::observability::AiFeatureOutcome::Quota),
+                        "fallback_local" => (2, crate::observability::AiFeatureOutcome::Fallback),
+                        _ => (3, crate::observability::AiFeatureOutcome::Error),
+                    };
+                    state.metrics.record_summary_run_status(status_code);
+                    state.metrics.record_ai_feature_run(
+                        crate::observability::AiFeature::Summary,
+                        feat_outcome,
+                    );
+                }
+                ai_res.html_section
+            } else {
+                None
             }
-            MigratingSendOutcome::DuplicateSkipped => {}
-            MigratingSendOutcome::Failed {
-                err,
-                effective_chat_id,
-                migration_failed,
-            } => {
+        }
+    } else {
+        None
+    };
+
+    let html = match build_daily_summary_html(
+        state.db.pool(),
+        cand.chat_id,
+        &chat.title,
+        modules,
+        daily_msgs,
+        cand.day_start_utc,
+        cand.day_end_utc,
+        cand.local_date,
+        ai_section.as_deref(),
+        profanity_highlight.as_deref(),
+        achievements_section.as_deref(),
+    )
+    .await
+    {
+        Ok(Some(h)) => h,
+        Ok(None) => return None,
+        Err(err) => {
+            warn!(chat_id = cand.chat_id, error = %err, "failed building daily summary HTML");
+            release_daily_summary_claim(state.db.pool(), cand.chat_id, cand.local_date).await;
+            return None;
+        }
+    };
+
+    Some(PreparedSummary {
+        cand,
+        chat,
+        html,
+        summary_ach_items,
+        snapshot_origin,
+        llm_called,
+    })
+}
+
+async fn deliver_daily_summary(
+    bot: &AppBot,
+    state: &AppState,
+    prepared: PreparedSummary,
+    handled_chat_ids: &mut HashSet<i64>,
+    sent: &mut usize,
+) {
+    let PreparedSummary {
+        cand,
+        chat,
+        html,
+        summary_ach_items,
+        snapshot_origin,
+        ..
+    } = prepared;
+    if handled_chat_ids.contains(&cand.chat_id) {
+        return;
+    }
+    let tid = home_thread(chat.home_thread_id);
+    let summary_markup = daily_badge_summary_markup(state, cand.chat_id, cand.local_date).await;
+    match send_content_html_migrating(
+        bot,
+        state,
+        cand.chat_id,
+        tid,
+        &html,
+        summary_markup,
+        Duration::from_secs(crate::bot::telegram::DAILY_SUMMARY_AUTO_CLEANUP_SECS),
+        handled_chat_ids,
+    )
+    .await
+    {
+        MigratingSendOutcome::Sent { effective_chat_id } => {
+            if !summary_ach_items.is_empty()
+                && let Err(err) = crate::db::achievements::mark_achievements_notified(
+                    state.db.pool(),
+                    effective_chat_id,
+                    &summary_ach_items,
+                )
+                .await
+            {
                 warn!(
                     chat_id = effective_chat_id,
                     local_date = %cand.local_date,
                     error = %err,
-                    "failed sending daily summary; releasing claim if transient"
+                    "failed marking summary achievements notified"
                 );
-                // Откатываем бронь только при сетевых или временных ошибках (rate limit / 5xx),
-                // но не при постоянных отказах API (бот кикнут, нет прав, закрытая тема и т.п.).
-                let is_permanent_api_error = matches!(
-                    err,
-                    crate::error::AppError::Telegram(teloxide::RequestError::Api(
-                        teloxide::ApiError::BotKicked
-                            | teloxide::ApiError::BotKickedFromSupergroup
-                            | teloxide::ApiError::BotKickedFromChannel
-                            | teloxide::ApiError::BotBlocked
-                            | teloxide::ApiError::ChatNotFound
-                            | teloxide::ApiError::GroupDeactivated
-                            | teloxide::ApiError::UserDeactivated
-                            | teloxide::ApiError::Unknown(_)
-                    ))
+            }
+            if let Err(err) = crate::features::ai_summary::save_daily_summary_with_origin(
+                state.db.pool(),
+                effective_chat_id,
+                cand.local_date,
+                &html,
+                snapshot_origin,
+            )
+            .await
+            {
+                warn!(
+                    chat_id = effective_chat_id,
+                    local_date = %cand.local_date,
+                    error = %err,
+                    "failed saving daily summary snapshot"
                 );
-                if !is_permanent_api_error {
-                    release_daily_summary_claim(
-                        state.db.pool(),
-                        effective_chat_id,
-                        cand.local_date,
-                    )
+            }
+            *sent += 1;
+            state.metrics.record_daily_summary_sent();
+            state
+                .metrics
+                .bot_digest_sent_total
+                .fetch_add(1, Ordering::Relaxed);
+            crate::features::ai_summary::record_feature_event_bg(
+                state.db.pool().clone(),
+                effective_chat_id,
+                "daily_summary",
+                "scheduler",
+                true,
+            );
+        }
+        MigratingSendOutcome::DuplicateSkipped => {}
+        MigratingSendOutcome::Failed {
+            err,
+            effective_chat_id,
+            migration_failed,
+        } => {
+            crate::features::ai_summary::record_feature_event_bg(
+                state.db.pool().clone(),
+                effective_chat_id,
+                "daily_summary",
+                "scheduler",
+                false,
+            );
+            warn!(
+                chat_id = effective_chat_id,
+                local_date = %cand.local_date,
+                error = %err,
+                "failed sending daily summary; releasing claim if transient"
+            );
+            let is_permanent_api_error = matches!(
+                err,
+                crate::error::AppError::Telegram(teloxide::RequestError::Api(
+                    teloxide::ApiError::BotKicked
+                        | teloxide::ApiError::BotKickedFromSupergroup
+                        | teloxide::ApiError::BotKickedFromChannel
+                        | teloxide::ApiError::BotBlocked
+                        | teloxide::ApiError::ChatNotFound
+                        | teloxide::ApiError::GroupDeactivated
+                        | teloxide::ApiError::UserDeactivated
+                        | teloxide::ApiError::Unknown(_)
+                ))
+            );
+            if !is_permanent_api_error {
+                release_daily_summary_claim(state.db.pool(), effective_chat_id, cand.local_date)
                     .await;
-                    if migration_failed && effective_chat_id != cand.chat_id {
-                        release_daily_summary_claim(state.db.pool(), cand.chat_id, cand.local_date)
-                            .await;
-                    }
+                if migration_failed && effective_chat_id != cand.chat_id {
+                    release_daily_summary_claim(state.db.pool(), cand.chat_id, cand.local_date)
+                        .await;
                 }
             }
         }
     }
-
-    Ok(sent)
 }
 
 async fn release_daily_summary_claim(pool: &sqlx::PgPool, chat_id: i64, local_date: NaiveDate) {
@@ -1774,10 +1976,60 @@ pub async fn regenerate_daily_summaries_silent(
 
     let mut reports = Vec::with_capacity(rows.len());
     let now_utc = Utc::now();
-    for row in rows {
+    let breaker = Arc::new(SummaryBatchBreaker::default());
+    let breaker_ref: &SummaryBatchBreaker = &breaker;
+    let run = |row| {
+        regenerate_one_summary(
+            pool,
+            llm_http,
+            openai_oauth,
+            ai_cost,
+            cfg,
+            target_date,
+            now_utc,
+            breaker_ref,
+            row,
+        )
+    };
+
+    let mut queue = rows.into_iter();
+    for row in queue.by_ref() {
+        if let Some((report, llm_called)) = run(row).await? {
+            reports.push(report);
+            if llm_called {
+                break;
+            }
+        }
+    }
+
+    let mut rest = stream::iter(queue).map(run).buffer_unordered(2);
+    while let Some(result) = rest.next().await {
+        if let Some((report, _)) = result? {
+            reports.push(report);
+        }
+    }
+    reports.sort_by_key(|r| r.chat_id);
+
+    Ok(reports)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn regenerate_one_summary(
+    pool: &sqlx::PgPool,
+    llm_http: &reqwest::Client,
+    openai_oauth: Option<&crate::features::ai_summary::OpenAiOAuthStore>,
+    ai_cost: &crate::db::llm_cost::LlmCostTracker,
+    cfg: &crate::config::AppConfig,
+    target_date: NaiveDate,
+    now_utc: DateTime<Utc>,
+    breaker: &SummaryBatchBreaker,
+    row: SilentRegenChatRow,
+) -> AppResult<Option<(RegeneratedSummaryReport, bool)>> {
+    let mut llm_called = false;
+    {
         // Refuse regenerating future dates that have not started yet in the chat's local timezone.
         if row.day_start_utc > now_utc {
-            continue;
+            return Ok(None);
         }
         let daily_msgs = count_report_messages(
             pool,
@@ -1789,7 +2041,7 @@ pub async fn regenerate_daily_summaries_silent(
         .await?;
 
         if daily_msgs < MIN_DAILY_SUMMARY_MESSAGES {
-            continue;
+            return Ok(None);
         }
 
         let modules = ChatModules {
@@ -1941,6 +2193,7 @@ pub async fn regenerate_daily_summaries_silent(
                         } else {
                             openai_oauth
                         };
+                        let skip_primary = breaker.is_open() && fallback_allowed_and_unblocked;
                         let ai_res = crate::features::ai_summary::generate_daily_ai_summary(
                             pool,
                             llm_http,
@@ -1955,8 +2208,23 @@ pub async fn regenerate_daily_summaries_silent(
                             Some(ai_cost),
                             row.daily_summary_remarks_enabled,
                             budget,
+                            SummaryRunOptions {
+                                origin: "regen",
+                                skip_primary,
+                            },
                         )
                         .await;
+                        llm_called = !ai_res.attempts.is_empty();
+                        if !skip_primary
+                            && !stage1_budget_blocked
+                            && ai_res.messages_considered >= cfg.summary.min_messages as i32
+                        {
+                            breaker.record_primary_outcome(
+                                ai_res.status == "ok",
+                                ai_res.primary_error_class,
+                            );
+                        }
+                        alert_summary_failures(ai_res.status, ai_res.primary_error_class);
                         provider = ai_res.provider;
                         model = ai_res.model;
                         status = ai_res.status;
@@ -2008,30 +2276,37 @@ pub async fn regenerate_daily_summaries_silent(
             (false, 0)
         } else if let Some(html) = html_opt {
             let chars = html.chars().count();
-            crate::features::ai_summary::save_daily_summary(pool, row.chat_id, target_date, &html)
-                .await?;
+            crate::features::ai_summary::save_daily_summary_with_origin(
+                pool,
+                row.chat_id,
+                target_date,
+                &html,
+                "regen",
+            )
+            .await?;
             (true, chars)
         } else {
             (false, 0)
         };
 
-        reports.push(RegeneratedSummaryReport {
-            chat_id: row.chat_id,
-            summary_date: target_date,
-            daily_msgs,
-            provider,
-            model,
-            status,
-            tokens_in,
-            tokens_out,
-            latency_ms,
-            html_chars,
-            saved,
-            error_class,
-        });
+        Ok(Some((
+            RegeneratedSummaryReport {
+                chat_id: row.chat_id,
+                summary_date: target_date,
+                daily_msgs,
+                provider,
+                model,
+                status,
+                tokens_in,
+                tokens_out,
+                latency_ms,
+                html_chars,
+                saved,
+                error_class,
+            },
+            llm_called,
+        )))
     }
-
-    Ok(reports)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2646,4 +2921,34 @@ pub async fn run_daily_quiz_summary_tick(
         }
     }
     Ok(sent)
+}
+
+#[cfg(test)]
+mod breaker_tests {
+    use super::SummaryBatchBreaker;
+
+    #[test]
+    fn trips_only_on_two_consecutive_upstream_failures() {
+        let b = SummaryBatchBreaker::default();
+        b.record_primary_outcome(false, Some("timeout"));
+        assert!(!b.is_open());
+        b.record_primary_outcome(true, None);
+        b.record_primary_outcome(false, Some("http_429"));
+        assert!(!b.is_open());
+        b.record_primary_outcome(false, Some("http_402"));
+        assert!(b.is_open());
+    }
+
+    #[test]
+    fn ignores_content_errors() {
+        let b = SummaryBatchBreaker::default();
+        b.record_primary_outcome(false, Some("timeout"));
+        b.record_primary_outcome(false, Some("invalid_json"));
+        b.record_primary_outcome(false, Some("timeout"));
+        assert!(!b.is_open());
+        for class in ["ungrounded", "invalid_json", "ungrounded"] {
+            b.record_primary_outcome(false, Some(class));
+        }
+        assert!(!b.is_open());
+    }
 }

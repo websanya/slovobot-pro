@@ -27,6 +27,20 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# Wait briefly for Postgres readiness in case compose just recreated the container.
+pg_ready=0
+for _ in $(seq 1 30); do
+  if docker compose -f "$COMPOSE_FILE" exec -T postgres sh -c 'exec pg_isready -q -U "$POSTGRES_USER" -d "$POSTGRES_DB"' </dev/null >/dev/null 2>&1; then
+    pg_ready=1
+    break
+  fi
+  sleep 1
+done
+if [ "$pg_ready" -ne 1 ]; then
+  echo "ERROR: PostgreSQL did not become ready within 30s" >&2
+  exit 1
+fi
+
 # Use the container's own POSTGRES_USER / POSTGRES_DB so cron runs never drift from .env.
 # Close stdin (</dev/null) so `docker compose exec -T` never drains a caller's SSH/loop stdin.
 if [ -n "$BACKUP_AGE_RECIPIENT" ]; then

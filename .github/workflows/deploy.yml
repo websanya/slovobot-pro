@@ -195,7 +195,7 @@ jobs:
           fi
 
           # 2. Ensure Postgres is running and take pre-deploy backup
-          SLOVOBOT_IMAGE="${IMAGE_REF}" docker compose -f compose.prod.yml up -d postgres </dev/null
+          SLOVOBOT_IMAGE="${IMAGE_REF}" docker compose -f compose.prod.yml up -d --wait --wait-timeout 60 postgres </dev/null
           SLOVOBOT_IMAGE="${IMAGE_REF}" COMPOSE_FILE=compose.prod.yml ./deploy/backup-postgres.sh </dev/null
 
           # 3. Pull exact immutable image digest

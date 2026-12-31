@@ -184,6 +184,35 @@ pub async fn handle_callback_query(
             }
         }
         .await;
+        let cb_chat_id = if matches!(prefix, "fm" | "fgm")
+            || q.regular_message().is_some_and(|m| m.chat.is_private())
+        {
+            0
+        } else {
+            q.regular_message().map_or(0, |m| m.chat.id.0)
+        };
+        let cb_feature: &'static str = match prefix {
+            "cfg" | "cfg_th" => "settings",
+            "del" => "delete",
+            "fm" | "fgm" => "privacy",
+            "h1" | "hrun" => "help",
+            "tip" => "stars_tip",
+            "sh" => "share",
+            "md" => "media_vote",
+            "nm" => "nomat",
+            "tagv" => "tag_vote",
+            "wt" => "taboo",
+            "qpack" | "qtop" | "qset" | "qt" => "quote_cb",
+            "daystats" | "dg" | "dset" => "daily_cb",
+            _ => "other_cb",
+        };
+        crate::features::ai_summary::record_feature_event_bg(
+            state.db.pool().clone(),
+            cb_chat_id,
+            cb_feature,
+            "callback",
+            res.is_ok(),
+        );
         if let Err(err) = res {
             record_span_error(&err);
             state

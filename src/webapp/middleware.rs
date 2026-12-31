@@ -33,6 +33,7 @@ const CSP_VALUE: &str = "default-src 'self'; script-src 'self' https://telegram.
 
 const X_CONTENT_TYPE_OPTIONS: HeaderName = HeaderName::from_static("x-content-type-options");
 const REFERRER_POLICY: HeaderName = HeaderName::from_static("referrer-policy");
+const STRICT_TRANSPORT_SECURITY_VALUE: &str = "max-age=31536000";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemberAccess {
@@ -258,20 +259,65 @@ pub async fn telemetry_middleware(
     if route != "healthz" {
         let elapsed_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
         rt.state.metrics.record_webapp_request(elapsed_ms, status);
+        if !matches!(status, 401 | 403 | 429)
+            && matches!(
+                route,
+                "bootstrap"
+                    | "today"
+                    | "stats"
+                    | "reputation"
+                    | "games"
+                    | "quotes"
+                    | "quiz"
+                    | "privacy"
+                    | "admin_settings"
+                    | "publish"
+                    | "share_card"
+            )
+        {
+            crate::features::ai_summary::record_feature_event_bg(
+                rt.state.db.pool().clone(),
+                0,
+                route,
+                "webapp",
+                status < 400,
+            );
+        }
     }
     resp
 }
 
-pub async fn security_headers_middleware(req: Request, next: Next) -> Response {
-    let is_api = req.uri().path().starts_with("/api/");
-    let mut resp = next.run(req).await;
-    let headers = resp.headers_mut();
+/// Определяет HTTPS по схеме URI либо по первому значению X-Forwarded-Proto от reverse-прокси.
+fn is_https_request(req: &Request) -> bool {
+    if req
+        .uri()
+        .scheme_str()
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https"))
+    {
+        return true;
+    }
+    req.headers()
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(',').next())
+        .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
+}
+
+/// Закладывает заголовки безопасности в ответ. HSTS по RFC 6797 раздел 7.2 ставят только
+/// для HTTPS: plain HTTP ответ без схемы https и без X-Forwarded-Proto: https не снабжают.
+fn apply_security_headers(headers: &mut axum::http::HeaderMap, is_api: bool, is_https: bool) {
     headers.insert(
         axum::http::header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(CSP_VALUE),
     );
     headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    if is_https {
+        headers.insert(
+            axum::http::header::STRICT_TRANSPORT_SECURITY,
+            HeaderValue::from_static(STRICT_TRANSPORT_SECURITY_VALUE),
+        );
+    }
     if is_api {
         headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     } else if !headers.contains_key(CACHE_CONTROL) {
@@ -280,6 +326,13 @@ pub async fn security_headers_middleware(req: Request, next: Next) -> Response {
             HeaderValue::from_static("public, max-age=300"),
         );
     }
+}
+
+pub async fn security_headers_middleware(req: Request, next: Next) -> Response {
+    let is_api = req.uri().path().starts_with("/api/");
+    let is_https = is_https_request(&req);
+    let mut resp = next.run(req).await;
+    apply_security_headers(resp.headers_mut(), is_api, is_https);
     resp
 }
 
@@ -571,7 +624,73 @@ pub(crate) async fn invalidate_chat_timezone_cache(chat_id: i64) {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_webapp_route;
+    use super::{apply_security_headers, is_https_request, normalize_webapp_route};
+    use axum::body::Body;
+    use axum::extract::Request;
+    use axum::http::{HeaderMap, HeaderValue, Method};
+
+    fn make_request(uri: &'static str, forwarded_proto: Option<&'static str>) -> Request {
+        let mut builder = Request::builder().method(Method::GET).uri(uri);
+        if let Some(proto) = forwarded_proto {
+            builder = builder.header("x-forwarded-proto", HeaderValue::from_static(proto));
+        }
+        builder.body(Body::empty()).expect("valid request")
+    }
+
+    #[test]
+    fn https_detection_uses_scheme_and_forwarded_proto() {
+        assert!(is_https_request(&make_request(
+            "https://slovobot.websanya.ru/api/v1/bootstrap",
+            None
+        )));
+        assert!(is_https_request(&make_request(
+            "/api/v1/bootstrap",
+            Some("https")
+        )));
+        assert!(is_https_request(&make_request(
+            "/api/v1/bootstrap",
+            Some("https, http")
+        )));
+        assert!(is_https_request(&make_request(
+            "/api/v1/bootstrap",
+            Some("HTTPS")
+        )));
+        assert!(!is_https_request(&make_request(
+            "/api/v1/bootstrap",
+            Some("http")
+        )));
+        assert!(!is_https_request(&make_request("/api/v1/bootstrap", None)));
+        assert!(!is_https_request(&make_request(
+            "http://slovobot.websanya.ru/",
+            Some("http")
+        )));
+    }
+
+    #[test]
+    fn security_headers_split_by_route_and_https() {
+        let mut headers = HeaderMap::new();
+        apply_security_headers(&mut headers, true, true);
+        assert_eq!(headers["cache-control"], "no-store");
+        assert_eq!(headers["strict-transport-security"], "max-age=31536000");
+        assert!(headers.contains_key(axum::http::header::CONTENT_SECURITY_POLICY));
+        assert_eq!(headers["x-content-type-options"], "nosniff");
+        assert_eq!(headers["referrer-policy"], "no-referrer");
+
+        let mut headers = HeaderMap::new();
+        apply_security_headers(&mut headers, false, true);
+        assert_eq!(headers["cache-control"], "public, max-age=300");
+        assert_eq!(headers["strict-transport-security"], "max-age=31536000");
+
+        let mut headers = HeaderMap::new();
+        apply_security_headers(&mut headers, true, false);
+        assert_eq!(headers["cache-control"], "no-store");
+        assert!(!headers.contains_key("strict-transport-security"));
+
+        let mut headers = HeaderMap::new();
+        apply_security_headers(&mut headers, false, false);
+        assert_eq!(headers["cache-control"], "public, max-age=300");
+        assert!(!headers.contains_key("strict-transport-security"));
+    }
 
     #[test]
     fn admin_routes_share_one_metrics_label() {

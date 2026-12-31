@@ -282,7 +282,8 @@ impl AppState {
 
     pub fn runtime_snapshot(&self) -> RuntimeSnapshot {
         RuntimeSnapshot {
-            in_flight_tasks: self.command_tasks.len() + self.tasks.len(),
+            in_flight_tasks: self.command_tasks.len(),
+            background_tasks: self.tasks.len(),
             outbound_queue_depth: self.outbound.queue_depth(),
             #[cfg(feature = "quotes")]
             dm_batches_pending: self.dm_forward_batches.len(),

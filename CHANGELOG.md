@@ -2,6 +2,44 @@
 
 Изменения разложены по версиям. Формат опирается на [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), номера версий следуют [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [1.17.0] - 2026-12-31
+
+### Для пользователей
+
+- Ремарки Словобота в вечерней сводке стали спокойнее и ближе к делу, без роли кошки. Эмодзи лапки больше нет ни в подписи, ни в настройках.
+- В стикерах-цитатах справа внизу теперь остается свободное место, поэтому время отправки в Telegram не закрывает короткую последнюю строку текста.
+- Бот больше не пытается бесконечно удалять свои старые уведомления, если сообщение уже стерто, прав не хватает или бота исключили из чата.
+- При сбоях основного ИИ-сервиса вечерние сводки быстрее переходят на резервный. После двух сбоев подряд остальные чаты сразу получают сводку через него.
+
+### For users
+
+- Slovobot remarks in the evening summary now use a calm, practical tone without the cat persona. The paw emoji is gone from the signature and the settings toggle.
+- Quote stickers now keep free space in the bottom-right corner, so the Telegram timestamp no longer covers a short last line.
+- The bot no longer retries forever to delete its old notices when the message is already gone, the bot lacks rights, or the bot was removed from the chat.
+- When the main AI provider fails, evening summaries move to the fallback faster. After two failures in a row, the remaining chats go straight to it.
+
+### Технические изменения
+
+- [#89](https://github.com/websanya/slovobot-pro/pull/89) добавил идемпотентную expand-миграцию `0040_telemetry_notices_and_remarks.sql` (`SET LOCAL lock_timeout = '5s'`). В `public.bot_event_notice_deletions` появились `attempts SMALLINT NOT NULL DEFAULT 0`, `last_error_class TEXT` и частичный индекс `idx_bot_event_notice_deletions_due`. Для горячих запросов добавлены неуникальные индексы `idx_sticker_packs_chat_active`, `idx_sticker_pack_items_pack_added`, `idx_sticker_pack_items_pack_author` и `idx_sticker_pack_items_file_unique` (по колонке `sticker_file_unique_id`).
+- Та же миграция добавила `created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()` в `public.rep_reaction_votes`, `origin` (`llm`, `fallback`, `template`, `regen`, по умолчанию `llm`) в `public.chat_daily_summaries` и `origin` (`scheduler`, `command`, `regen`, по умолчанию `scheduler`) в `analytics.ai_summary_runs`. Туда же вошли nullable-колонки `remarks_requested`, `remarks_accepted` и `remarks_dropped`.
+- В `analytics.ai_summary_runs_v` четыре новые колонки стоят на позициях 22-25, все 21 колонка из `0035` сохранены, `SELECT` для `grafana_ro` выдан повторно. Расширение `pg_stat_statements` создается по возможности и не блокирует миграцию.
+- Откат бинарного образа к `v1.16.0` безопасен (`ignore_missing = true`, у всех новых `NOT NULL` колонок есть значения по умолчанию).
+- Промпт ремарок в `daily_summary_instructions(true)` переписан в спокойном инженерном тоне без роли кошки. Подпись стала `<i>Словобот. {escaped}</i>`, переключатель в `/settings` стал `"Ремарки Словобота: {}"`. Функция `classify_and_render_summary_with_stats` считает `remarks_accepted` и `remarks_dropped` для OTel-спана `ai.daily_summary` и `analytics.ai_summary_runs`.
+- Ошибки ИИ-провайдеров разделены по HTTP-статусам (`http_400`, `http_401`, `http_402`, `http_403`, `http_404`, `http_429`, `http_5xx`, `http_4xx`). Постоянные 4xx не повторяются, кроме одного повтора с обновлением OAuth при `401` на нулевой попытке. Скрытые токены рассуждений Gemini вычисляются из `total_tokens` в `parse_compat_usage`.
+- Переход на `busy_model` теперь требует и `message_count >= busy_min_messages`, и `transcript_chars >= 18_000` (`BUSY_MIN_TRANSCRIPT_CHARS`). Незаданный `busy_effort` теперь равен `medium` вместо наследования `SUMMARY_EFFORT`. `stage_timeout` при `timeout_secs >= 90` ограничивает обычный Stage 1 `90s`, усиленный Stage 1 `140s` и резервный Stage 2 `45s` (значения ниже `90s` остаются без изменений).
+- `SummaryBatchBreaker` размыкается после `2` сбоев Stage 1 подряд (`http_401|402|403|404|429|5xx|timeout|network|oauth_relogin`) и отправляет остальные чаты пачки сразу в Stage 2. Успех Stage 1 и ошибки содержимого (`invalid_json`, `ungrounded`) сбрасывают счетчик.
+- Плановые сводки и перегенерация идут с параллельностью `2` (`buffer_unordered(2)`). `save_daily_summary_with_origin` записывает источник сводки.
+- `classify_delete_error` снимает уведомления с постоянными ошибками Telegram как `Terminal` и считает их в `cleanup_cancelled_total` вместо `telegram_api_errors_total`. Временные сбои повторяются с паузами `[60, 300, 900, 3600, 10800]` секунд, максимум 6 попыток, затем пишется `warn!`. `NEXT_NOTICE_DUE_UNIX` пропускает холостые обходы БД раз в 60 секунд и сверяется с базой каждые 300 секунд.
+- Два запроса достижений с `sticker_pack_items JOIN sticker_packs` объединены в один проход с `COUNT(*) FILTER (...)`.
+- Добавлена опциональная отправка ошибок в GlitchTip или Sentry без персональных данных (`src/observability/glitchtip.rs`). Адрес берется из `SENTRY_DSN`, затем из `GLITCHTIP_DSN`, окружение из `SENTRY_ENVIRONMENT`, затем из `DEPLOYMENT_ENVIRONMENT`, иначе `production`. Редиректы и прокси отключены, таймауты `2s/3s`, очередь до 32 событий, лимит `6/60s`, дедупликация по отпечатку на `1h`, теги с персональными данными запрещены, пути и секреты вычищаются. Очередь досылается при ручной перегенерации сводок и штатной остановке.
+- Mini App отдает `Strict-Transport-Security: max-age=31536000` только на HTTPS-запросы (схема URI `https` или `X-Forwarded-Proto: https`).
+- `WebpSticker` резервирует место справа внизу под плашку времени Telegram, если последняя строка короткая.
+- `slovobot_in_flight_tasks` считает только `command_tasks.len()`, фоновые задачи вынесены в `slovobot_background_tasks`. Добавлены `slovobot_notice_deletions_pending`, `slovobot_handler_errors_all_total`, `slovobot_outbound_dropped_all_total`, `slovobot_handler_slow_all_total`, `slovobot_ai_primary_errors_total{class=...}` и `slovobot_command_duration_by_group_ms` на 8 групп.
+- OTel отбрасывает быстрые (`<500ms`) корневые `webapp.request` со статусом `<400` для `healthz` и `static`. Вместо `outbound.chat_worker` на все время жизни воркера пишется `outbound.send` на каждую отправку. В allowlist добавлены `llm.attempt`, `ai.origin`, `ai.remarks_*` и коды HTTP-статусов.
+- `refresh_bot_kpi_daily` считает `stars_gross` по невозвращенным платежам из `public.support_star_tips`. `record_feature_event_bg` покрывает `command`, `callback`, `inline`, `webapp` и `scheduler`.
+- В `compose.prod.yml` включен `shared_preload_libraries=pg_stat_statements` (`track=top`, `max=5000`, `track_utility=off`) и передаются `SENTRY_DSN`, `GLITCHTIP_DSN` и `SENTRY_ENVIRONMENT`. При деплое контейнер `postgres` один раз пересоздается. `deploy.yml` ждет его готовности до 60 секунд, а `deploy/backup-postgres.sh` до 30 секунд ждет `pg_isready` перед `pg_dump`.
+- Дашборды Grafana и документация в `deploy/monitoring/` приведены к реальным именам элементов Zabbix и новым колонкам из `0040`.
+
 ## [1.16.0] - 2026-12-30
 
 ### Для пользователей

@@ -812,9 +812,23 @@ async fn process_inline_query(
                 answer.button,
             )
             .await;
+            crate::features::ai_summary::record_feature_event_bg(
+                state.db.pool().clone(),
+                0,
+                "inline_query",
+                "inline",
+                true,
+            );
             Ok(())
         }
         Err(err) => {
+            crate::features::ai_summary::record_feature_event_bg(
+                state.db.pool().clone(),
+                0,
+                "inline_query",
+                "inline",
+                false,
+            );
             // Database failure or timeout: span error, handler error metric,
             // non-cacheable fallback; never log q.query.
             crate::observability::record_span_error(&err);
@@ -1533,6 +1547,13 @@ pub async fn handle_chosen_inline_result(
 ) -> ResponseResult<()> {
     state.metrics.record_poll_ok();
     state.metrics.record_inline_chosen();
+    crate::features::ai_summary::record_feature_event_bg(
+        state.db.pool().clone(),
+        0,
+        "inline_chosen",
+        "inline",
+        true,
+    );
     let span = info_span!(
         "tg.update",
         otel.kind = "server",

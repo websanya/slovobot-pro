@@ -1,3 +1,4 @@
+use super::notices::wake_notice_cleanup_after_delay;
 #[allow(unused_imports)]
 use super::*;
 
@@ -52,6 +53,7 @@ pub async fn schedule_linked_message_cleanup(
         != 0;
 
     if scheduled {
+        wake_notice_cleanup_after_delay(ttl.as_secs());
         spawn_message_cleanup(bot, state, chat_id, message_id, ttl);
     }
     Ok(scheduled)
@@ -396,6 +398,7 @@ async fn upsert_message_cleanup(
         != 0;
 
     if scheduled {
+        wake_notice_cleanup_after_delay(ttl.as_secs());
         spawn_message_cleanup(bot, state, chat_id, message_id, ttl);
     }
     Ok(scheduled)

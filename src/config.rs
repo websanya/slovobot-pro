@@ -527,27 +527,63 @@ pub struct SummaryConfig {
     pub fallback_max_output_tokens: Option<u32>,
 }
 
+/// Minimum transcript size (chars) required, with `busy_min_messages`, to use `busy_model`.
+pub const BUSY_MIN_TRANSCRIPT_CHARS: usize = 18_000;
+
 impl SummaryConfig {
-    /// Picks the Stage 1 `(model, effort)` pair for the day: busy-day overrides when a
-    /// non-empty `busy_model` is set and the day is busy enough, otherwise the primary pair.
+    /// Message-count-only selection, kept for callers without a transcript.
     pub fn select_stage1_model_and_effort(&self, message_count: usize) -> (&str, &str) {
-        let busy_model = self
-            .busy_model
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if let Some(model) = busy_model
-            && message_count >= self.busy_min_messages
+        self.select_stage1_model_and_effort_for_transcript(message_count, usize::MAX)
+    }
+
+    /// Picks the Stage 1 `(model, effort)` pair. The busy pair needs both enough messages
+    /// and a large enough transcript. An unset `busy_effort` means `medium`.
+    pub fn select_stage1_model_and_effort_for_transcript(
+        &self,
+        message_count: usize,
+        transcript_chars: usize,
+    ) -> (&str, &str) {
+        if self.is_stage1_busy(message_count, transcript_chars)
+            && let Some(model) = self.active_busy_model()
         {
             let effort = self
                 .busy_effort
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .unwrap_or(self.effort.as_str());
+                .unwrap_or("medium");
             return (model, effort);
         }
         (self.model.as_str(), self.effort.as_str())
+    }
+
+    /// True when Stage 1 must run on `busy_model`.
+    pub fn is_stage1_busy(&self, message_count: usize, transcript_chars: usize) -> bool {
+        self.active_busy_model().is_some()
+            && message_count >= self.busy_min_messages
+            && transcript_chars >= BUSY_MIN_TRANSCRIPT_CHARS
+    }
+
+    fn active_busy_model(&self) -> Option<&str> {
+        self.busy_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    /// Per-stage HTTP timeout. Values below 90s are returned unchanged.
+    pub fn stage_timeout(&self, stage: u8, is_busy: bool) -> std::time::Duration {
+        let base = self.timeout_secs.clamp(10, 300);
+        let secs = if base < 90 {
+            base
+        } else {
+            base.min(match (stage, is_busy) {
+                (1, true) => 140,
+                (1, false) => 90,
+                _ => 45,
+            })
+        };
+        std::time::Duration::from_secs(secs)
     }
 
     /// Picks the Stage 1 `max_output_tokens` from explicit config overrides only:
@@ -561,7 +597,7 @@ impl SummaryConfig {
             .filter(|s| !s.is_empty());
         if let Some(busy_tokens) = self.busy_max_output_tokens
             && busy_model.is_some()
-            && message_count >= self.busy_min_messages
+            && message_count >= self.busy_min_messages.max(1)
         {
             return Some(busy_tokens.clamp(512, 65_536));
         }
@@ -2043,16 +2079,16 @@ mod tests {
             ("gemini-4-neon", "high")
         );
 
-        // Empty/whitespace busy_effort falls back to the primary effort.
+        // Empty/whitespace busy_effort defaults to "medium".
         cfg.busy_effort = Some("   ".to_owned());
         assert_eq!(
             cfg.select_stage1_model_and_effort(200),
-            ("gemini-4-neon", cfg.effort.as_str())
+            ("gemini-4-neon", "medium")
         );
         cfg.busy_effort = None;
         assert_eq!(
             cfg.select_stage1_model_and_effort(500),
-            ("gemini-4-neon", cfg.effort.as_str())
+            ("gemini-4-neon", "medium")
         );
 
         // Empty or whitespace busy_model: always the primary pair, even on busy days.
@@ -2130,5 +2166,45 @@ mod tests {
         assert!(cfg.validate_for_runtime().is_err());
         cfg.telegram.inline_publish_chat_ids = vec![123456];
         assert!(cfg.validate_for_runtime().is_err());
+    }
+
+    #[test]
+    fn busy_selection_needs_messages_and_chars() {
+        let c = SummaryConfig {
+            model: "primary".to_owned(),
+            effort: "high".to_owned(),
+            busy_model: Some("gemini-4-neon".to_owned()),
+            busy_min_messages: 200,
+            busy_effort: None,
+            timeout_secs: 90,
+            ..SummaryConfig::default()
+        };
+        let pick = |m, ch| c.select_stage1_model_and_effort_for_transcript(m, ch);
+        assert_eq!(pick(200, 18_000), ("gemini-4-neon", "medium"));
+        assert_eq!(pick(200, 17_999), ("primary", "high"));
+        assert_eq!(pick(199, 50_000), ("primary", "high"));
+        assert_eq!(
+            c.select_stage1_model_and_effort(200),
+            ("gemini-4-neon", "medium")
+        );
+    }
+
+    #[test]
+    fn stage_timeout_caps() {
+        let secs = |t, stage, busy| {
+            SummaryConfig {
+                timeout_secs: t,
+                ..SummaryConfig::default()
+            }
+            .stage_timeout(stage, busy)
+            .as_secs()
+        };
+        assert_eq!(secs(300, 1, false), 90);
+        assert_eq!(secs(300, 1, true), 140);
+        assert_eq!(secs(300, 2, false), 45);
+        assert_eq!(secs(100, 1, true), 100);
+        assert_eq!(secs(30, 1, true), 30);
+        assert_eq!(secs(30, 2, false), 30);
+        assert_eq!(secs(1, 1, false), 10);
     }
 }

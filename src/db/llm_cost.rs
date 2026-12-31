@@ -650,7 +650,11 @@ pub async fn refresh_bot_kpi_daily(pool: &PgPool, day: NaiveDate) -> AppResult<(
             (SELECT COALESCE(SUM(cash_cost_musd), 0)::BIGINT
                FROM analytics.llm_usage_daily
               WHERE day = $1),
-            0
+            (SELECT COALESCE(SUM(amount), 0)::BIGINT
+               FROM public.support_star_tips
+              WHERE paid_at >= ($1::TIMESTAMP AT TIME ZONE 'UTC')
+                AND paid_at < (($1 + 1)::TIMESTAMP AT TIME ZONE 'UTC')
+                AND refunded_at IS NULL)
         )
         ON CONFLICT (day) DO UPDATE SET
             active_chats = EXCLUDED.active_chats,
@@ -660,7 +664,8 @@ pub async fn refresh_bot_kpi_daily(pool: &PgPool, day: NaiveDate) -> AppResult<(
             quota_denied_chats = EXCLUDED.quota_denied_chats,
             quota_denied_users = EXCLUDED.quota_denied_users,
             shadow_cost_musd = EXCLUDED.shadow_cost_musd,
-            cash_cost_musd = EXCLUDED.cash_cost_musd
+            cash_cost_musd = EXCLUDED.cash_cost_musd,
+            stars_gross = EXCLUDED.stars_gross
         "#,
     )
     .bind(day)

@@ -29,7 +29,19 @@
 - `slovobot_guest_queries_total` (counter, Change per second, число запросов `guest_message`)
 - `slovobot_bot_capabilities_info{can_read_all_group_messages,supports_inline_queries,supports_guest_queries}` (gauge со значением `1` и флагами возможностей бота из `getMe`)
 
-Новые колонки `analytics.ai_summary_runs_v` из миграции `0035_summary_remarks_and_tokens.sql` (`cached_tokens`, `reasoning_tokens`, `visible_output_tokens`, `billed_tokens_in`, `billed_tokens_out`, `attempts_count`, `shadow_cost_musd`, `cash_cost_musd`) открыты роли `grafana_ro` и выведены в панелях 19 и 26 продуктового дашборда `grafana-slovobot-product-dashboard.json`.
+Новые колонки `analytics.ai_summary_runs_v` из миграции `0035_summary_remarks_and_tokens.sql` (`cached_tokens`, `reasoning_tokens`, `visible_output_tokens`, `billed_tokens_in`, `billed_tokens_out`, `attempts_count`, `shadow_cost_musd`, `cash_cost_musd`) и миграции `0040_telemetry_notices_and_remarks.sql` (`origin`, `remarks_requested`, `remarks_accepted`, `remarks_dropped`) открыты роли `grafana_ro` и выведены в продуктовом дашборде `grafana-slovobot-product-dashboard.json`.
+
+Новые скалярные метрики и гейджи из релиза v1.17.0 (удобны для Zabbix dependent items без суммирования лейблов):
+
+- `slovobot_handler_errors_all_total` (counter, сумма всех `slovobot_handler_errors_total`)
+- `slovobot_outbound_dropped_all_total` (counter, сумма всех `slovobot_outbound_dropped_total`)
+- `slovobot_handler_slow_all_total` (counter, сумма всех `slovobot_handler_slow_total`)
+- `slovobot_background_tasks` (gauge, число фоновых задач; `slovobot_in_flight_tasks` теперь считает только активные команды)
+- `slovobot_notice_deletions_pending` (gauge, размер очереди отложенного удаления уведомлений)
+- `slovobot_ai_primary_errors_total{class="auth|billing|quota|bad_request|not_found|timeout|http_5xx|network|other"}` (counter, сбои основного ИИ-провайдера до фолбэка, включая `billing` для HTTP 402)
+- `slovobot_command_duration_by_group_ms{group="quote|game|stats|moderation|ai|media|settings|other"}` (histogram, агрегированная длительность команд по группам)
+
+Для GlitchTip / Sentry задается `SENTRY_DSN` (либо `GLITCHTIP_DSN`); репортер шлет только паники, необработанные ошибки `database`/`config`/`render`/`other`, полный отказ фолбэков саммари и дедуплицированные раз в час ошибки `http_401`/`http_402`/`http_403` без PII и текстов сообщений.
 
 ## Подключение PostgreSQL `grafana_ro` в Grafana
 

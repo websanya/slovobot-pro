@@ -813,6 +813,9 @@ pub(crate) async fn replace_event_notice(
     .bind(f64::from(min_visible_secs.max(0)))
     .fetch_optional(pool)
     .await?;
+    if let Some((_, delay)) = previous {
+        wake_notice_cleanup_after_delay(u64::try_from(delay).unwrap_or(0));
+    }
     Ok(previous.map(|(id, delay)| (MessageId(id), delay)))
 }
 
@@ -900,7 +903,117 @@ async fn arm_trigger_command_cleanup(
     .await?
     .rows_affected()
         != 0;
+    if inserted {
+        wake_notice_cleanup_after_delay(u64::try_from(delay).unwrap_or(0));
+    }
     Ok(inserted)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DeleteFailureKind {
+    Terminal(&'static str),
+    Transient(&'static str, Option<std::time::Duration>),
+}
+
+fn classify_delete_error(err: &teloxide::RequestError) -> DeleteFailureKind {
+    use DeleteFailureKind::{Terminal, Transient};
+    use teloxide::{ApiError, RequestError};
+
+    const TERMINAL_MESSAGES: [(&str, &str); 14] = [
+        ("can't be deleted", "cant_be_deleted"),
+        ("message to delete not found", "message_not_found"),
+        ("not enough rights", "no_rights"),
+        ("have no rights", "no_rights"),
+        ("chat_admin_required", "no_rights"),
+        ("chat not found", "chat_not_found"),
+        ("peer_id_invalid", "peer_invalid"),
+        ("message_id_invalid", "message_id_invalid"),
+        ("message identifier is not specified", "message_id_invalid"),
+        ("bot was kicked", "bot_kicked"),
+        ("bot was blocked", "bot_blocked"),
+        ("group chat was upgraded", "chat_upgraded"),
+        ("group is deactivated", "group_deactivated"),
+        ("user is deactivated", "user_deactivated"),
+    ];
+
+    match err {
+        RequestError::Api(api) => match api {
+            ApiError::MessageToDeleteNotFound => Terminal("message_not_found"),
+            ApiError::MessageCantBeDeleted => Terminal("cant_be_deleted"),
+            ApiError::BotKicked
+            | ApiError::BotKickedFromSupergroup
+            | ApiError::BotKickedFromChannel => Terminal("bot_kicked"),
+            ApiError::BotBlocked => Terminal("bot_blocked"),
+            ApiError::ChatNotFound => Terminal("chat_not_found"),
+            ApiError::GroupDeactivated => Terminal("group_deactivated"),
+            ApiError::UserDeactivated => Terminal("user_deactivated"),
+            ApiError::Unknown(msg) => {
+                let msg = msg.to_lowercase();
+                TERMINAL_MESSAGES
+                    .iter()
+                    .find(|(needle, _)| msg.contains(needle))
+                    .map_or(Transient("api_other", None), |&(_, reason)| {
+                        Terminal(reason)
+                    })
+            }
+            _ => Transient("api_other", None),
+        },
+        RequestError::RetryAfter(secs) => Transient("rate_limit", Some(secs.duration())),
+        RequestError::Network(_) => Transient("network", None),
+        _ => Transient("api_other", None),
+    }
+}
+
+const DELETE_BACKOFF_SECS: [u64; 5] = [60, 300, 900, 3600, 10800];
+const MAX_DELETE_ATTEMPTS: i16 = 6;
+
+fn delete_backoff(attempts: i16, retry_after: Option<std::time::Duration>) -> std::time::Duration {
+    let idx = usize::try_from(attempts.saturating_sub(1))
+        .unwrap_or(0)
+        .min(DELETE_BACKOFF_SECS.len() - 1);
+    std::time::Duration::from_secs(DELETE_BACKOFF_SECS[idx]).max(retry_after.unwrap_or_default())
+}
+
+static NEXT_NOTICE_DUE_UNIX: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+static LAST_NOTICE_SYNC_UNIX: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+const NOTICE_RESYNC_SECS: i64 = 300;
+
+pub fn wake_notice_cleanup_at(due_unix: i64) {
+    NEXT_NOTICE_DUE_UNIX.fetch_min(due_unix, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn notice_cleanup_due_now(now_unix: i64) -> bool {
+    use std::sync::atomic::Ordering::SeqCst;
+    now_unix >= NEXT_NOTICE_DUE_UNIX.load(SeqCst)
+        || now_unix.saturating_sub(LAST_NOTICE_SYNC_UNIX.load(SeqCst)) >= NOTICE_RESYNC_SECS
+}
+
+pub(crate) fn wake_notice_cleanup_after_delay(delay_secs: u64) {
+    let delay = i64::try_from(delay_secs).unwrap_or(i64::MAX);
+    wake_notice_cleanup_at(Utc::now().timestamp().saturating_add(delay));
+}
+
+async fn sync_notice_cleanup_state(metrics: &Metrics, pool: &PgPool) -> AppResult<()> {
+    use std::sync::atomic::Ordering::SeqCst;
+    let previous = NEXT_NOTICE_DUE_UNIX.swap(i64::MAX, SeqCst);
+    let row = sqlx::query_as::<_, (i64, Option<i64>)>(
+        "SELECT COUNT(*)::BIGINT, EXTRACT(EPOCH FROM MIN(next_attempt_at))::BIGINT
+         FROM bot_event_notice_deletions WHERE NOT cancelled",
+    )
+    .fetch_one(pool)
+    .await;
+    match row {
+        Ok((count, next_due)) => {
+            metrics.set_notice_deletions_pending(u64::try_from(count).unwrap_or(0));
+            wake_notice_cleanup_at(next_due.unwrap_or(i64::MAX));
+            LAST_NOTICE_SYNC_UNIX.store(Utc::now().timestamp(), SeqCst);
+            Ok(())
+        }
+        Err(err) => {
+            wake_notice_cleanup_at(previous);
+            Err(err.into())
+        }
+    }
 }
 
 async fn delete_due_event_notices_inner(
@@ -918,7 +1031,7 @@ async fn delete_due_event_notices_inner(
             .execute(pool)
             .await?;
     }
-    let pending = sqlx::query_as::<_, (i64, i32, chrono::DateTime<Utc>)>(
+    let pending = sqlx::query_as::<_, (i64, i32, chrono::DateTime<Utc>, i16)>(
         "WITH due AS (
              SELECT chat_id, message_id FROM bot_event_notice_deletions
              WHERE next_attempt_at <= NOW() AND expires_at > NOW() AND NOT cancelled
@@ -926,107 +1039,217 @@ async fn delete_due_event_notices_inner(
                AND ($3::INTEGER IS NULL OR message_id = $3)
              ORDER BY next_attempt_at LIMIT $2 FOR UPDATE SKIP LOCKED
          )
-         UPDATE bot_event_notice_deletions d SET next_attempt_at = NOW() + INTERVAL '5 minutes', deleting = TRUE
+         UPDATE bot_event_notice_deletions d
+         SET next_attempt_at = NOW() + INTERVAL '5 minutes', deleting = TRUE
          FROM due WHERE (d.chat_id, d.message_id) = (due.chat_id, due.message_id)
-         RETURNING d.chat_id, d.message_id, d.next_attempt_at",
+         RETURNING d.chat_id, d.message_id, d.next_attempt_at, d.attempts",
     )
     .bind(chat_id)
     .bind(if chat_id.is_some() { 1_i64 } else { 10 })
     .bind(message.map(|id| id.0))
     .fetch_all(pool)
     .await?;
-    for (chat_id, message_id, claimed_until) in pending {
+
+    for (chat_id, message_id, claimed_until, previous_attempts) in pending {
         let deleted = tokio::time::timeout(
             std::time::Duration::from_secs(2),
             bot.delete_message(ChatId(chat_id), MessageId(message_id)),
         )
         .await;
-        match deleted {
-            Ok(
-                Ok(_)
-                | Err(teloxide::RequestError::MigrateToChatId(_))
-                | Err(teloxide::RequestError::Api(
-                    teloxide::ApiError::MessageToDeleteNotFound
-                    | teloxide::ApiError::MessageCantBeDeleted
-                    | teloxide::ApiError::BotKicked
-                    | teloxide::ApiError::BotKickedFromSupergroup
-                    | teloxide::ApiError::BotKickedFromChannel
-                    | teloxide::ApiError::BotBlocked
-                    | teloxide::ApiError::ChatNotFound
-                    | teloxide::ApiError::GroupDeactivated
-                    | teloxide::ApiError::UserDeactivated,
-                )),
-            ) => {
-                if let Ok(Err(teloxide::RequestError::MigrateToChatId(new_id))) = &deleted {
-                    migrated_chats.push((chat_id, new_id.0));
-                }
-                sqlx::query("DELETE FROM bot_event_notices WHERE chat_id = $1 AND message_id = $2")
-                    .bind(chat_id)
-                    .bind(message_id)
-                    .execute(pool)
-                    .await?;
-                metrics.record_cleanup_deleted(1);
-                let deleted_row = sqlx::query_as::<_, (Option<i32>, i32, bool)>(
-                    "DELETE FROM bot_event_notice_deletions
-                     WHERE chat_id = $1 AND message_id = $2 AND next_attempt_at = $3
-                     RETURNING trigger_message_id, trigger_delay_secs, cancelled",
-                )
-                .bind(chat_id)
-                .bind(message_id)
-                .bind(claimed_until)
-                .fetch_optional(pool)
-                .await?;
-                if let Some((Some(trigger_id), delay_secs, false)) = deleted_row {
-                    let remaining: bool = sqlx::query_scalar(
-                        "SELECT EXISTS (
-                             SELECT 1 FROM bot_event_notice_deletions
-                             WHERE chat_id = $1 AND trigger_message_id = $2
-                         )",
-                    )
-                    .bind(chat_id)
-                    .bind(trigger_id)
-                    .fetch_one(pool)
-                    .await?;
-                    if !remaining
-                        && arm_trigger_command_cleanup(
-                            pool,
-                            ChatId(chat_id),
-                            MessageId(trigger_id),
-                            delay_secs,
-                        )
-                        .await?
-                    {
-                        armed_triggers.push((ChatId(chat_id), MessageId(trigger_id), delay_secs));
-                    }
-                }
+        let failure = match deleted {
+            Ok(Ok(_)) => None,
+            Ok(Err(teloxide::RequestError::MigrateToChatId(new_id))) => {
+                migrated_chats.push((chat_id, new_id.0));
+                None
             }
-            error => {
-                if let Ok(Err(err)) = error {
+            Ok(Err(err)) => {
+                let kind = classify_delete_error(&err);
+                if matches!(kind, DeleteFailureKind::Transient(..)) {
                     metrics.record_telegram_error(&err);
-                    warn!(chat_id, message_id, "could not remove older bot notice");
                 }
-                sqlx::query(
-                    "DELETE FROM bot_event_notice_deletions
-                     WHERE chat_id = $1 AND message_id = $2 AND next_attempt_at = $3 AND cancelled",
+                Some(kind)
+            }
+            Err(_) => Some(DeleteFailureKind::Transient("timeout", None)),
+        };
+        match failure {
+            None => {
+                finish_notice_deletion(
+                    pool,
+                    chat_id,
+                    message_id,
+                    claimed_until,
+                    &mut armed_triggers,
                 )
-                .bind(chat_id)
-                .bind(message_id)
-                .bind(claimed_until)
-                .execute(pool)
                 .await?;
-                sqlx::query(
-                    "UPDATE bot_event_notice_deletions SET deleting = FALSE
-                     WHERE chat_id = $1 AND message_id = $2 AND next_attempt_at = $3 AND NOT cancelled",
+                metrics.record_cleanup_deleted(1);
+            }
+            Some(DeleteFailureKind::Terminal(reason)) => {
+                finish_notice_deletion(
+                    pool,
+                    chat_id,
+                    message_id,
+                    claimed_until,
+                    &mut armed_triggers,
                 )
-                .bind(chat_id)
-                .bind(message_id)
-                .bind(claimed_until)
-                .execute(pool)
+                .await?;
+                metrics.record_cleanup_cancelled();
+                tracing::debug!(
+                    chat_id,
+                    message_id,
+                    reason,
+                    "dropping un-deletable bot notice"
+                );
+            }
+            Some(DeleteFailureKind::Transient(class, retry_after)) => {
+                let attempts = previous_attempts.saturating_add(1);
+                retry_or_abandon_notice_deletion(
+                    metrics,
+                    pool,
+                    chat_id,
+                    message_id,
+                    claimed_until,
+                    attempts,
+                    class,
+                    retry_after,
+                    &mut armed_triggers,
+                )
                 .await?;
             }
         }
     }
+    if chat.is_none() && message.is_none() {
+        sync_notice_cleanup_state(metrics, pool).await?;
+    }
     Ok((armed_triggers, migrated_chats))
+}
+
+async fn finish_notice_deletion(
+    pool: &PgPool,
+    chat_id: i64,
+    message_id: i32,
+    claimed_until: chrono::DateTime<Utc>,
+    armed_triggers: &mut Vec<(ChatId, MessageId, i32)>,
+) -> AppResult<()> {
+    let _ = finish_notice_deletion_returning_cancelled(
+        pool,
+        chat_id,
+        message_id,
+        claimed_until,
+        armed_triggers,
+    )
+    .await?;
+    Ok(())
+}
+
+async fn finish_notice_deletion_returning_cancelled(
+    pool: &PgPool,
+    chat_id: i64,
+    message_id: i32,
+    claimed_until: chrono::DateTime<Utc>,
+    armed_triggers: &mut Vec<(ChatId, MessageId, i32)>,
+) -> AppResult<Option<bool>> {
+    sqlx::query("DELETE FROM bot_event_notices WHERE chat_id = $1 AND message_id = $2")
+        .bind(chat_id)
+        .bind(message_id)
+        .execute(pool)
+        .await?;
+    let deleted_row = sqlx::query_as::<_, (Option<i32>, i32, bool)>(
+        "DELETE FROM bot_event_notice_deletions
+         WHERE chat_id = $1 AND message_id = $2 AND next_attempt_at = $3
+         RETURNING trigger_message_id, trigger_delay_secs, cancelled",
+    )
+    .bind(chat_id)
+    .bind(message_id)
+    .bind(claimed_until)
+    .fetch_optional(pool)
+    .await?;
+    let cancelled = deleted_row.as_ref().map(|&(_, _, c)| c);
+    if let Some((Some(trigger_id), delay_secs, false)) = deleted_row {
+        let remaining: bool = sqlx::query_scalar(
+            "SELECT EXISTS (
+                 SELECT 1 FROM bot_event_notice_deletions
+                 WHERE chat_id = $1 AND trigger_message_id = $2
+             )",
+        )
+        .bind(chat_id)
+        .bind(trigger_id)
+        .fetch_one(pool)
+        .await?;
+        if !remaining
+            && arm_trigger_command_cleanup(pool, ChatId(chat_id), MessageId(trigger_id), delay_secs)
+                .await?
+        {
+            armed_triggers.push((ChatId(chat_id), MessageId(trigger_id), delay_secs));
+        }
+    }
+    Ok(cancelled)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn retry_or_abandon_notice_deletion(
+    metrics: &Metrics,
+    pool: &PgPool,
+    chat_id: i64,
+    message_id: i32,
+    claimed_until: chrono::DateTime<Utc>,
+    attempts: i16,
+    class: &'static str,
+    retry_after: Option<std::time::Duration>,
+    armed_triggers: &mut Vec<(ChatId, MessageId, i32)>,
+) -> AppResult<()> {
+    if attempts >= MAX_DELETE_ATTEMPTS {
+        let cancelled = finish_notice_deletion_returning_cancelled(
+            pool,
+            chat_id,
+            message_id,
+            claimed_until,
+            armed_triggers,
+        )
+        .await?;
+        if cancelled == Some(false) {
+            metrics.record_cleanup_cancelled();
+            warn!(
+                event = "notice_deletion_abandoned",
+                chat_id,
+                message_id,
+                attempts,
+                error_class = class,
+                "abandoning bot notice deletion"
+            );
+        }
+        return Ok(());
+    }
+
+    let backoff = delete_backoff(attempts, retry_after);
+    let updated = sqlx::query(
+        "UPDATE bot_event_notice_deletions
+         SET attempts = $4, last_error_class = $5, deleting = FALSE,
+             next_attempt_at = NOW() + make_interval(secs => $6)
+         WHERE chat_id = $1 AND message_id = $2 AND next_attempt_at = $3 AND NOT cancelled",
+    )
+    .bind(chat_id)
+    .bind(message_id)
+    .bind(claimed_until)
+    .bind(attempts)
+    .bind(class)
+    .bind(backoff.as_secs_f64())
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if updated != 0 {
+        wake_notice_cleanup_after_delay(backoff.as_secs());
+    } else {
+        sqlx::query(
+            "DELETE FROM bot_event_notice_deletions
+             WHERE chat_id = $1 AND message_id = $2 AND next_attempt_at = $3 AND cancelled",
+        )
+        .bind(chat_id)
+        .bind(message_id)
+        .bind(claimed_until)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
 }
 
 /// Timeout for a Bot API 10.2 ephemeral `sendMessage` request.
@@ -1219,4 +1442,89 @@ pub async fn handle_share_callback(
             .await;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod notice_deletion_tests {
+    use super::*;
+    use std::time::Duration;
+    use teloxide::{ApiError, RequestError};
+
+    fn unknown(msg: &str) -> RequestError {
+        RequestError::Api(ApiError::Unknown(msg.to_owned()))
+    }
+
+    #[test]
+    fn classifies_delete_errors() {
+        use DeleteFailureKind::{Terminal, Transient};
+        assert_eq!(
+            classify_delete_error(&unknown(
+                "Bad Request: message can't be deleted for everyone"
+            )),
+            Terminal("cant_be_deleted")
+        );
+        assert_eq!(
+            classify_delete_error(&unknown(
+                "Bad Request: not enough rights to delete messages"
+            )),
+            Terminal("no_rights")
+        );
+        assert_eq!(
+            classify_delete_error(&unknown("Bad Request: CHAT_ADMIN_REQUIRED")),
+            Terminal("no_rights")
+        );
+        assert_eq!(
+            classify_delete_error(&unknown("Internal Server Error")),
+            Transient("api_other", None)
+        );
+        assert_eq!(
+            classify_delete_error(&RequestError::RetryAfter(
+                teloxide::types::Seconds::from_seconds(42)
+            )),
+            Transient("rate_limit", Some(Duration::from_secs(42)))
+        );
+    }
+
+    #[test]
+    fn classifies_network_error() {
+        let err = reqwest::Client::new().get("https://[").build().unwrap_err();
+        assert_eq!(
+            classify_delete_error(&RequestError::Network(err.into())),
+            DeleteFailureKind::Transient("network", None)
+        );
+    }
+
+    #[test]
+    fn backoff_steps_and_retry_after() {
+        for (attempts, secs) in [
+            (1, 60),
+            (2, 300),
+            (3, 900),
+            (4, 3600),
+            (5, 10800),
+            (9, 10800),
+        ] {
+            assert_eq!(delete_backoff(attempts, None), Duration::from_secs(secs));
+        }
+        let long = Duration::from_secs(600);
+        assert_eq!(delete_backoff(1, Some(long)), long);
+        assert_eq!(
+            delete_backoff(3, Some(Duration::from_secs(5))),
+            Duration::from_secs(900)
+        );
+    }
+
+    #[test]
+    fn due_gate_wake_and_resync() {
+        use std::sync::atomic::Ordering::SeqCst;
+        LAST_NOTICE_SYNC_UNIX.store(1_000, SeqCst);
+        NEXT_NOTICE_DUE_UNIX.store(i64::MAX, SeqCst);
+        assert!(!notice_cleanup_due_now(1_000));
+        assert!(!notice_cleanup_due_now(1_299));
+        assert!(notice_cleanup_due_now(1_300));
+        wake_notice_cleanup_at(1_150);
+        wake_notice_cleanup_at(1_200);
+        assert!(!notice_cleanup_due_now(1_149));
+        assert!(notice_cleanup_due_now(1_150));
+    }
 }

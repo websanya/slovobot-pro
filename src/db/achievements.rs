@@ -510,44 +510,41 @@ async fn gather_metrics(
         m.multiformat_count = [p, v, vc, vn, s, g].iter().filter(|cnt| **cnt > 0).count() as i64;
     }
 
-    // #7/#8: saved foreign quotes
-    let (q_saved, q_authors, q_days): (i64, i64, i64) = sqlx::query_as(
-        "SELECT COUNT(*)::bigint, \
-                COUNT(DISTINCT spi.author_user_id)::bigint, \
-                COUNT(DISTINCT (spi.created_at AT TIME ZONE 'UTC')::date)::bigint \
+    // #7/#8/#9/#10: saved foreign quotes & authored quotes saved by others (single scan).
+    let (q_saved, q_authors, q_days, f_items, f_savers): (i64, i64, i64, i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*) FILTER (WHERE spi.added_by_user_id = $2 \
+                                   AND spi.author_user_id IS NOT NULL \
+                                   AND spi.author_user_id <> $2)::bigint, \
+                COUNT(DISTINCT spi.author_user_id) FILTER (WHERE spi.added_by_user_id = $2 \
+                                                             AND spi.author_user_id IS NOT NULL \
+                                                             AND spi.author_user_id <> $2)::bigint, \
+                COUNT(DISTINCT (spi.created_at AT TIME ZONE 'UTC')::date) \
+                      FILTER (WHERE spi.added_by_user_id = $2 \
+                                AND spi.author_user_id IS NOT NULL \
+                                AND spi.author_user_id <> $2)::bigint, \
+                COUNT(*) FILTER (WHERE $3 \
+                                   AND spi.author_user_id = $2 \
+                                   AND spi.added_by_user_id IS NOT NULL \
+                                   AND spi.added_by_user_id <> $2)::bigint, \
+                COUNT(DISTINCT spi.added_by_user_id) FILTER (WHERE $3 \
+                                                               AND spi.author_user_id = $2 \
+                                                               AND spi.added_by_user_id IS NOT NULL \
+                                                               AND spi.added_by_user_id <> $2)::bigint \
          FROM sticker_pack_items spi \
          JOIN sticker_packs sp ON sp.id = spi.pack_id \
          WHERE sp.chat_id = $1 \
            AND NOT sp.is_deleted \
-           AND spi.added_by_user_id = $2 \
-           AND spi.author_user_id IS NOT NULL \
-           AND spi.author_user_id <> $2",
+           AND (spi.added_by_user_id = $2 OR ($3 AND spi.author_user_id = $2))",
     )
     .bind(chat_id)
     .bind(user_id)
+    .bind(archive_texts)
     .fetch_one(&mut *conn)
     .await?;
     m.quotes_saved = q_saved;
     m.quotes_authors = q_authors;
     m.quotes_days = q_days;
-
-    // #9/#10: authored quotes saved by others (only when archive_texts = TRUE)
     if archive_texts {
-        let (f_items, f_savers): (i64, i64) = sqlx::query_as(
-            "SELECT COUNT(*)::bigint, \
-                    COUNT(DISTINCT spi.added_by_user_id)::bigint \
-             FROM sticker_pack_items spi \
-             JOIN sticker_packs sp ON sp.id = spi.pack_id \
-             WHERE sp.chat_id = $1 \
-               AND NOT sp.is_deleted \
-               AND spi.author_user_id = $2 \
-               AND spi.added_by_user_id IS NOT NULL \
-               AND spi.added_by_user_id <> $2",
-        )
-        .bind(chat_id)
-        .bind(user_id)
-        .fetch_one(&mut *conn)
-        .await?;
         m.fund_items = f_items;
         m.fund_savers = f_savers;
     }

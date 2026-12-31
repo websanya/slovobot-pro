@@ -143,6 +143,9 @@ fn main() -> Result<()> {
             "panic.message": message.chars().take(512).collect::<String>(),
         });
         let _ = writeln!(std::io::stderr().lock(), "{record}");
+        if let Some(gt) = slovobot_pro::observability::glitchtip::global() {
+            gt.capture_panic(location.as_deref(), message);
+        }
     }));
     // Skip argv[0]. Any unrecognized or malformed argument fails closed before starting the bot.
     // nosemgrep: rust.lang.security.args-os.args-os
@@ -206,6 +209,11 @@ async fn async_main(action: CliAction) -> Result<()> {
         Err(_) => (None, None, true),
     };
     init_tracing(&cfg.observability.log_format, otel_layer);
+    let glitchtip_client = slovobot_pro::observability::glitchtip::GlitchTipConfig::from_env()
+        .and_then(slovobot_pro::observability::glitchtip::GlitchTipClient::new);
+    if let Some(ref gt) = glitchtip_client {
+        slovobot_pro::observability::glitchtip::init_global(gt.clone());
+    }
     if otel_config_failed {
         warn!("OTLP configuration is invalid, tracing export is disabled");
     }
@@ -251,6 +259,9 @@ async fn async_main(action: CliAction) -> Result<()> {
         db.pool().close().await;
         if let Some(handle) = otel_handle {
             handle.shutdown(Duration::from_secs(3)).await;
+        }
+        if let Some(gt) = glitchtip_client {
+            gt.shutdown(Duration::from_secs(3)).await;
         }
         return Ok(());
     }
@@ -476,10 +487,12 @@ async fn async_main(action: CliAction) -> Result<()> {
             tokio::select! {
                 _ = cleanup_cancel.cancelled() => break,
                 _ = interval.tick() => {
-                    match slovobot_pro::bot::telegram::delete_event_notices(&cleanup_bot, &cleanup_metrics, &cleanup_pool, None).await {
-                        Ok(_) => cleanup_metrics.record_job_success(slovobot_pro::observability::ScheduledJob::Cleanup),
-                        Err(error) => {
-                            warn!(error_kind = error.kind_str(), "could not process pending bot notice deletions");
+                    if slovobot_pro::bot::telegram::notice_cleanup_due_now(chrono::Utc::now().timestamp()) {
+                        match slovobot_pro::bot::telegram::delete_event_notices(&cleanup_bot, &cleanup_metrics, &cleanup_pool, None).await {
+                            Ok(_) => cleanup_metrics.record_job_success(slovobot_pro::observability::ScheduledJob::Cleanup),
+                            Err(error) => {
+                                warn!(error_kind = error.kind_str(), "could not process pending bot notice deletions");
+                            }
                         }
                     }
                 }
@@ -1153,6 +1166,9 @@ async fn async_main(action: CliAction) -> Result<()> {
 
     if let Some(handle) = otel_handle {
         handle.shutdown(Duration::from_secs(2)).await;
+    }
+    if let Some(gt) = glitchtip_client {
+        gt.shutdown(Duration::from_secs(2)).await;
     }
 
     let _ = http_shutdown_tx.send(true);

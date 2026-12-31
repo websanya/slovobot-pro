@@ -2159,3 +2159,153 @@ mod layout_bench {
         .expect("write metrics_summary.md");
     }
 }
+
+#[test]
+fn webp_sticker_reserves_bottom_right_timestamp_clearance_when_needed() {
+    use slovobot_pro::render::painter::paint_quote_with_inspection;
+
+    let bubble = |text: &str| QuoteBubbleInput {
+        text: text.to_owned(),
+        entities: Default::default(),
+        sender_id: 7,
+        sender_name: "Тест".to_owned(),
+        avatar_rgba: None,
+        reply: None,
+        album_media: Default::default(),
+        media_rgba: None,
+        media_kind: QuoteMediaKind::Photo,
+        special: None,
+        quoted_fragment: None,
+        topic_name: None,
+        role_badge: None,
+        emoji_status: None,
+        custom_emojis: Default::default(),
+    };
+    let job = |text: &str, format: QuoteOutputFormat| QuoteRenderJob {
+        messages: vec![bubble(text)],
+        output_format: format,
+        layout_preset: QuoteLayoutPreset::Compact,
+        show_avatar: false,
+        show_topic_badge: false,
+        show_role_badge: false,
+        scale: 1.0,
+        smart_crop: true,
+        style: QuoteBubbleStyle::Glass,
+        twemoji_map: Default::default(),
+    };
+    let bottom_clearance = |info: &slovobot_pro::render::QuoteLayoutInspection| {
+        let b = &info.bubbles[0];
+        let body = b.body_rect.as_ref().expect("body rect");
+        b.bubble_rect.y + b.bubble_rect.h - (body.y + body.h)
+    };
+
+    let long_text =
+        "Первая строка\nВторая строка\nТретья строка\nЧетвертая строка\nФинальная строка";
+    let short_text = "Первая строка\nВторая строка\nТретья строка\nЧетвертая строка\nок";
+
+    let (_img, info) = paint_quote_with_inspection(&job(
+        long_text,
+        QuoteOutputFormat::WebpSticker {
+            exact_512_edge: false,
+        },
+    ))
+    .expect("render");
+    assert!(info.bubbles[0].body_lines >= 2, "ожидались несколько строк");
+    let s = info.raster_scale;
+    let clearance = bottom_clearance(&info);
+    let ref_dim = (info.canvas_w as f32).max(info.canvas_h as f32);
+    let expected_min = (6.0 * s) + (ref_dim * 0.075) - 2.0;
+    assert!(
+        clearance >= expected_min,
+        "мало запаса снизу: {clearance:.1} < {expected_min:.1} при scale {s} и ref_dim {ref_dim}"
+    );
+
+    let (_img2, info2) = paint_quote_with_inspection(&job(
+        short_text,
+        QuoteOutputFormat::WebpSticker {
+            exact_512_edge: false,
+        },
+    ))
+    .expect("render");
+    let s2 = info2.raster_scale;
+    let clearance2 = bottom_clearance(&info2);
+    assert!(
+        clearance2 <= (6.0 + 2.0) * s2,
+        "лишний запас снизу: {clearance2} при scale {s2}"
+    );
+
+    let (_img3, info3) = paint_quote_with_inspection(&job(
+        long_text,
+        QuoteOutputFormat::BackdropPhoto {
+            backdrop: QuoteBackdrop::default(),
+        },
+    ))
+    .expect("render");
+    let s3 = info3.raster_scale;
+    let clearance3 = bottom_clearance(&info3);
+    assert!(
+        (clearance3 - 6.0 * s3).abs() <= 2.0 * s3,
+        "backdrop поменял отступ: {clearance3} при scale {s3}"
+    );
+}
+
+#[test]
+fn webp_sticker_timestamp_clearance_accounts_for_ios_padding_deficit() {
+    use slovobot_pro::render::painter::paint_quote_with_inspection;
+
+    let job = QuoteRenderJob {
+        messages: vec![QuoteBubbleInput {
+            sender_id: 7,
+            sender_name: "Sanya".to_string(),
+            text: "Привет, брат, стикер!".to_string(),
+            entities: Default::default(),
+            custom_emojis: Default::default(),
+            media_rgba: None,
+            media_kind: QuoteMediaKind::Photo,
+            album_media: Default::default(),
+            reply: None,
+            quoted_fragment: None,
+            special: None,
+            topic_name: None,
+            role_badge: None,
+            emoji_status: None,
+            avatar_rgba: None,
+        }],
+        output_format: QuoteOutputFormat::WebpSticker {
+            exact_512_edge: false,
+        },
+        layout_preset: QuoteLayoutPreset::Compact,
+        style: QuoteBubbleStyle::Glass,
+        show_avatar: false,
+        show_role_badge: false,
+        show_topic_badge: false,
+        smart_crop: false,
+        scale: 1.0,
+        twemoji_map: Default::default(),
+    };
+    let (_img, insp) = paint_quote_with_inspection(&job).expect("рендер стикера");
+    let w = insp.canvas_w as f32;
+    let h = insp.canvas_h as f32;
+    let last = insp
+        .bubbles
+        .iter()
+        .rev()
+        .find(|b| !b.is_service)
+        .expect("пузырь с телом");
+    let body = last.body_rect.expect("body rect");
+    let content_bottom = body.y + body.h;
+
+    let min_h = (w * 3.0 / 8.0).max(h);
+    let ios_below = (min_h - h) * 2.0 / 3.0;
+    let clearance = ios_below + (h - content_bottom);
+
+    let eff_h = h.max(w * 3.0 / 8.0);
+    let ref_dim = w.max(eff_h);
+    let ts_clear_h = ref_dim * 0.075;
+    let deficit = (w * 3.0 / 8.0 - h).max(0.0);
+
+    assert!(
+        clearance >= ts_clear_h - 1.5,
+        "запас снизу {clearance:.1}px меньше ts_clear_h {ts_clear_h:.1}px при дефиците {deficit:.1}px"
+    );
+}

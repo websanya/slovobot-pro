@@ -1,22 +1,4 @@
 {
-  "uid": "slovobot-perf-v1",
-  "title": "Slovobot Pro: Performance & Reliability",
-  "tags": [
-    "slovobot",
-    "performance",
-    "reliability"
-  ],
-  "timezone": "browser",
-  "editable": true,
-  "schemaVersion": 38,
-  "version": 1,
-  "refresh": "30s",
-  "style": "dark",
-  "graphTooltip": 1,
-  "time": {
-    "from": "now-6h",
-    "to": "now"
-  },
   "annotations": {
     "list": [
       {
@@ -32,153 +14,50 @@
       }
     ]
   },
-  "__inputs": [
-    {
-      "name": "DS_POSTGRES",
-      "label": "PostgreSQL (analytics)",
-      "description": "Read-only PostgreSQL, схема analytics, роль grafana_ro",
-      "type": "datasource",
-      "pluginId": "grafana-postgresql-datasource",
-      "pluginName": "PostgreSQL"
-    },
-    {
-      "name": "DS_ZABBIX",
-      "label": "Zabbix",
-      "description": "Реалтайм-счетчики и гейджи",
-      "type": "datasource",
-      "pluginId": "alexanderzobnin-zabbix-app",
-      "pluginName": "Zabbix"
-    },
-    {
-      "name": "DS_TEMPO",
-      "label": "Tempo",
-      "description": "Трассировки",
-      "type": "datasource",
-      "pluginId": "tempo",
-      "pluginName": "Tempo"
-    },
-    {
-      "name": "DS_LOKI",
-      "label": "Loki",
-      "description": "Журналы",
-      "type": "datasource",
-      "pluginId": "loki",
-      "pluginName": "Loki"
-    }
-  ],
-  "__requires": [
-    {
-      "type": "grafana",
-      "id": "grafana",
-      "name": "Grafana",
-      "version": "9.4.0"
-    },
-    {
-      "type": "datasource",
-      "id": "grafana-postgresql-datasource",
-      "name": "PostgreSQL",
-      "version": "1.0.0"
-    },
-    {
-      "type": "datasource",
-      "id": "alexanderzobnin-zabbix-app",
-      "name": "Zabbix",
-      "version": "4.0.0"
-    },
-    {
-      "type": "datasource",
-      "id": "tempo",
-      "name": "Tempo",
-      "version": "1.0.0"
-    },
-    {
-      "type": "datasource",
-      "id": "loki",
-      "name": "Loki",
-      "version": "1.0.0"
-    }
-  ],
-  "templating": {
-    "list": [
-      {
-        "name": "DS_POSTGRES",
-        "label": "PostgreSQL (analytics, grafana_ro)",
-        "type": "datasource",
-        "query": "grafana-postgresql-datasource",
-        "current": {},
-        "hide": 0,
-        "includeAll": false,
-        "multi": false,
-        "refresh": 1,
-        "regex": "",
-        "skipUrlSync": false,
-        "options": []
-      },
-      {
-        "name": "DS_ZABBIX",
-        "label": "Zabbix",
-        "type": "datasource",
-        "query": "alexanderzobnin-zabbix-app",
-        "current": {},
-        "hide": 0,
-        "includeAll": false,
-        "multi": false,
-        "refresh": 1,
-        "regex": "",
-        "skipUrlSync": false,
-        "options": []
-      },
-      {
-        "name": "DS_TEMPO",
-        "label": "Tempo",
-        "type": "datasource",
-        "query": "tempo",
-        "current": {},
-        "hide": 0,
-        "includeAll": false,
-        "multi": false,
-        "refresh": 1,
-        "regex": "",
-        "skipUrlSync": false,
-        "options": []
-      },
-      {
-        "name": "DS_LOKI",
-        "label": "Loki",
-        "type": "datasource",
-        "query": "loki",
-        "current": {},
-        "hide": 0,
-        "includeAll": false,
-        "multi": false,
-        "refresh": 1,
-        "regex": "",
-        "skipUrlSync": false,
-        "options": []
-      }
-    ]
-  },
+  "editable": true,
+  "graphTooltip": 1,
   "panels": [
     {
-      "type": "row",
-      "id": 1,
-      "title": "Здоровье и AI OAuth (Zabbix)",
       "collapsed": false,
-      "panels": [],
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
         "y": 0
-      }
+      },
+      "id": 1,
+      "panels": [],
+      "title": "Здоровье и AI OAuth (Zabbix)",
+      "type": "row"
     },
     {
-      "type": "stat",
-      "id": 2,
-      "title": "OpenAI OAuth OK",
       "datasource": {
-        "type": "alexanderzobnin-zabbix-app",
-        "uid": "${DS_ZABBIX}"
+        "type": "alexanderzobnin-zabbix-datasource",
+        "uid": "fleet-zabbix"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 0,
+          "mappings": [
+            {
+              "options": {
+                "0": {
+                  "color": "red",
+                  "text": "NO",
+                  "type": 1
+                },
+                "1": {
+                  "color": "green",
+                  "text": "OK",
+                  "type": 1
+                }
+              },
+              "type": "value"
+            }
+          ],
+          "unit": "short"
+        },
+        "overrides": []
       },
       "gridPos": {
         "h": 4,
@@ -186,19 +65,12 @@
         "x": 0,
         "y": 1
       },
-      "targets": [
-        {
-          "refId": "A",
-          "datasource": {
-            "type": "alexanderzobnin-zabbix-app",
-            "uid": "${DS_ZABBIX}"
-          },
-          "group": "/.*/",
-          "host": "/.*/",
-          "item": "/slovobot_ai_oauth_ok/"
-        }
-      ],
+      "id": 2,
       "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
         "reduceOptions": {
           "calcs": [
             "lastNotNull"
@@ -206,44 +78,34 @@
           "fields": "",
           "values": false
         },
-        "colorMode": "value",
-        "graphMode": "none",
-        "textMode": "auto",
-        "justifyMode": "auto",
-        "orientation": "auto"
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "alexanderzobnin-zabbix-datasource",
+            "uid": "fleet-zabbix"
+          },
+          "group": "/.*/",
+          "host": "/^nvme$/",
+          "item": "/^Slovobot: AI OAuth OK$/",
+          "refId": "A"
+        }
+      ],
+      "title": "OpenAI OAuth OK",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "alexanderzobnin-zabbix-datasource",
+        "uid": "fleet-zabbix"
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
           "decimals": 0,
-          "mappings": [
-            {
-              "type": "value",
-              "options": {
-                "0": {
-                  "text": "NO",
-                  "type": 1,
-                  "color": "red"
-                },
-                "1": {
-                  "text": "OK",
-                  "type": 1,
-                  "color": "green"
-                }
-              }
-            }
-          ]
+          "unit": "s"
         },
         "overrides": []
-      }
-    },
-    {
-      "type": "stat",
-      "id": 3,
-      "title": "OAuth TTL (s)",
-      "datasource": {
-        "type": "alexanderzobnin-zabbix-app",
-        "uid": "${DS_ZABBIX}"
       },
       "gridPos": {
         "h": 4,
@@ -251,19 +113,12 @@
         "x": 6,
         "y": 1
       },
-      "targets": [
-        {
-          "refId": "A",
-          "datasource": {
-            "type": "alexanderzobnin-zabbix-app",
-            "uid": "${DS_ZABBIX}"
-          },
-          "group": "/.*/",
-          "host": "/.*/",
-          "item": "/slovobot_ai_oauth_expires_in_seconds/"
-        }
-      ],
+      "id": 3,
       "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto",
         "reduceOptions": {
           "calcs": [
             "lastNotNull"
@@ -271,27 +126,56 @@
           "fields": "",
           "values": false
         },
-        "colorMode": "value",
-        "graphMode": "area",
-        "textMode": "auto",
-        "justifyMode": "auto",
-        "orientation": "auto"
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "alexanderzobnin-zabbix-datasource",
+            "uid": "fleet-zabbix"
+          },
+          "group": "/.*/",
+          "host": "/^nvme$/",
+          "item": "/^Slovobot: AI OAuth expires in$/",
+          "refId": "A"
+        }
+      ],
+      "title": "OAuth TTL (s)",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "alexanderzobnin-zabbix-datasource",
+        "uid": "fleet-zabbix"
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "s",
-          "decimals": 0
+          "mappings": [
+            {
+              "options": {
+                "0": {
+                  "color": "green",
+                  "text": "Primary OK"
+                },
+                "1": {
+                  "color": "yellow",
+                  "text": "Z.AI Fallback"
+                },
+                "2": {
+                  "color": "orange",
+                  "text": "Local / Quota"
+                },
+                "3": {
+                  "color": "red",
+                  "text": "Fail"
+                }
+              },
+              "type": "value"
+            }
+          ],
+          "unit": "short"
         },
         "overrides": []
-      }
-    },
-    {
-      "type": "stat",
-      "id": 4,
-      "title": "Last Summary Status",
-      "datasource": {
-        "type": "alexanderzobnin-zabbix-app",
-        "uid": "${DS_ZABBIX}"
       },
       "gridPos": {
         "h": 4,
@@ -299,19 +183,12 @@
         "x": 12,
         "y": 1
       },
-      "targets": [
-        {
-          "refId": "A",
-          "datasource": {
-            "type": "alexanderzobnin-zabbix-app",
-            "uid": "${DS_ZABBIX}"
-          },
-          "group": "/.*/",
-          "host": "/.*/",
-          "item": "/slovobot_summary_last_status/"
-        }
-      ],
+      "id": 4,
       "options": {
+        "colorMode": "background",
+        "graphMode": "none",
+        "justifyMode": "auto",
+        "orientation": "auto",
         "reduceOptions": {
           "calcs": [
             "lastNotNull"
@@ -319,49 +196,34 @@
           "fields": "",
           "values": false
         },
-        "colorMode": "background",
-        "graphMode": "none",
-        "textMode": "auto",
-        "justifyMode": "auto",
-        "orientation": "auto"
+        "textMode": "auto"
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "alexanderzobnin-zabbix-datasource",
+            "uid": "fleet-zabbix"
+          },
+          "group": "/.*/",
+          "host": "/^nvme$/",
+          "item": "/^Slovobot: Summary last status$/",
+          "refId": "A"
+        }
+      ],
+      "title": "Last Summary Status",
+      "type": "stat"
+    },
+    {
+      "datasource": {
+        "type": "alexanderzobnin-zabbix-datasource",
+        "uid": "fleet-zabbix"
       },
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
-          "mappings": [
-            {
-              "type": "value",
-              "options": {
-                "0": {
-                  "text": "Primary OK",
-                  "color": "green"
-                },
-                "1": {
-                  "text": "Z.AI Fallback",
-                  "color": "yellow"
-                },
-                "2": {
-                  "text": "Local / Quota",
-                  "color": "orange"
-                },
-                "3": {
-                  "text": "Fail",
-                  "color": "red"
-                }
-              }
-            }
-          ]
+          "decimals": 0,
+          "unit": "bytes"
         },
         "overrides": []
-      }
-    },
-    {
-      "type": "stat",
-      "id": 5,
-      "title": "Resident Memory (bytes)",
-      "datasource": {
-        "type": "alexanderzobnin-zabbix-app",
-        "uid": "${DS_ZABBIX}"
       },
       "gridPos": {
         "h": 4,
@@ -369,19 +231,12 @@
         "x": 18,
         "y": 1
       },
-      "targets": [
-        {
-          "refId": "A",
-          "datasource": {
-            "type": "alexanderzobnin-zabbix-app",
-            "uid": "${DS_ZABBIX}"
-          },
-          "group": "/.*/",
-          "host": "/.*/",
-          "item": "/slovobot_process_resident_memory_bytes/"
-        }
-      ],
+      "id": 5,
       "options": {
+        "colorMode": "value",
+        "graphMode": "area",
+        "justifyMode": "auto",
+        "orientation": "auto",
         "reduceOptions": {
           "calcs": [
             "lastNotNull"
@@ -389,213 +244,225 @@
           "fields": "",
           "values": false
         },
-        "colorMode": "value",
-        "graphMode": "area",
-        "textMode": "auto",
-        "justifyMode": "auto",
-        "orientation": "auto"
+        "textMode": "auto"
       },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "bytes",
-          "decimals": 0
-        },
-        "overrides": []
-      }
+      "targets": [
+        {
+          "datasource": {
+            "type": "alexanderzobnin-zabbix-datasource",
+            "uid": "fleet-zabbix"
+          },
+          "group": "/.*/",
+          "host": "/^nvme$/",
+          "item": "/^Slovobot: RSS memory$/",
+          "refId": "A"
+        }
+      ],
+      "title": "Resident Memory (bytes)",
+      "type": "stat"
     },
     {
-      "type": "row",
-      "id": 6,
-      "title": "Очередь, пул БД и Telegram API (Zabbix)",
       "collapsed": false,
-      "panels": [],
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
         "y": 5
-      }
-    },
-    {
-      "type": "timeseries",
-      "id": 7,
-      "title": "Telegram 429 & API errors",
-      "datasource": {
-        "type": "alexanderzobnin-zabbix-app",
-        "uid": "${DS_ZABBIX}"
       },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 6
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "datasource": {
-            "type": "alexanderzobnin-zabbix-app",
-            "uid": "${DS_ZABBIX}"
-          },
-          "group": "/.*/",
-          "host": "/.*/",
-          "item": "/slovobot_telegram_api_429_total|slovobot_telegram_api_errors_total/",
-          "units": "short"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "custom": {
-            "drawStyle": "line",
-            "fillOpacity": 15,
-            "lineWidth": 2,
-            "showPoints": "never"
-          }
-        },
-        "overrides": []
-      }
-    },
-    {
-      "type": "timeseries",
-      "id": 8,
-      "title": "DB Pool acquired / idle / max & Outbound queue depth",
-      "datasource": {
-        "type": "alexanderzobnin-zabbix-app",
-        "uid": "${DS_ZABBIX}"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 6
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "datasource": {
-            "type": "alexanderzobnin-zabbix-app",
-            "uid": "${DS_ZABBIX}"
-          },
-          "group": "/.*/",
-          "host": "/.*/",
-          "item": "/slovobot_db_pool_|slovobot_outbound_queue_depth/",
-          "units": "short"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "custom": {
-            "drawStyle": "line",
-            "fillOpacity": 15,
-            "lineWidth": 2,
-            "showPoints": "never"
-          }
-        },
-        "overrides": []
-      }
-    },
-    {
-      "type": "timeseries",
-      "id": 9,
-      "title": "Slow operations >2s",
-      "datasource": {
-        "type": "alexanderzobnin-zabbix-app",
-        "uid": "${DS_ZABBIX}"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 14
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "datasource": {
-            "type": "alexanderzobnin-zabbix-app",
-            "uid": "${DS_ZABBIX}"
-          },
-          "group": "/.*/",
-          "host": "/.*/",
-          "item": "/slovobot_handler_slow_total/",
-          "units": "short"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "custom": {
-            "drawStyle": "line",
-            "fillOpacity": 15,
-            "lineWidth": 2,
-            "showPoints": "never"
-          }
-        },
-        "overrides": []
-      }
-    },
-    {
-      "type": "timeseries",
-      "id": 10,
-      "title": "AI requests & tokens",
-      "datasource": {
-        "type": "alexanderzobnin-zabbix-app",
-        "uid": "${DS_ZABBIX}"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 12,
-        "y": 14
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "datasource": {
-            "type": "alexanderzobnin-zabbix-app",
-            "uid": "${DS_ZABBIX}"
-          },
-          "group": "/.*/",
-          "host": "/.*/",
-          "item": "/slovobot_ai_requests_total|slovobot_ai_tokens_total/",
-          "units": "short"
-        }
-      ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "custom": {
-            "drawStyle": "line",
-            "fillOpacity": 15,
-            "lineWidth": 2,
-            "showPoints": "never"
-          }
-        },
-        "overrides": []
-      }
-    },
-    {
-      "type": "row",
-      "id": 11,
-      "title": "Трассировки и перцентили (Tempo TraceQL)",
-      "collapsed": false,
+      "id": 6,
       "panels": [],
+      "title": "Очередь, пул БД и Telegram API (Zabbix)",
+      "type": "row"
+    },
+    {
+      "datasource": {
+        "type": "alexanderzobnin-zabbix-datasource",
+        "uid": "fleet-zabbix"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "lineWidth": 2,
+            "showPoints": "never"
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 6
+      },
+      "id": 7,
+      "targets": [
+        {
+          "datasource": {
+            "type": "alexanderzobnin-zabbix-datasource",
+            "uid": "fleet-zabbix"
+          },
+          "group": "/.*/",
+          "host": "/^nvme$/",
+          "item": "/^Slovobot: Telegram (429|API errors|network errors) \\/s$/",
+          "refId": "A",
+          "units": "short"
+        }
+      ],
+      "title": "Telegram 429 & API errors",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "alexanderzobnin-zabbix-datasource",
+        "uid": "fleet-zabbix"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "lineWidth": 2,
+            "showPoints": "never"
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 6
+      },
+      "id": 8,
+      "targets": [
+        {
+          "datasource": {
+            "type": "alexanderzobnin-zabbix-datasource",
+            "uid": "fleet-zabbix"
+          },
+          "group": "/.*/",
+          "host": "/^nvme$/",
+          "item": "/^Slovobot: (DB pool (acquired|idle|max)|Outbound queue depth)$/",
+          "refId": "A",
+          "units": "short"
+        }
+      ],
+      "title": "DB Pool acquired / idle / max & Outbound queue depth",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "alexanderzobnin-zabbix-datasource",
+        "uid": "fleet-zabbix"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "lineWidth": 2,
+            "showPoints": "never"
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 14
+      },
+      "id": 9,
+      "targets": [
+        {
+          "datasource": {
+            "type": "alexanderzobnin-zabbix-datasource",
+            "uid": "fleet-zabbix"
+          },
+          "group": "/.*/",
+          "host": "/^nvme$/",
+          "item": "/^Slovobot: Handler slow \\/s$/",
+          "refId": "A",
+          "units": "short"
+        }
+      ],
+      "title": "Slow operations >2s",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "alexanderzobnin-zabbix-datasource",
+        "uid": "fleet-zabbix"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "lineWidth": 2,
+            "showPoints": "never"
+          },
+          "unit": "short"
+        },
+        "overrides": []
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 14
+      },
+      "id": 10,
+      "targets": [
+        {
+          "datasource": {
+            "type": "alexanderzobnin-zabbix-datasource",
+            "uid": "fleet-zabbix"
+          },
+          "group": "/.*/",
+          "host": "/^nvme$/",
+          "item": "/^Slovobot: (LLM requests \\/s|LLM errors \\/s|AI primary (billing|auth) errors \\/s|AI summary (fallbacks|errors) \\/s)$/",
+          "refId": "A",
+          "units": "short"
+        }
+      ],
+      "title": "AI requests & tokens",
+      "type": "timeseries"
+    },
+    {
+      "collapsed": false,
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
         "y": 22
-      }
+      },
+      "id": 11,
+      "panels": [],
+      "title": "Трассировки и перцентили (Tempo TraceQL)",
+      "type": "row"
     },
     {
-      "type": "timeseries",
-      "id": 12,
-      "title": "Перцентили длительности спанов (p50 / p95 / p99)",
       "datasource": {
         "type": "tempo",
-        "uid": "${DS_TEMPO}"
+        "uid": "fleet-tempo"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 10,
+            "lineWidth": 2,
+            "showPoints": "never"
+          },
+          "unit": "ns"
+        },
+        "overrides": []
       },
       "gridPos": {
         "h": 8,
@@ -603,52 +470,52 @@
         "x": 0,
         "y": 23
       },
+      "id": 12,
       "targets": [
         {
-          "refId": "A",
           "datasource": {
             "type": "tempo",
-            "uid": "${DS_TEMPO}"
+            "uid": "fleet-tempo"
           },
-          "query": "{resource.service.name=\"slovobot-pro\"} | quantile_over_time(duration, 0.5) by (name)"
+          "query": "{resource.service.name=\"slovobot-pro\"} | quantile_over_time(duration, 0.5) by (name)",
+          "refId": "A"
         },
         {
-          "refId": "B",
           "datasource": {
             "type": "tempo",
-            "uid": "${DS_TEMPO}"
+            "uid": "fleet-tempo"
           },
-          "query": "{resource.service.name=\"slovobot-pro\"} | quantile_over_time(duration, 0.95) by (name)"
+          "query": "{resource.service.name=\"slovobot-pro\"} | quantile_over_time(duration, 0.95) by (name)",
+          "refId": "B"
         },
         {
-          "refId": "C",
           "datasource": {
             "type": "tempo",
-            "uid": "${DS_TEMPO}"
+            "uid": "fleet-tempo"
           },
-          "query": "{resource.service.name=\"slovobot-pro\"} | quantile_over_time(duration, 0.99) by (name)"
+          "query": "{resource.service.name=\"slovobot-pro\"} | quantile_over_time(duration, 0.99) by (name)",
+          "refId": "C"
         }
       ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "ns",
-          "custom": {
-            "drawStyle": "line",
-            "fillOpacity": 10,
-            "lineWidth": 2,
-            "showPoints": "never"
-          }
-        },
-        "overrides": []
-      }
+      "title": "Перцентили длительности спанов (p50 / p95 / p99)",
+      "type": "timeseries"
     },
     {
-      "type": "timeseries",
-      "id": 13,
-      "title": "Rate ошибок спанов",
       "datasource": {
         "type": "tempo",
-        "uid": "${DS_TEMPO}"
+        "uid": "fleet-tempo"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 15,
+            "lineWidth": 2,
+            "showPoints": "never"
+          },
+          "unit": "short"
+        },
+        "overrides": []
       },
       "gridPos": {
         "h": 8,
@@ -656,36 +523,24 @@
         "x": 12,
         "y": 23
       },
+      "id": 13,
       "targets": [
         {
-          "refId": "A",
           "datasource": {
             "type": "tempo",
-            "uid": "${DS_TEMPO}"
+            "uid": "fleet-tempo"
           },
-          "query": "{resource.service.name=\"slovobot-pro\" && status=error} | rate() by (name)"
+          "query": "{resource.service.name=\"slovobot-pro\" && status=error} | rate() by (name)",
+          "refId": "A"
         }
       ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "custom": {
-            "drawStyle": "line",
-            "fillOpacity": 15,
-            "lineWidth": 2,
-            "showPoints": "never"
-          }
-        },
-        "overrides": []
-      }
+      "title": "Rate ошибок спанов",
+      "type": "timeseries"
     },
     {
-      "type": "traces",
-      "id": 14,
-      "title": "Медленные трейсы >1s",
       "datasource": {
         "type": "tempo",
-        "uid": "${DS_TEMPO}"
+        "uid": "fleet-tempo"
       },
       "gridPos": {
         "h": 8,
@@ -693,64 +548,48 @@
         "x": 0,
         "y": 31
       },
+      "id": 14,
+      "options": {},
       "targets": [
         {
-          "refId": "A",
           "datasource": {
             "type": "tempo",
-            "uid": "${DS_TEMPO}"
+            "uid": "fleet-tempo"
           },
-          "query": "{resource.service.name=\"slovobot-pro\" && duration > 1s}"
+          "query": "{resource.service.name=\"slovobot-pro\" && duration > 1s}",
+          "refId": "A"
         }
       ],
-      "options": {}
+      "title": "Медленные трейсы >1s",
+      "type": "traces"
     },
     {
-      "type": "row",
-      "id": 15,
-      "title": "Журналы и медленные SQL (Loki + PostgreSQL)",
       "collapsed": false,
-      "panels": [],
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
         "y": 39
-      }
+      },
+      "id": 15,
+      "panels": [],
+      "title": "Журналы и медленные SQL (Loki + PostgreSQL)",
+      "type": "row"
     },
     {
-      "type": "timeseries",
-      "id": 16,
-      "title": "Ошибки и предупреждения по уровню",
       "datasource": {
         "type": "loki",
-        "uid": "${DS_LOKI}"
+        "uid": "fleet-loki-nvme"
       },
-      "gridPos": {
-        "h": 8,
-        "w": 12,
-        "x": 0,
-        "y": 40
-      },
-      "targets": [
-        {
-          "refId": "A",
-          "datasource": {
-            "type": "loki",
-            "uid": "${DS_LOKI}"
-          },
-          "expr": "sum by (level) (count_over_time({container=~\".*slovobot.*\"} | json | level=~\"ERROR|WARN\" [5m]))"
-        }
-      ],
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
           "custom": {
             "drawStyle": "bars",
             "fillOpacity": 60,
             "lineWidth": 1,
             "showPoints": "never"
-          }
+          },
+          "unit": "short"
         },
         "overrides": [
           {
@@ -762,8 +601,8 @@
               {
                 "id": "color",
                 "value": {
-                  "mode": "fixed",
-                  "fixedColor": "red"
+                  "fixedColor": "red",
+                  "mode": "fixed"
                 }
               }
             ]
@@ -777,22 +616,38 @@
               {
                 "id": "color",
                 "value": {
-                  "mode": "fixed",
-                  "fixedColor": "yellow"
+                  "fixedColor": "yellow",
+                  "mode": "fixed"
                 }
               }
             ]
           }
         ]
-      }
+      },
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 40
+      },
+      "id": 16,
+      "targets": [
+        {
+          "datasource": {
+            "type": "loki",
+            "uid": "fleet-loki-nvme"
+          },
+          "expr": "sum by (level) (count_over_time({container=~\".*slovobot.*\"} | json | level=~\"ERROR|WARN\" [5m]))",
+          "refId": "A"
+        }
+      ],
+      "title": "Ошибки и предупреждения по уровню",
+      "type": "timeseries"
     },
     {
-      "type": "logs",
-      "id": 17,
-      "title": "Поток ошибок бота",
       "datasource": {
         "type": "loki",
-        "uid": "${DS_LOKI}"
+        "uid": "fleet-loki-nvme"
       },
       "gridPos": {
         "h": 8,
@@ -800,33 +655,37 @@
         "x": 12,
         "y": 40
       },
+      "id": 17,
+      "options": {
+        "dedupStrategy": "none",
+        "enableLogDetails": true,
+        "prettifyLogMessage": false,
+        "showLabels": false,
+        "showTime": true,
+        "sortOrder": "Descending",
+        "wrapLogMessage": true
+      },
       "targets": [
         {
-          "refId": "A",
           "datasource": {
             "type": "loki",
-            "uid": "${DS_LOKI}"
+            "uid": "fleet-loki-nvme"
           },
-          "expr": "{container=~\".*slovobot.*\"} | json | level=~\"ERROR|WARN\""
+          "expr": "{container=~\".*slovobot.*\"} | json | level=~\"ERROR|WARN\"",
+          "refId": "A"
         }
       ],
-      "options": {
-        "showTime": true,
-        "showLabels": false,
-        "wrapLogMessage": true,
-        "prettifyLogMessage": false,
-        "sortOrder": "Descending",
-        "dedupStrategy": "none",
-        "enableLogDetails": true
-      }
+      "title": "Поток ошибок бота",
+      "type": "logs"
     },
     {
-      "type": "table",
-      "id": 18,
-      "title": "Топ медленных SQL-запросов",
       "datasource": {
         "type": "grafana-postgresql-datasource",
-        "uid": "${DS_POSTGRES}"
+        "uid": "slovobot-analytics"
+      },
+      "fieldConfig": {
+        "defaults": {},
+        "overrides": []
       },
       "gridPos": {
         "h": 8,
@@ -834,13 +693,7 @@
         "x": 0,
         "y": 48
       },
-      "targets": [
-        {
-          "refId": "A",
-          "format": "table",
-          "rawSql": "SELECT calls, ROUND(total_exec_time_ms::numeric, 1) AS total_ms, ROUND(mean_exec_time_ms::numeric, 2) AS mean_ms, rows, LEFT(query, 200) AS query FROM analytics.slow_queries_v"
-        }
-      ],
+      "id": 18,
       "options": {
         "cellHeight": "sm",
         "footer": {
@@ -848,36 +701,50 @@
         },
         "sortBy": [
           {
-            "displayName": "total_ms",
-            "desc": true
+            "desc": true,
+            "displayName": "total_ms"
           }
         ]
       },
-      "fieldConfig": {
-        "defaults": {},
-        "overrides": []
-      }
+      "targets": [
+        {
+          "format": "table",
+          "rawSql": "SELECT calls, ROUND(total_exec_time_ms::numeric, 1) AS total_ms, ROUND(mean_exec_time_ms::numeric, 2) AS mean_ms, rows, LEFT(query, 200) AS query FROM analytics.slow_queries_v",
+          "refId": "A"
+        }
+      ],
+      "title": "Топ медленных SQL-запросов",
+      "type": "table"
     },
     {
-      "type": "row",
-      "id": 19,
-      "title": "Масштабирование: Tokio, AI-латентность и свежесть планировщика (Zabbix)",
       "collapsed": false,
-      "panels": [],
       "gridPos": {
         "h": 1,
         "w": 24,
         "x": 0,
         "y": 56
-      }
+      },
+      "id": 19,
+      "panels": [],
+      "title": "Масштабирование: Tokio, AI-латентность и свежесть планировщика (Zabbix)",
+      "type": "row"
     },
     {
-      "type": "timeseries",
-      "id": 20,
-      "title": "AI request duration (sum & count; calc avg = change(sum)/change(count))",
       "datasource": {
-        "type": "alexanderzobnin-zabbix-app",
-        "uid": "${DS_ZABBIX}"
+        "type": "alexanderzobnin-zabbix-datasource",
+        "uid": "fleet-zabbix"
+      },
+      "fieldConfig": {
+        "defaults": {
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 12,
+            "lineWidth": 2,
+            "showPoints": "never"
+          },
+          "unit": "short"
+        },
+        "overrides": []
       },
       "gridPos": {
         "h": 8,
@@ -885,39 +752,39 @@
         "x": 0,
         "y": 57
       },
+      "id": 20,
       "targets": [
         {
-          "refId": "A",
           "datasource": {
-            "type": "alexanderzobnin-zabbix-app",
-            "uid": "${DS_ZABBIX}"
+            "type": "alexanderzobnin-zabbix-datasource",
+            "uid": "fleet-zabbix"
           },
           "group": "/.*/",
-          "host": "/.*/",
-          "item": "/slovobot_ai_request_duration_ms_(sum|count)/",
+          "host": "/^nvme$/",
+          "item": "/^Slovobot: AI tokens (in|out) \\((gemini|zai)\\)$/",
+          "refId": "A",
           "units": "short"
         }
       ],
+      "title": "AI токены (Gemini / Z.AI cumulative)",
+      "type": "timeseries"
+    },
+    {
+      "datasource": {
+        "type": "alexanderzobnin-zabbix-datasource",
+        "uid": "fleet-zabbix"
+      },
       "fieldConfig": {
         "defaults": {
-          "unit": "short",
           "custom": {
             "drawStyle": "line",
             "fillOpacity": 12,
             "lineWidth": 2,
             "showPoints": "never"
-          }
+          },
+          "unit": "short"
         },
         "overrides": []
-      }
-    },
-    {
-      "type": "timeseries",
-      "id": 21,
-      "title": "Tokio runtime tick lag (sum & count, 250ms probe)",
-      "datasource": {
-        "type": "alexanderzobnin-zabbix-app",
-        "uid": "${DS_ZABBIX}"
       },
       "gridPos": {
         "h": 8,
@@ -925,39 +792,35 @@
         "x": 12,
         "y": 57
       },
+      "id": 21,
       "targets": [
         {
-          "refId": "A",
           "datasource": {
-            "type": "alexanderzobnin-zabbix-app",
-            "uid": "${DS_ZABBIX}"
+            "type": "alexanderzobnin-zabbix-datasource",
+            "uid": "fleet-zabbix"
           },
           "group": "/.*/",
-          "host": "/.*/",
-          "item": "/slovobot_runtime_tick_lag_ms_(sum|count)/",
+          "host": "/^nvme$/",
+          "item": "/^Slovobot: Runtime tick lag (sum|count)$/",
+          "refId": "A",
           "units": "short"
         }
       ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "custom": {
-            "drawStyle": "line",
-            "fillOpacity": 12,
-            "lineWidth": 2,
-            "showPoints": "never"
-          }
-        },
-        "overrides": []
-      }
+      "title": "Tokio runtime tick lag (sum & count, 250ms probe)",
+      "type": "timeseries"
     },
     {
-      "type": "stat",
-      "id": 22,
-      "title": "Свежесть фоновых джоб (последний успех)",
       "datasource": {
-        "type": "alexanderzobnin-zabbix-app",
-        "uid": "${DS_ZABBIX}"
+        "type": "alexanderzobnin-zabbix-datasource",
+        "uid": "fleet-zabbix"
+      },
+      "description": "Unix timestamp (секунды) последнего успешного тика джоб cleanup / daily_summary / weekly_digest / daily_games / weekly_mat_quiz. Для алерта в Zabbix: now() - value > порог.",
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 0,
+          "unit": "none"
+        },
+        "overrides": []
       },
       "gridPos": {
         "h": 6,
@@ -965,19 +828,11 @@
         "x": 0,
         "y": 65
       },
-      "targets": [
-        {
-          "refId": "A",
-          "datasource": {
-            "type": "alexanderzobnin-zabbix-app",
-            "uid": "${DS_ZABBIX}"
-          },
-          "group": "/.*/",
-          "host": "/.*/",
-          "item": "/slovobot_job_last_success_timestamp_seconds/"
-        }
-      ],
+      "id": 22,
       "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "orientation": "horizontal",
         "reduceOptions": {
           "calcs": [
             "lastNotNull"
@@ -985,27 +840,35 @@
           "fields": "",
           "values": false
         },
-        "colorMode": "value",
-        "graphMode": "none",
-        "textMode": "auto",
-        "orientation": "horizontal"
+        "textMode": "auto"
       },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "none",
-          "decimals": 0
-        },
-        "overrides": []
-      },
-      "description": "Unix timestamp (секунды) последнего успешного тика джоб cleanup / daily_summary / weekly_digest / daily_games / weekly_mat_quiz. Для алерта в Zabbix: now() - value > порог."
+      "targets": [
+        {
+          "datasource": {
+            "type": "alexanderzobnin-zabbix-datasource",
+            "uid": "fleet-zabbix"
+          },
+          "group": "/.*/",
+          "host": "/^nvme$/",
+          "item": "/^Slovobot: Job last success \\(/",
+          "refId": "A"
+        }
+      ],
+      "title": "Свежесть фоновых джоб (последний успех)",
+      "type": "stat"
     },
     {
-      "type": "stat",
-      "id": 23,
-      "title": "OAuth истечение токена (absolute timestamp)",
       "datasource": {
-        "type": "alexanderzobnin-zabbix-app",
-        "uid": "${DS_ZABBIX}"
+        "type": "alexanderzobnin-zabbix-datasource",
+        "uid": "fleet-zabbix"
+      },
+      "description": "Абсолютный Unix timestamp (секунды) истечения OAuth access-токена. Для алерта в Zabbix: value > 0 и value - now() < 3600.",
+      "fieldConfig": {
+        "defaults": {
+          "decimals": 0,
+          "unit": "none"
+        },
+        "overrides": []
       },
       "gridPos": {
         "h": 6,
@@ -1013,19 +876,11 @@
         "x": 14,
         "y": 65
       },
-      "targets": [
-        {
-          "refId": "A",
-          "datasource": {
-            "type": "alexanderzobnin-zabbix-app",
-            "uid": "${DS_ZABBIX}"
-          },
-          "group": "/.*/",
-          "host": "/.*/",
-          "item": "/slovobot_ai_oauth_expiry_timestamp_seconds/"
-        }
-      ],
+      "id": 23,
       "options": {
+        "colorMode": "value",
+        "graphMode": "none",
+        "orientation": "auto",
         "reduceOptions": {
           "calcs": [
             "lastNotNull"
@@ -1033,60 +888,40 @@
           "fields": "",
           "values": false
         },
-        "colorMode": "value",
-        "graphMode": "none",
-        "textMode": "auto",
-        "orientation": "auto"
-      },
-      "fieldConfig": {
-        "defaults": {
-          "unit": "none",
-          "decimals": 0
-        },
-        "overrides": []
-      },
-      "description": "Абсолютный Unix timestamp (секунды) истечения OAuth access-токена. Для алерта в Zabbix: value > 0 и value - now() < 3600."
-    },
-    {
-      "type": "timeseries",
-      "id": 24,
-      "title": "Сквозная доставка команд e2e (sum & count)",
-      "datasource": {
-        "type": "alexanderzobnin-zabbix-app",
-        "uid": "${DS_ZABBIX}"
-      },
-      "gridPos": {
-        "h": 8,
-        "w": 24,
-        "x": 0,
-        "y": 71
+        "textMode": "auto"
       },
       "targets": [
         {
-          "refId": "A",
           "datasource": {
-            "type": "alexanderzobnin-zabbix-app",
-            "uid": "${DS_ZABBIX}"
+            "type": "alexanderzobnin-zabbix-datasource",
+            "uid": "fleet-zabbix"
           },
           "group": "/.*/",
-          "host": "/.*/",
-          "item": "/slovobot_command_e2e_duration_ms_(sum|count)/",
-          "units": "short"
+          "host": "/^nvme$/",
+          "item": "/^Slovobot: AI OAuth expiry timestamp$/",
+          "refId": "A"
         }
       ],
-      "fieldConfig": {
-        "defaults": {
-          "unit": "short",
-          "custom": {
-            "drawStyle": "line",
-            "fillOpacity": 12,
-            "lineWidth": 2,
-            "showPoints": "never"
-          }
-        },
-        "overrides": []
-      },
-      "description": "Сквозное время от прихода апдейта в handle_message (до db.ingest) до завершения первого HTTP-ответа Telegram."
+      "title": "OAuth истечение токена (absolute timestamp)",
+      "type": "stat"
     }
-  ]
+  ],
+  "refresh": "30s",
+  "schemaVersion": 38,
+  "style": "dark",
+  "tags": [
+    "slovobot",
+    "performance",
+    "reliability"
+  ],
+  "templating": {
+    "list": []
+  },
+  "time": {
+    "from": "now-6h",
+    "to": "now"
+  },
+  "timezone": "browser",
+  "title": "Slovobot Pro: Performance & Reliability",
+  "uid": "slovobot-perf-v1"
 }
