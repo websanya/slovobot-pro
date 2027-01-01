@@ -93,6 +93,12 @@ impl SlovobotButtonPolicy {
             if data.starts_with("sh:") {
                 return (ButtonRole::Primary, Some("share"));
             }
+            if data.starts_with("sum:show:") {
+                return (ButtonRole::Primary, Some("preview"));
+            }
+            if data.starts_with("sum:hide:") {
+                return (ButtonRole::Neutral, None);
+            }
             if data == "hrun:app" {
                 return (ButtonRole::Primary, Some("app"));
             }
@@ -312,6 +318,29 @@ mod tests {
             Some("5368324170671202286")
         );
         assert!(policy.icons_enabled());
+    }
+
+    #[test]
+    fn summary_gate_buttons_are_typed_by_role() {
+        let policy = SlovobotButtonPolicy::new(ButtonTheme::default());
+        assert_eq!(
+            policy
+                .button_appearance(
+                    &json!({"text": "📖 Показать за вчера", "callback_data": "sum:show:123:20270101"}),
+                    true
+                )
+                .style,
+            Some(ButtonStyle::Primary)
+        );
+        assert_eq!(
+            policy
+                .button_appearance(
+                    &json!({"text": "Скрыть", "callback_data": "sum:hide:123"}),
+                    true
+                )
+                .style,
+            None
+        );
     }
 
     #[test]

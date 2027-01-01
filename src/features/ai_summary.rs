@@ -4184,6 +4184,26 @@ pub async fn load_latest_daily_summary(
     .await
 }
 
+/// Возвращает сохраненное вечернее саммари чата за конкретную дату.
+pub async fn load_daily_summary_for_date(
+    pool: &PgPool,
+    chat_id: i64,
+    summary_date: NaiveDate,
+) -> sqlx::Result<Option<SavedDailySummary>> {
+    sqlx::query_as::<_, SavedDailySummary>(
+        r#"
+        SELECT summary_date, created_at, html
+        FROM public.chat_daily_summaries
+        WHERE chat_id = $1 AND summary_date = $2
+        LIMIT 1
+        "#,
+    )
+    .bind(chat_id)
+    .bind(summary_date)
+    .fetch_optional(pool)
+    .await
+}
+
 /// Записывает один запуск AI-шуток в `analytics.ai_joke_runs`.
 /// Параметры продуктовой телеметрии для одного запуска `/ia`.
 pub struct AiJokeRunRecord<'a> {

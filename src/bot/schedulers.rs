@@ -28,7 +28,7 @@ use crate::features::ai_summary::{SummaryRunOptions, map_primary_error_class};
 use crate::features::text::{escape_html, format_number, plural_ru};
 
 const MIN_WEEKLY_DIGEST_MESSAGES: i64 = 10;
-const MIN_DAILY_SUMMARY_MESSAGES: i64 = 5;
+pub(crate) const MIN_DAILY_SUMMARY_MESSAGES: i64 = 5;
 const SCHEDULER_BATCH_LIMIT: i64 = 100;
 
 /// Пауза фонового повтора объявления после явного освобождения lease (ошибка доставки).
@@ -36,7 +36,7 @@ const SCHEDULER_BATCH_LIMIT: i64 = 100;
 const AUTODRAW_RETRY_COOLDOWN_SECS: i32 = 600;
 
 // Quiet-chat gating must work even when the optional Stats module is disabled.
-async fn count_report_messages(
+pub(crate) async fn count_report_messages(
     pool: &sqlx::PgPool,
     chat_id: i64,
     start: DateTime<Utc>,
@@ -2522,7 +2522,8 @@ async fn build_daily_summary_html(
     }
 
     Ok(Some(format!(
-        "🌙 <b>Итоги дня: {}</b>\n\n{}\n\n<i>Повторить сводку в любой момент: /summary · Настройки: /settings</i>",
+        "🌙 <b>Итоги за {} · {}</b>\n\n{}\n\n<i>Повторить сводку в любой момент: /summary · Настройки: /settings</i>",
+        local_date.format("%d.%m.%Y"),
         escape_html(chat_title),
         sections.join("\n\n"),
     )))

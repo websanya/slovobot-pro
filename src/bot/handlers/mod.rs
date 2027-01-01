@@ -78,7 +78,17 @@ pub async fn handle_callback_query(
                 .await;
             } else if !matches!(
                 prefix,
-                "cfg" | "cfg_th" | "del" | "fm" | "fgm" | "h1" | "hrun" | "qpack" | "qset" | "sh"
+                "cfg"
+                    | "cfg_th"
+                    | "del"
+                    | "fm"
+                    | "fgm"
+                    | "h1"
+                    | "hrun"
+                    | "qpack"
+                    | "qset"
+                    | "sh"
+                    | "sum"
             ) && !data.starts_with("dg:badges:")
             {
                 let _ =
@@ -102,6 +112,7 @@ pub async fn handle_callback_query(
                 "tip" => crate::bot::support::handle_callback(&bot, &state, &q).await,
                 "hrun" => commands::handle_help_launcher_callback(&bot, &state, &q).await,
                 "sh" => crate::bot::telegram::handle_share_callback(&bot, &state, &q).await,
+                "sum" => commands::handle_summary_callback(&bot, &state, &q).await,
                 #[cfg(feature = "fun")]
                 "md" => commands::handle_media_callback(&bot, &state, &q).await,
                 #[cfg(feature = "challenges")]
@@ -198,6 +209,7 @@ pub async fn handle_callback_query(
             "h1" | "hrun" => "help",
             "tip" => "stars_tip",
             "sh" => "share",
+            "sum" => "summary",
             "md" => "media_vote",
             "nm" => "nomat",
             "tagv" => "tag_vote",
