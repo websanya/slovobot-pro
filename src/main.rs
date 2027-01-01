@@ -565,6 +565,38 @@ async fn async_main(action: CliAction) -> Result<()> {
         });
     }
 
+    #[cfg(feature = "fun")]
+    {
+        let anek_warm_pool = db.pool().clone();
+        let anek_warm_http = http.clone();
+        let anek_warm_metrics = Arc::clone(&metrics);
+        let anek_warm_base_url = cfg
+            .storage
+            .anekdot_base_url
+            .clone()
+            .unwrap_or_else(|| ANEKDOT_BASE_URL.to_owned());
+        let anek_warm_shutdown = shutdown.clone();
+        tasks.spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(30 * 60));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = anek_warm_shutdown.cancelled() => break,
+                    _ = ticker.tick() => {}
+                }
+                tokio::select! {
+                    _ = anek_warm_shutdown.cancelled() => break,
+                    _ = slovobot_pro::features::jokes::warm_fresh_anek_cache_if_stale(
+                        &anek_warm_pool,
+                        &anek_warm_http,
+                        &anek_warm_metrics,
+                        &anek_warm_base_url,
+                    ) => {}
+                }
+            }
+        });
+    }
+
     // Zero-overhead polling health recovery probe: stays completely idle while polling is healthy,
     // and only calls `getMe` every 10s after a polling error so a quiet bot recovers `/readyz`
     // automatically when Telegram comes back even with zero incoming messages.

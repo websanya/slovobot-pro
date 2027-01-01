@@ -5432,3 +5432,130 @@ async fn achievements_v1_14_resumable_backfill_and_fencing() {
 
     cleanup(pool).await;
 }
+
+#[cfg(feature = "fun")]
+#[tokio::test]
+async fn warm_fresh_anek_cache_lifecycle_and_guard_reset() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use slovobot_pro::features::jokes::{
+        is_fresh_anek_prefetch_in_flight, warm_fresh_anek_cache_if_stale,
+    };
+    use slovobot_pro::observability::Metrics;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
+    /// Counts connections. Answers HTTP 500, or keeps the socket open when `hang` is set.
+    async fn start_mock(hang: bool) -> (String, Arc<AtomicUsize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&hits);
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((mut socket, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                if hang {
+                    held.push(socket);
+                    continue;
+                }
+                let mut buf = [0_u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                    )
+                    .await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        (base_url, hits)
+    }
+
+    /// The flag is process-wide, so a parallel test may hold it for a moment.
+    async fn wait_guard_released() {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while is_fresh_anek_prefetch_in_flight() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("fresh prefetch guard must be released");
+    }
+
+    let Some(db) = maybe_test_db().await else {
+        return;
+    };
+    let connection_options = db.pool().connect_options();
+    // One connection, so every query sees the same temporary table.
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(|conn, _meta| {
+            Box::pin(async move {
+                sqlx::query("CREATE TEMP TABLE anek_cache (LIKE anek_cache INCLUDING ALL)")
+                    .execute(&mut *conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_with(connection_options.as_ref().clone())
+        .await
+        .unwrap();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    let metrics = Arc::new(Metrics::default());
+
+    // 1. An unserved fresh row means no HTTP at all.
+    let (error_url, error_hits) = start_mock(false).await;
+    sqlx::query(
+        "INSERT INTO pg_temp.anek_cache (category, content_hash, body) \
+         VALUES ('fresh', 'warm_lifecycle_1', 'Свежий анекдот для проверки прогрева')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    wait_guard_released().await;
+    warm_fresh_anek_cache_if_stale(&pool, &http, &metrics, &error_url).await;
+    assert_eq!(error_hits.load(Ordering::SeqCst), 0);
+    wait_guard_released().await;
+
+    // 2. An empty buffer triggers one request, and a 500 still releases the guard.
+    sqlx::query("DELETE FROM pg_temp.anek_cache")
+        .execute(&pool)
+        .await
+        .unwrap();
+    warm_fresh_anek_cache_if_stale(&pool, &http, &metrics, &error_url).await;
+    assert_eq!(error_hits.load(Ordering::SeqCst), 1);
+    wait_guard_released().await;
+
+    // 3. A hanging fetch holds the guard, a second call is a no-op, abort releases it.
+    let (hang_url, hang_hits) = start_mock(true).await;
+    let first = tokio::spawn({
+        let (pool, http) = (pool.clone(), http.clone());
+        let (metrics, url) = (Arc::clone(&metrics), hang_url.clone());
+        async move { warm_fresh_anek_cache_if_stale(&pool, &http, &metrics, &url).await }
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while hang_hits.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the first warm-up must reach the mock");
+    assert!(is_fresh_anek_prefetch_in_flight());
+
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        warm_fresh_anek_cache_if_stale(&pool, &http, &metrics, &hang_url),
+    )
+    .await
+    .expect("a concurrent warm-up must return immediately");
+    assert_eq!(hang_hits.load(Ordering::SeqCst), 1);
+    assert!(is_fresh_anek_prefetch_in_flight());
+
+    first.abort();
+    assert!(first.await.unwrap_err().is_cancelled());
+    wait_guard_released().await;
+    pool.close().await;
+}

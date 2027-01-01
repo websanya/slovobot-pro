@@ -35,7 +35,7 @@ use tg_raw::BotApi10Ext;
 use tracing::{Instrument, field, info_span, warn};
 
 use crate::bot::{AppBot, AppState};
-use crate::db::anek::search_inline_aneks;
+use crate::db::anek::{MAX_ANEK_SEED, SeededAnekRow, search_inline_aneks};
 use crate::db::media_pool::{InlinePublicMediaRow, search_inline_public_media};
 use crate::error::AppResult;
 use crate::features::text::escape_html;
@@ -82,7 +82,7 @@ const MAX_TERM_LEN: usize = 48;
 
 const GIF_CACHE_TIME: u32 = 15;
 const STICKER_CACHE_TIME: u32 = 15;
-const ANEK_CACHE_TIME: u32 = 15;
+const ANEK_CACHE_TIME: u32 = 5;
 const STICKER_EMPTY_CACHE_TIME: u32 = 5;
 
 // ---------------------------------------------------------------------------
@@ -369,6 +369,31 @@ fn random_hex16() -> String {
     let mut buf = [0_u8; 8];
     rand::rng().fill_bytes(&mut buf);
     hex::encode(buf)
+}
+
+/// Random shuffle seed, always within `1..=u32::MAX`.
+fn fresh_anek_seed() -> i64 {
+    let mut buf = [0_u8; 4];
+    rand::rng().fill_bytes(&mut buf);
+    i64::from(u32::from_le_bytes(buf).max(1))
+}
+
+/// Packs a seeded keyset cursor into the two offset slots: `c1` is the sort hash,
+/// `c2` holds the seed in the high 32 bits and the last id in the low 32 bits.
+/// `None` ends the chain when a part does not fit.
+fn pack_seeded_cursor(sort_hash: i64, seed: i64, last_id: i64) -> Option<(i64, i64)> {
+    let seed = u32::try_from(seed).ok().filter(|seed| *seed > 0)?;
+    let last_id = u32::try_from(last_id).ok().filter(|id| *id > 0)?;
+    let packed = (u64::from(seed) << 32) | u64::from(last_id);
+    Some((sort_hash, packed as i64))
+}
+
+/// Reverses `pack_seeded_cursor` into `(sort_hash, seed, last_id)`.
+fn unpack_seeded_cursor(c1: i64, c2: i64) -> Option<(i64, i64, i64)> {
+    let packed = c2 as u64;
+    let seed = i64::from((packed >> 32) as u32);
+    let last_id = i64::from(packed as u32);
+    ((1..=MAX_ANEK_SEED).contains(&seed) && last_id >= 1).then_some((c1, seed, last_id))
 }
 
 /// Stable 16-hex fingerprint of a quote text for the `txt:` cache lane.
@@ -703,6 +728,26 @@ pub async fn read_public_media_page(
     Ok((page, has_more))
 }
 
+/// One page of cached jokes shuffled by `seed`. Database only, the extra row
+/// (`page_size + 1`) only powers the `has_more` flag.
+pub async fn read_seeded_anek_page(
+    state: &AppState,
+    seed: i64,
+    after: Option<(i64, i64)>,
+    page_size: usize,
+) -> AppResult<(Vec<SeededAnekRow>, bool)> {
+    let mut rows = crate::db::anek::read_inline_aneks_seeded(
+        state.db.pool(),
+        seed,
+        after,
+        (page_size + 1) as i64,
+    )
+    .await?;
+    let has_more = rows.len() > page_size;
+    rows.truncate(page_size);
+    Ok((rows, has_more))
+}
+
 /// One keyset page of cached jokes, ordered by descending id. The extra row
 /// (`page_size + 1`) only powers the `has_more` flag; there is no HTTP fallback.
 pub async fn read_anek_page(
@@ -871,7 +916,7 @@ async fn build_inline_answer(
 ) -> AppResult<InlineAnswer> {
     let has_offset = cursor.is_some();
     match mode {
-        InlineMode::Empty => build_empty_answer(state).await,
+        InlineMode::Empty => build_empty_answer(state, q, cursor).await,
         InlineMode::Gif { terms, .. } => {
             let (rows, has_more) =
                 read_public_media_page(state, "gif", terms, cursor, GIF_PAGE_SIZE).await?;
@@ -880,7 +925,11 @@ async fn build_inline_answer(
                     q,
                     has_offset,
                     "gif_empty",
-                    "Гифок по запросу не нашлось. Попробуйте другие теги или команду <code>gif</code>.",
+                    if terms.is_empty() {
+                        "В общем inline-каталоге пока нет опубликованных GIF. Владелец бота или админ доверенного чата может добавить их ответом <code>/gif pub [теги]</code>."
+                    } else {
+                        "Гифок по запросу не нашлось. Попробуйте другие теги или команду <code>gif</code>."
+                    },
                 ));
             }
             let mut results = Vec::with_capacity(rows.len());
@@ -905,7 +954,11 @@ async fn build_inline_answer(
                     q,
                     has_offset,
                     "stk_empty",
-                    "Стикеров по запросу не нашлось. Попробуйте другие слова или команду <code>sticker</code>.",
+                    if terms.is_empty() {
+                        "В общем inline-каталоге пока нет опубликованных стикеров. Владелец бота или админ доверенного чата может добавить их ответом <code>/sticker pub [теги]</code>."
+                    } else {
+                        "Стикеров по запросу не нашлось. Попробуйте другие слова или команду <code>sticker</code>."
+                    },
                 ));
             }
             // Never mix Articles and CachedStickers in a non-empty sticker page.
@@ -922,6 +975,27 @@ async fn build_inline_answer(
                 cache_time: STICKER_CACHE_TIME,
                 button: None,
             })
+        }
+        InlineMode::Anek { terms, .. } if terms.is_empty() => {
+            let (seed, after) = match cursor {
+                None => (fresh_anek_seed(), None),
+                Some((c1, c2)) => match unpack_seeded_cursor(c1, c2) {
+                    Some((sort_hash, seed, last_id)) => (seed, Some((sort_hash, last_id))),
+                    None => return Ok(bare_empty_answer()),
+                },
+            };
+            let answer = build_seeded_anek_answer(state, q, mode, seed, after).await?;
+            if answer.results.is_empty() {
+                let mut empty = build_empty_state_answer(
+                    q,
+                    has_offset,
+                    "anek_empty",
+                    "Анекдотов в базе пока нет. Загляните чуть позже.",
+                );
+                empty.cache_time = 0;
+                return Ok(empty);
+            }
+            Ok(answer)
         }
         InlineMode::Anek { terms, .. } => {
             let (rows, has_more) =
@@ -954,11 +1028,69 @@ async fn build_inline_answer(
     }
 }
 
-/// Empty query: command button + hint article + up to 6 ready gifs + up to 4
-/// anekdot previews. Works even when the pools are empty or failing.
-async fn build_empty_answer(state: &AppState) -> AppResult<InlineAnswer> {
+/// Non-cacheable answer without results, used for rejected seeded cursors.
+fn bare_empty_answer() -> InlineAnswer {
+    InlineAnswer {
+        results: Vec::new(),
+        next_offset: None,
+        cache_time: 0,
+        button: None,
+    }
+}
+
+/// Signs the keyset cursor of the last row, or ends the chain when there are no
+/// more rows or the cursor does not fit into the offset.
+fn seeded_next_offset(
+    state: &AppState,
+    q: &InlineQuery,
+    mode: &InlineMode,
+    seed: i64,
+    rows: &[SeededAnekRow],
+    has_more: bool,
+) -> Option<String> {
+    let cursor = rows
+        .last()
+        .and_then(|row| pack_seeded_cursor(row.sort_hash, seed, row.id));
+    next_page_offset(state, q, mode, cursor, has_more)
+}
+
+/// One full page of shuffled jokes, without the help article and GIFs.
+async fn build_seeded_anek_answer(
+    state: &AppState,
+    q: &InlineQuery,
+    mode: &InlineMode,
+    seed: i64,
+    after: Option<(i64, i64)>,
+) -> AppResult<InlineAnswer> {
+    let (rows, has_more) = read_seeded_anek_page(state, seed, after, ANEK_PAGE_SIZE).await?;
+    Ok(InlineAnswer {
+        results: rows
+            .iter()
+            .map(|row| anek_article(format!("anek_{}", row.id), &row.body))
+            .collect(),
+        next_offset: seeded_next_offset(state, q, mode, seed, &rows, has_more),
+        cache_time: 0,
+        button: None,
+    })
+}
+
+/// Empty query. Page 1 holds the command button, the hint article, up to 6 ready
+/// gifs and up to 4 shuffled anekdots, and works even when the pools are empty or
+/// failing. Later pages continue the same shuffle with anekdots only.
+async fn build_empty_answer(
+    state: &AppState,
+    q: &InlineQuery,
+    cursor: Option<(i64, i64)>,
+) -> AppResult<InlineAnswer> {
+    if let Some((c1, c2)) = cursor {
+        let Some((sort_hash, seed, last_id)) = unpack_seeded_cursor(c1, c2) else {
+            return Ok(bare_empty_answer());
+        };
+        let after = Some((sort_hash, last_id));
+        return build_seeded_anek_answer(state, q, &InlineMode::Empty, seed, after).await;
+    }
+
     let mut results: Vec<InlineQueryResult> = Vec::new();
-    let mut had_err = false;
     results.push(InlineQueryResult::Article(InlineQueryResultArticle::new(
         "inline_help",
         "Inline-режим Словобота",
@@ -972,32 +1104,29 @@ async fn build_empty_answer(state: &AppState) -> AppResult<InlineAnswer> {
 
     match read_public_media_page(state, "gif", &[], None, EMPTY_GIF_PREVIEW).await {
         Ok((rows, _)) => results.extend(rows.iter().map(cached_media_result)),
-        Err(err) => {
-            had_err = true;
-            warn!(error = %err, "inline preview: gif pool read failed");
-        }
+        Err(err) => warn!(error = %err, "inline preview: gif pool read failed"),
     }
-    match read_anek_page(state, &[], None, EMPTY_ANEK_PREVIEW).await {
-        Ok((rows, _)) => {
-            for (id, text) in &rows {
-                results.push(anek_article(format!("anek_{id}"), text));
+
+    let seed = fresh_anek_seed();
+    let mut next_offset = None;
+    match read_seeded_anek_page(state, seed, None, EMPTY_ANEK_PREVIEW).await {
+        Ok((rows, has_more)) => {
+            for row in &rows {
+                results.push(anek_article(format!("anek_{}", row.id), &row.body));
             }
+            next_offset = seeded_next_offset(state, q, &InlineMode::Empty, seed, &rows, has_more);
         }
-        Err(err) => {
-            had_err = true;
-            warn!(error = %err, "inline preview: anek read failed");
-        }
+        Err(err) => warn!(error = %err, "inline preview: anek read failed"),
     }
 
     let button = Some(InlineQueryResultsButton {
         text: "Команды: gif · sticker · anek · q · qst".to_string(),
         kind: InlineQueryResultsButtonKind::StartParameter("inline_help".into()),
     });
-    let cache_time = if had_err || results.len() <= 1 { 5 } else { 15 };
     Ok(InlineAnswer {
         results,
-        next_offset: None,
-        cache_time,
+        next_offset,
+        cache_time: 0,
         button,
     })
 }
@@ -1492,9 +1621,22 @@ async fn push_guest_media(
 }
 
 async fn push_guest_anek(state: &AppState, terms: &[String], results: &mut Vec<InlineQueryResult>) {
-    match read_anek_page(state, terms, None, 1).await {
-        Ok((rows, _)) => {
-            for (id, text) in rows.iter() {
+    let page = if terms.is_empty() {
+        read_seeded_anek_page(state, fresh_anek_seed(), None, 1)
+            .await
+            .map(|(rows, _)| {
+                rows.into_iter()
+                    .map(|row| (row.id, row.body))
+                    .collect::<Vec<_>>()
+            })
+    } else {
+        read_anek_page(state, terms, None, 1)
+            .await
+            .map(|(rows, _)| rows)
+    };
+    match page {
+        Ok(rows) => {
+            for (id, text) in &rows {
                 results.push(anek_article(format!("ganek_{id}"), text));
             }
         }
@@ -1940,6 +2082,62 @@ mod tests {
                 .lookup_quote_sticker_by_text(100, "другой текст")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn fresh_anek_seed_stays_in_range() {
+        for _ in 0..1_000 {
+            let seed = fresh_anek_seed();
+            assert!((1..=MAX_ANEK_SEED).contains(&seed), "bad seed {seed}");
+        }
+    }
+
+    #[test]
+    fn seeded_cursor_rejects_out_of_range_parts() {
+        let max_id = i64::from(u32::MAX);
+        for (seed, last_id) in [
+            (0, 1),
+            (-1, 1),
+            (MAX_ANEK_SEED + 1, 1),
+            (1, 0),
+            (1, -1),
+            (1, max_id + 1),
+        ] {
+            assert_eq!(
+                pack_seeded_cursor(0, seed, last_id),
+                None,
+                "{seed} {last_id}"
+            );
+        }
+        // Both parts are zero, only the seed is zero, only the id is zero.
+        for c2 in [0, 1, 1_i64 << 32] {
+            assert_eq!(unpack_seeded_cursor(0, c2), None, "{c2}");
+        }
+    }
+
+    #[test]
+    fn seeded_cursor_survives_packing_and_offset_signing() {
+        let state = test_state();
+        let now = now_unix();
+        for mode in [InlineMode::Empty, parse_inline_mode("anek")] {
+            for sort_hash in [i64::MIN, -1, 0, i64::MAX] {
+                for seed in [1, MAX_ANEK_SEED] {
+                    for last_id in [1, i64::from(u32::MAX)] {
+                        let (c1, c2) =
+                            pack_seeded_cursor(sort_hash, seed, last_id).expect("valid cursor");
+                        let offset = state.sign_inline_offset(u64::MAX, &mode, c1, c2, now);
+                        assert!(offset.len() <= MAX_OFFSET_LEN, "offset too long: {offset}");
+                        let (c1, c2) = state
+                            .check_inline_offset(u64::MAX, &offset, &mode, now)
+                            .expect("valid offset");
+                        assert_eq!(
+                            unpack_seeded_cursor(c1, c2),
+                            Some((sort_hash, seed, last_id))
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

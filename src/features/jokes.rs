@@ -28,6 +28,7 @@ const ANEKDOT_USER_AGENT: &str = concat!(
     " (+https://github.com/websanya/slovobot-pro)"
 );
 const MAX_ANEKDOT_HTML_BYTES: usize = 2 * 1024 * 1024;
+const FRESH_WARMUP_TIMEOUT: Duration = Duration::from_secs(30);
 const MAX_LLM_RESPONSE_BYTES: usize = 512 * 1024;
 const MAX_LLM_TOPIC_CHARS: usize = 200;
 const PROMPT_LLM_JOKE_CHARS: usize = 500;
@@ -144,6 +145,12 @@ impl Drop for PrefetchResetGuard {
     fn drop(&mut self) {
         ANEK_PREFETCH_IN_FLIGHT[self.0 as usize].store(false, Ordering::Release);
     }
+}
+
+/// Lets integration tests observe the guard of the fresh anekdot prefetch.
+#[doc(hidden)]
+pub fn is_fresh_anek_prefetch_in_flight() -> bool {
+    ANEK_PREFETCH_IN_FLIGHT[AnekCategory::Fresh as usize].load(Ordering::Acquire)
 }
 
 pub struct AnekSearchEntry {
@@ -360,6 +367,54 @@ async fn get_category_anekdot(
         metrics.record_anekdot_served(source);
     }
     Ok(joke)
+}
+
+/// Refills the fresh anekdot buffer when it has no unserved fresh rows. Shares the
+/// in-flight flag with the on-demand prefetch and never fails, errors are only logged.
+pub async fn warm_fresh_anek_cache_if_stale(
+    pool: &PgPool,
+    http: &reqwest::Client,
+    metrics: &Metrics,
+    base_url: &str,
+) {
+    let acquired = ANEK_PREFETCH_IN_FLIGHT[AnekCategory::Fresh as usize]
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok();
+    if !acquired {
+        return;
+    }
+    let _guard = PrefetchResetGuard(AnekCategory::Fresh);
+
+    let stats =
+        match anek::count_category_buffer(pool, AnekCategory::Fresh.as_str(), anek::FRESH_HOURS)
+            .await
+        {
+            Ok(stats) => stats,
+            Err(err) => {
+                warn!(
+                    error_kind = err.kind_str(),
+                    "fresh anek warm-up could not read buffer stats"
+                );
+                return;
+            }
+        };
+    if stats.fresh_unserved != 0 {
+        return;
+    }
+
+    let path = AnekCategory::Fresh.path();
+    let fetch = fetch_and_cache_anekdots(pool, http, metrics, base_url, AnekCategory::Fresh, &path);
+    match tokio::time::timeout(FRESH_WARMUP_TIMEOUT, fetch).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(err)) => warn!(
+            error_kind = err.kind_str(),
+            "fresh anek warm-up fetch failed"
+        ),
+        Err(_elapsed) => warn!(
+            timeout_secs = FRESH_WARMUP_TIMEOUT.as_secs(),
+            "fresh anek warm-up fetch timed out"
+        ),
+    }
 }
 
 async fn fetch_and_cache_anekdots(
