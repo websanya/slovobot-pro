@@ -970,7 +970,9 @@ fn summary_availability_line(ctx: &SummaryChatContext, daily_msgs: i64) -> Strin
     if ctx.last_sent_date == Some(ctx.local_date) && local_mins < SUMMARY_GENERATION_END_MINUTES {
         "Сводка за сегодня уже собирается и появится через 1–2 минуты.".to_owned()
     } else {
-        "Сводка за сегодня задерживается и появится после повторной попытки генерации.".to_owned()
+        format!(
+            "Сводка за сегодня еще не вышла. Если генерация не завершится в ближайшие минуты, следующий выпуск будет завтра после <b>21:55</b> ({tz_label})."
+        )
     }
 }
 
@@ -990,9 +992,7 @@ fn summary_gate_prompt_and_label(
     let question = if days_ago == 1 {
         format!("Показать сводку за вчера ({date_label})?")
     } else if days_ago >= 2 && ctx.enabled {
-        format!(
-            "Вчера сводка не собиралась (меньше {MIN_DAILY_SUMMARY_MESSAGES} сообщений). Показать последний выпуск за {date_label}?"
-        )
+        format!("За вчера сохраненной сводки нет. Показать последний выпуск за {date_label}?")
     } else if days_ago >= 2 {
         format!("Показать последний выпуск за {date_label}?")
     } else {
@@ -1005,24 +1005,19 @@ fn summary_gate_prompt_and_label(
     (prompt, show_label)
 }
 
-/// Заголовок без обратного отсчета: он попадает в снимок для публикации в чат.
+/// Заголовок без обратного отсчета для снимка публикации в чат.
 fn summary_static_header(ctx: &SummaryChatContext, saved_date: NaiveDate) -> String {
     let date_label = saved_date.format("%d.%m.%Y");
-    let tz_label = summary_tz_label(&ctx.tz_name);
     match (ctx.days_since(saved_date), ctx.enabled) {
         (0, true) => format!("<i>Сводка за сегодня ({date_label})</i>\n\n"),
         (0, false) => format!(
             "<i>Автосаммари выключено в /settings. Сводка за сегодня ({date_label})</i>\n\n"
         ),
-        (1, true) => format!(
-            "<i>Сводка за вчера ({date_label}). Выпуск за сегодня будет доступен после 21:55 ({tz_label})</i>\n\n"
-        ),
+        (1, true) => format!("<i>Сводка за вчера ({date_label})</i>\n\n"),
         (1, false) => {
             format!("<i>Автосаммари выключено в /settings. Сводка за вчера ({date_label})</i>\n\n")
         }
-        (_, true) => format!(
-            "<i>Сводка за {date_label}. Выпуск за сегодня будет доступен после 21:55 ({tz_label})</i>\n\n"
-        ),
+        (_, true) => format!("<i>Сводка за {date_label}</i>\n\n"),
         (_, false) => format!(
             "<i>Автосаммари выключено в /settings. Последняя сводка за {date_label}</i>\n\n"
         ),
@@ -1102,7 +1097,7 @@ async fn send_summary_notice(
     markup: Option<teloxide::types::InlineKeyboardMarkup>,
 ) -> bool {
     let chat_id = msg.chat.id;
-    let Some(user) = msg.from.as_ref() else {
+    let Some(user) = msg.from.as_ref().filter(|_| msg.sender_chat.is_none()) else {
         return false;
     };
     match crate::bot::telegram::send_user_only_html(
@@ -1174,7 +1169,8 @@ pub(super) async fn handle_summary_command(
         return Ok(());
     };
 
-    if saved.summary_date == ctx.local_date {
+    let personal_caller = msg.from.as_ref().filter(|_| msg.sender_chat.is_none());
+    if saved.summary_date == ctx.local_date || personal_caller.is_none() {
         let header = summary_static_header(&ctx, saved.summary_date);
         return deliver_saved_summary(
             bot,
@@ -1182,7 +1178,7 @@ pub(super) async fn handle_summary_command(
             chat_id,
             thread_id,
             Some(msg.id),
-            msg.from.as_ref(),
+            personal_caller,
             &header,
             &saved,
         )
@@ -1192,7 +1188,7 @@ pub(super) async fn handle_summary_command(
     let daily_msgs = count_summary_messages(pool, chat_id.0, &ctx).await?;
     let (prompt_html, show_label) =
         summary_gate_prompt_and_label(&ctx, saved.summary_date, daily_msgs);
-    let caller_uid = msg.from.as_ref().map_or(0, |u| u.id.0);
+    let caller_uid = personal_caller.map_or(0, |u| u.id.0);
     let gate_kb = summary_gate_keyboard(caller_uid, saved.summary_date, show_label);
     if !send_summary_notice(bot, state, msg, &prompt_html, Some(gate_kb.clone())).await {
         state.outbound.enqueue_ephemeral_markup_html(
@@ -1300,7 +1296,7 @@ async fn deliver_saved_summary(
     Ok(())
 }
 
-/// Удаляет запрос подтверждения: сначала как эфемерный, затем как обычное сообщение.
+/// Удаляет запрос подтверждения (сначала как эфемерный, затем как обычное сообщение).
 async fn delete_summary_gate_prompt(
     bot: &AppBot,
     state: &AppState,
@@ -1309,20 +1305,24 @@ async fn delete_summary_gate_prompt(
 ) {
     use tg_raw::BotApi10Ext as _;
 
-    let _ = crate::bot::telegram::cancel_message_cleanup(state, msg.chat.id, msg.id).await;
     if msg.chat.id.0 < 0 {
-        let res = bot
+        match bot
             .delete_ephemeral_message(msg.chat.id, user_id, tg_raw::EphemeralMessageId(msg.id.0))
             .timeout(Duration::from_secs(5))
-            .await;
-        if let Err(err) = res
-            && matches!(err.request_error, teloxide::RequestError::Api(_))
+            .await
         {
-            let _ = bot.delete_message(msg.chat.id, msg.id).await;
+            Ok(_) => {
+                let _ =
+                    crate::bot::telegram::cancel_message_cleanup(state, msg.chat.id, msg.id).await;
+                return;
+            }
+            Err(err) if matches!(err.request_error, teloxide::RequestError::Api(_)) => {}
+            Err(_) => return,
         }
-        return;
     }
-    let _ = bot.delete_message(msg.chat.id, msg.id).await;
+    if bot.delete_message(msg.chat.id, msg.id).await.is_ok() {
+        let _ = crate::bot::telegram::cancel_message_cleanup(state, msg.chat.id, msg.id).await;
+    }
 }
 
 /// Обрабатывает кнопки подтверждения `/summary` (`sum:show` и `sum:hide`).
@@ -1352,6 +1352,20 @@ pub(in crate::bot::handlers) async fn handle_summary_callback(
         return Ok(());
     }
 
+    if let Some(kb) = msg.reply_markup() {
+        let data = q.data.as_deref().unwrap_or("");
+        let has_button = kb.inline_keyboard.iter().flatten().any(|button| {
+            matches!(
+                &button.kind,
+                teloxide::types::InlineKeyboardButtonKind::CallbackData(cb) if cb == data
+            )
+        });
+        if !has_button {
+            let _ = bot.answer_callback_query(q.id.clone()).await;
+            return Ok(());
+        }
+    }
+
     let SummaryGateAction::Show { date, .. } = action else {
         delete_summary_gate_prompt(bot, state, msg, q.from.id).await;
         let _ = bot.answer_callback_query(q.id.clone()).await;
@@ -1373,9 +1387,8 @@ pub(in crate::bot::handlers) async fn handle_summary_callback(
     };
     let ctx = load_summary_chat_context(pool, chat_id.0, Utc::now()).await?;
     let header = summary_static_header(&ctx, saved.summary_date);
-    delete_summary_gate_prompt(bot, state, msg, q.from.id).await;
     let _ = bot.answer_callback_query(q.id.clone()).await;
-    deliver_saved_summary(
+    let delivered = deliver_saved_summary(
         bot,
         state,
         chat_id,
@@ -1385,7 +1398,9 @@ pub(in crate::bot::handlers) async fn handle_summary_callback(
         &header,
         &saved,
     )
-    .await
+    .await;
+    delete_summary_gate_prompt(bot, state, msg, q.from.id).await;
+    delivered
 }
 
 #[cfg(test)]
@@ -1494,7 +1509,8 @@ mod summary_tests {
         generating.local_hour = 22;
         generating.local_minute = 10;
         let (prompt, _) = summary_gate_prompt_and_label(&generating, yesterday, 10);
-        assert!(prompt.contains("задерживается"));
+        assert!(prompt.contains("еще не вышла"));
+        assert!(prompt.contains("завтра после"));
 
         let (prompt, _) = summary_gate_prompt_and_label(&ctx_at(21, 55), yesterday, 2);
         assert!(prompt.contains("сводка не собралась"));
@@ -1508,13 +1524,13 @@ mod summary_tests {
 
         let (prompt, label) = summary_gate_prompt_and_label(&ctx_at(12, 0), date(2026, 12, 30), 10);
         assert_eq!(label, "📖 Показать за 30.12");
-        assert!(prompt.contains("Вчера сводка не собиралась (меньше 5 сообщений)."));
+        assert!(prompt.contains("За вчера сохраненной сводки нет."));
         assert!(prompt.ends_with("Показать последний выпуск за 30.12.2026?"));
 
         let mut older_disabled = ctx_at(12, 0);
         older_disabled.enabled = false;
         let (prompt, _) = summary_gate_prompt_and_label(&older_disabled, date(2026, 12, 30), 10);
-        assert!(!prompt.contains("меньше 5 сообщений"));
+        assert!(!prompt.contains("За вчера сохраненной сводки нет"));
         assert!(prompt.ends_with("Показать последний выпуск за 30.12.2026?"));
 
         let (prompt, label) = summary_gate_prompt_and_label(&ctx_at(12, 0), date(2027, 1, 3), 10);
@@ -1543,6 +1559,7 @@ mod summary_tests {
                 );
                 assert!(!header.contains("через "), "{header}");
                 assert!(!header.contains(" мин"), "{header}");
+                assert!(!header.contains("21:55"), "{header}");
                 assert_eq!(header.contains("выключено в /settings"), !enabled);
                 assert!(header.ends_with("</i>\n\n"));
             }

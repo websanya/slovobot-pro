@@ -2567,6 +2567,32 @@ async fn summary_yesterday_gate_callbacks_and_today_direct_delivery_e2e() {
         assert!(prompt_markup.contains(needle), "{needle}: {prompt_markup}");
     }
 
+    // Anonymous admin has no personal identity, so the saved summary goes straight to the chat.
+    let mut anon_cmd = message(GATE_CHAT, 4, 1_087_968_824, "/summary");
+    anon_cmd["sender_chat"] =
+        json!({"id": GATE_CHAT, "type": "supergroup", "title": "Summary gate"});
+    ctx.mock.take_requests();
+    ctx.send(anon_cmd).await;
+    ctx.drain_commands().await;
+    ctx.state.outbound.drain().await;
+    let anon_msgs = ctx.mock.requests("sendMessage");
+    assert_eq!(anon_msgs.len(), 1);
+    assert!(
+        anon_msgs[0]
+            .fields
+            .get("ephemeral_message_parameters")
+            .is_none()
+    );
+    let anon_text = anon_msgs[0].fields["text"].as_str().unwrap_or("");
+    assert!(anon_text.contains("Сводка за вчера"), "{anon_text}");
+    assert!(anon_text.contains("Вчерашний снимок"), "{anon_text}");
+    let anon_markup = anon_msgs[0]
+        .fields
+        .get("reply_markup")
+        .map(Value::to_string)
+        .unwrap_or_default();
+    assert!(!anon_markup.contains("sum:"), "{anon_markup}");
+
     // 2. Foreign click gets an alert without deleting or revealing the summary.
     ctx.mock.take_requests();
     ctx.callback("sum_stranger", STRANGER, &show, panel.clone())
@@ -2575,6 +2601,21 @@ async fn summary_yesterday_gate_callbacks_and_today_direct_delivery_e2e() {
     assert_eq!(ack.fields["show_alert"], json!(true));
     assert!(!deleted_any());
     assert!(ctx.mock.requests("sendMessage").is_empty());
+
+    // Callback data missing from the panel keyboard is ignored even for the owner.
+    let other_date = yesterday - chrono::Days::new(1);
+    let other_show = format!("sum:show:{OWNER}:{}", other_date.format("%Y%m%d"));
+    let mut stale_panel = panel.clone();
+    stale_panel["reply_markup"] = json!({
+        "inline_keyboard": [[{"text": "📖 Показать", "callback_data": other_show}]]
+    });
+    for (id, data) in [("sum_stale_show", &show), ("sum_stale_hide", &hide)] {
+        ctx.mock.take_requests();
+        ctx.callback(id, OWNER, data, stale_panel.clone()).await;
+        let _ = only_request(&ctx.mock, "answerCallbackQuery");
+        assert!(!deleted_any());
+        assert!(ctx.mock.requests("sendMessage").is_empty());
+    }
 
     // 3. Owner reveals yesterday's summary and shares it with a static header (no countdown).
     ctx.mock.take_requests();
@@ -2625,7 +2666,7 @@ async fn summary_yesterday_gate_callbacks_and_today_direct_delivery_e2e() {
         .map(Value::to_string)
         .unwrap_or_default();
     assert!(
-        older_text.contains("Вчера сводка не собиралась"),
+        older_text.contains("За вчера сохраненной сводки нет"),
         "{older_text}"
     );
     assert!(older_markup.contains(&show_older), "{older_markup}");
