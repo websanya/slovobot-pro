@@ -2694,3 +2694,174 @@ async fn summary_yesterday_gate_callbacks_and_today_direct_delivery_e2e() {
             .contains("sh:")
     );
 }
+
+#[tokio::test]
+async fn summary_rolling_window_cursor_quiet_skip_and_rollback_e2e() {
+    use chrono::{NaiveDate, TimeZone};
+    use slovobot_pro::bot::schedulers::run_daily_summary_tick_for_chat;
+
+    const ROLL_CHAT: i64 = -1_009_932_155;
+    const ALICE: i64 = 993_2151;
+    const BOB: i64 = 993_2152;
+
+    let Some(ctx) = TestContext::new(&[ROLL_CHAT], &[ALICE, BOB]).await else {
+        return;
+    };
+    ctx.enable_all_modules(&[ROLL_CHAT]).await;
+    let pool = ctx.state.db.pool();
+    sqlx::query(
+        "UPDATE chats SET daily_summary_enabled = TRUE, archive_texts = FALSE, \
+         daily_summary_last_sent_date = NULL, daily_summary_last_cutoff_at = NULL \
+         WHERE chat_id = $1",
+    )
+    .bind(ROLL_CHAT)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO daily_game_settings (chat_id, timezone) VALUES ($1, 'Europe/Moscow') \
+         ON CONFLICT (chat_id) DO UPDATE SET timezone = EXCLUDED.timezone",
+    )
+    .bind(ROLL_CHAT)
+    .execute(pool)
+    .await
+    .unwrap();
+
+    let insert_msg = |mid: i32, uid: i64, ts: chrono::DateTime<Utc>| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query(
+                "INSERT INTO messages (chat_id, message_id, user_id, text, media_type, analytics_counted, created_at) \
+                 VALUES ($1, $2, $3, $4, 'text', TRUE, $5)",
+            )
+            .bind(ROLL_CHAT)
+            .bind(mid)
+            .bind(uid)
+            .bind(format!("msg {mid}"))
+            .bind(ts)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+
+    // 2 messages just before 2027-01-01 21:55 MSK (18:55 UTC) must be excluded.
+    insert_msg(
+        1,
+        ALICE,
+        Utc.with_ymd_and_hms(2027, 1, 1, 18, 50, 0).unwrap(),
+    )
+    .await;
+    insert_msg(2, BOB, Utc.with_ymd_and_hms(2027, 1, 1, 18, 52, 0).unwrap()).await;
+    // 3 messages late evening 2027-01-01 22:30 MSK (19:30 UTC) + 3 midday 2027-01-02 14:00 MSK (11:00 UTC) = 6.
+    for i in 0..3 {
+        insert_msg(
+            10 + i,
+            if i % 2 == 0 { ALICE } else { BOB },
+            Utc.with_ymd_and_hms(2027, 1, 1, 19, 30 + i as u32, 0)
+                .unwrap(),
+        )
+        .await;
+        insert_msg(
+            20 + i,
+            if i % 2 == 0 { BOB } else { ALICE },
+            Utc.with_ymd_and_hms(2027, 1, 2, 11, i as u32, 0).unwrap(),
+        )
+        .await;
+    }
+
+    let cutoff_jan2 = Utc.with_ymd_and_hms(2027, 1, 2, 18, 55, 0).unwrap();
+    // 1. Transient 502 must roll back both sent date and cutoff cursor.
+    ctx.mock.take_requests();
+    ctx.mock.enqueue("sendMessage", 502, json!("bad gateway"));
+    let _ = run_daily_summary_tick_for_chat(&ctx.bot, &ctx.state, cutoff_jan2, Some(ROLL_CHAT))
+        .await
+        .unwrap();
+    let after_fail: (Option<NaiveDate>, Option<chrono::DateTime<Utc>>) = sqlx::query_as(
+        "SELECT daily_summary_last_sent_date, daily_summary_last_cutoff_at FROM chats WHERE chat_id = $1",
+    )
+    .bind(ROLL_CHAT)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(after_fail, (None, None));
+
+    // 2. Retry succeeds with exact rolling 24h count (6, not 8 and not 3) and Variant 3 layout.
+    ctx.mock.take_requests();
+    let sent = run_daily_summary_tick_for_chat(&ctx.bot, &ctx.state, cutoff_jan2, Some(ROLL_CHAT))
+        .await
+        .unwrap();
+    assert_eq!(sent, 1);
+    let msg_text = only_request(&ctx.mock, "sendMessage").fields["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(msg_text.contains("6 сообщений за сутки"), "{msg_text}");
+    assert!(msg_text.contains("<blockquote expandable>"), "{msg_text}");
+    assert!(
+        msg_text.contains("<i>/summary · /settings</i>"),
+        "{msg_text}"
+    );
+
+    let after_ok: (Option<NaiveDate>, Option<chrono::DateTime<Utc>>) = sqlx::query_as(
+        "SELECT daily_summary_last_sent_date, daily_summary_last_cutoff_at FROM chats WHERE chat_id = $1",
+    )
+    .bind(ROLL_CHAT)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        after_ok,
+        (NaiveDate::from_ymd_opt(2027, 1, 2), Some(cutoff_jan2))
+    );
+
+    // 3. Quiet day (2027-01-03) with only 2 messages skips send AND advances cursor.
+    insert_msg(
+        30,
+        ALICE,
+        Utc.with_ymd_and_hms(2027, 1, 3, 10, 0, 0).unwrap(),
+    )
+    .await;
+    insert_msg(31, BOB, Utc.with_ymd_and_hms(2027, 1, 3, 10, 5, 0).unwrap()).await;
+    let cutoff_jan3 = Utc.with_ymd_and_hms(2027, 1, 3, 18, 55, 0).unwrap();
+    ctx.mock.take_requests();
+    let sent_quiet =
+        run_daily_summary_tick_for_chat(&ctx.bot, &ctx.state, cutoff_jan3, Some(ROLL_CHAT))
+            .await
+            .unwrap();
+    assert_eq!(sent_quiet, 0);
+    assert!(ctx.mock.requests("sendMessage").is_empty());
+    let after_quiet: (Option<NaiveDate>, Option<chrono::DateTime<Utc>>) = sqlx::query_as(
+        "SELECT daily_summary_last_sent_date, daily_summary_last_cutoff_at FROM chats WHERE chat_id = $1",
+    )
+    .bind(ROLL_CHAT)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        after_quiet,
+        (NaiveDate::from_ymd_opt(2027, 1, 3), Some(cutoff_jan3))
+    );
+
+    // 4. Next day (2027-01-04) counts strictly its own 5 messages, without leaking the 2 quiet ones.
+    for i in 0..5 {
+        insert_msg(
+            40 + i,
+            if i % 2 == 0 { ALICE } else { BOB },
+            Utc.with_ymd_and_hms(2027, 1, 4, 12, i as u32, 0).unwrap(),
+        )
+        .await;
+    }
+    let cutoff_jan4 = Utc.with_ymd_and_hms(2027, 1, 4, 18, 55, 0).unwrap();
+    ctx.mock.take_requests();
+    let sent_jan4 =
+        run_daily_summary_tick_for_chat(&ctx.bot, &ctx.state, cutoff_jan4, Some(ROLL_CHAT))
+            .await
+            .unwrap();
+    assert_eq!(sent_jan4, 1);
+    let jan4_text = only_request(&ctx.mock, "sendMessage").fields["text"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(jan4_text.contains("5 сообщений за сутки"), "{jan4_text}");
+}

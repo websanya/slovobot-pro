@@ -291,7 +291,8 @@ pub fn format_telegram_html_chunks_with_thresholds(
     };
 
     if let Some((header, body)) = headed {
-        let header_prefix_u16 = header.encode_utf16().count() + 1;
+        let header_prefix_u16 =
+            crate::features::ai_summary::estimate_telegram_utf16_len(&header) + 1;
         let chunk_budget = max_utf16.saturating_sub(EXPANDABLE_WRAPPER_UTF16 + header_prefix_u16);
         if chunk_budget >= 64 {
             return split_telegram_html(body, chunk_budget)
@@ -334,12 +335,222 @@ pub fn format_telegram_html_chunks_with_thresholds(
         .collect()
 }
 
-/// Split an HTML message into chunks whose UTF-16 length does not exceed `max_utf16`,
-/// preferring newline boundaries so inline HTML tags stay balanced.
+enum HtmlUnit<'a> {
+    Line(&'a str),
+    Blockquote {
+        open_tag: &'a str,
+        inner: &'a str,
+        full: &'a str,
+    },
+}
+
+fn find_blockquote_open_end(s: &str) -> Option<usize> {
+    let prefix = s.get(..11)?;
+    if !prefix.eq_ignore_ascii_case("<blockquote") {
+        return None;
+    }
+    let next = s.as_bytes().get(11)?;
+    if !matches!(next, b'>' | b' ' | b'\t' | b'\r' | b'\n') {
+        return None;
+    }
+    let close = s[11..].find('>')?;
+    Some(11 + close + 1)
+}
+
+fn find_matching_blockquote_close(s: &str, start: usize) -> Option<(usize, usize)> {
+    const CLOSE_TAG: &str = "</blockquote>";
+    let mut depth = 1usize;
+    let mut i = start;
+    while i < s.len() {
+        let rel_lt = s[i..].find('<')?;
+        let pos = i + rel_lt;
+        let rest = &s[pos..];
+        if let Some(open_end) = find_blockquote_open_end(rest) {
+            depth += 1;
+            i = pos + open_end;
+            continue;
+        }
+        if rest
+            .get(..CLOSE_TAG.len())
+            .is_some_and(|tag| tag.eq_ignore_ascii_case(CLOSE_TAG))
+        {
+            depth -= 1;
+            let close_end = pos + CLOSE_TAG.len();
+            if depth == 0 {
+                return Some((pos, close_end));
+            }
+            i = close_end;
+            continue;
+        }
+        i = pos + 1;
+    }
+    None
+}
+
+fn parse_html_units(html: &str) -> Vec<HtmlUnit<'_>> {
+    let mut units = Vec::new();
+    let mut pos = 0usize;
+    while pos <= html.len() {
+        let rest = &html[pos..];
+        if let Some(open_end) = find_blockquote_open_end(rest)
+            && let Some((close_start, close_end)) = find_matching_blockquote_close(rest, open_end)
+            && (close_end == rest.len() || rest.as_bytes()[close_end] == b'\n')
+        {
+            units.push(HtmlUnit::Blockquote {
+                open_tag: &rest[..open_end],
+                inner: &rest[open_end..close_start],
+                full: &rest[..close_end],
+            });
+            pos += close_end;
+            if pos == html.len() {
+                break;
+            }
+            // Consume the single newline separating this blockquote from the next unit.
+            pos += 1;
+            continue;
+        }
+
+        if let Some(nl) = rest.find('\n') {
+            units.push(HtmlUnit::Line(&rest[..nl]));
+            pos += nl + 1;
+        } else {
+            units.push(HtmlUnit::Line(rest));
+            break;
+        }
+    }
+    units
+}
+
+fn parse_inline_tag_token(tag: &str) -> Option<(bool, String)> {
+    let inner = tag.strip_prefix('<')?.strip_suffix('>')?.trim();
+    if inner.is_empty() || inner.ends_with('/') {
+        return None;
+    }
+    let (is_closing, rest) = match inner.strip_prefix('/') {
+        Some(r) => (true, r.trim()),
+        None => (false, inner),
+    };
+    let name: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .collect::<String>()
+        .to_ascii_lowercase();
+    if matches!(
+        name.as_str(),
+        "b" | "strong"
+            | "i"
+            | "em"
+            | "u"
+            | "ins"
+            | "s"
+            | "strike"
+            | "del"
+            | "code"
+            | "pre"
+            | "tg-spoiler"
+            | "span"
+            | "a"
+    ) {
+        Some((is_closing, name))
+    } else {
+        None
+    }
+}
+
+fn push_oversized_html_line(
+    line: &str,
+    max_utf16: usize,
+    chunks: &mut Vec<String>,
+    current: &mut String,
+    current_u16: &mut usize,
+) {
+    // Split on char boundaries while avoiding breaking inside `<...>` tags or `&...;` entities,
+    // balancing open inline elements across chunk boundaries and counting visible UTF-16 only.
+    let mut open_tags: Vec<(String, String)> = Vec::new();
+    let flush_with_reopen = |chunks: &mut Vec<String>,
+                             current: &mut String,
+                             current_u16: &mut usize,
+                             tags: &[(String, String)]| {
+        for (name, _) in tags.iter().rev() {
+            current.push_str("</");
+            current.push_str(name);
+            current.push('>');
+        }
+        chunks.push(std::mem::take(current));
+        *current_u16 = 0;
+        for (_, open_raw) in tags {
+            current.push_str(open_raw);
+        }
+    };
+
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '<' {
+            let mut tag = String::from("<");
+            for tag_ch in chars.by_ref() {
+                tag.push(tag_ch);
+                if tag_ch == '>' {
+                    break;
+                }
+            }
+            if let Some((is_closing, name)) = parse_inline_tag_token(&tag) {
+                if is_closing {
+                    if let Some(pos) = open_tags.iter().rposition(|(n, _)| n == &name) {
+                        open_tags.remove(pos);
+                    }
+                } else {
+                    open_tags.push((name, tag.clone()));
+                }
+            }
+            current.push_str(&tag);
+            continue;
+        }
+
+        if ch == '&' {
+            let mut entity = String::from("&");
+            let mut look = chars.clone();
+            let mut closed = false;
+            for (len, ech) in look.by_ref().enumerate() {
+                entity.push(ech);
+                if ech == ';' && len > 0 {
+                    closed = true;
+                    break;
+                }
+                if !(ech.is_ascii_alphanumeric() || ech == '#') || len >= 10 {
+                    break;
+                }
+            }
+            if closed {
+                let decoded_u16 = crate::features::ai_summary::estimate_telegram_utf16_len(&entity);
+                if *current_u16 + decoded_u16 > max_utf16 && !current.is_empty() {
+                    flush_with_reopen(chunks, current, current_u16, &open_tags);
+                }
+                current.push_str(&entity);
+                *current_u16 += decoded_u16;
+                chars = look;
+                continue;
+            }
+        }
+
+        let ch_u16 = ch.len_utf16();
+        if *current_u16 + ch_u16 > max_utf16 && !current.is_empty() {
+            flush_with_reopen(chunks, current, current_u16, &open_tags);
+        }
+        current.push(ch);
+        *current_u16 += ch_u16;
+    }
+}
+
+/// Split an HTML message into chunks whose visible entity-parsed UTF-16 length does not exceed
+/// `max_utf16`, preferring newline boundaries and keeping `<blockquote...>...</blockquote>`
+/// blocks atomic whenever they fit. If a single blockquote exceeds `max_utf16`, its inner lines
+/// are split while closing `</blockquote>` and reopening the same opening tag on each chunk.
 pub fn split_telegram_html(html: &str, max_utf16: usize) -> Vec<String> {
+    use crate::features::ai_summary::estimate_telegram_utf16_len;
+
     let max_utf16 = max_utf16.max(64);
-    // UTF-16 length is always <= UTF-8 byte length, so short messages skip scanning altogether.
-    if html.len() <= max_utf16 || html.encode_utf16().count() <= max_utf16 {
+    // Visible UTF-16 length is always <= UTF-8 byte length, so short messages skip scanning.
+    if html.len() <= max_utf16 || estimate_telegram_utf16_len(html) <= max_utf16 {
         return vec![html.to_owned()];
     }
 
@@ -347,44 +558,70 @@ pub fn split_telegram_html(html: &str, max_utf16: usize) -> Vec<String> {
     let mut current = String::new();
     let mut current_u16 = 0usize;
 
-    for line in html.split('\n') {
-        let line_u16 = line.encode_utf16().count();
-        let sep_u16 = usize::from(!current.is_empty());
+    for unit in parse_html_units(html) {
+        match unit {
+            HtmlUnit::Line(line) => {
+                let line_u16 = estimate_telegram_utf16_len(line);
+                let sep_u16 = usize::from(!current.is_empty());
 
-        if current_u16 + sep_u16 + line_u16 <= max_utf16 {
-            if !current.is_empty() {
-                current.push('\n');
-                current_u16 += 1;
-            }
-            current.push_str(line);
-            current_u16 += line_u16;
-            continue;
-        }
-
-        if !current.is_empty() {
-            chunks.push(std::mem::take(&mut current));
-            current_u16 = 0;
-        }
-
-        if line_u16 <= max_utf16 {
-            current.push_str(line);
-            current_u16 = line_u16;
-        } else {
-            // Single oversized line: split on char boundaries while avoiding breaking inside `<...>` tags.
-            let mut in_tag = false;
-            for ch in line.chars() {
-                let ch_u16 = ch.len_utf16();
-                if ch == '<' {
-                    in_tag = true;
+                if current_u16 + sep_u16 + line_u16 <= max_utf16 {
+                    if !current.is_empty() {
+                        current.push('\n');
+                        current_u16 += 1;
+                    }
+                    current.push_str(line);
+                    current_u16 += line_u16;
+                    continue;
                 }
-                if !in_tag && current_u16 + ch_u16 > max_utf16 && !current.is_empty() {
+
+                if !current.is_empty() {
                     chunks.push(std::mem::take(&mut current));
                     current_u16 = 0;
                 }
-                current.push(ch);
-                current_u16 += ch_u16;
-                if ch == '>' {
-                    in_tag = false;
+
+                if line_u16 <= max_utf16 {
+                    current.push_str(line);
+                    current_u16 = line_u16;
+                } else {
+                    push_oversized_html_line(
+                        line,
+                        max_utf16,
+                        &mut chunks,
+                        &mut current,
+                        &mut current_u16,
+                    );
+                }
+            }
+            HtmlUnit::Blockquote {
+                open_tag,
+                inner,
+                full,
+            } => {
+                let block_u16 = estimate_telegram_utf16_len(full);
+                let sep_u16 = usize::from(!current.is_empty());
+
+                if current_u16 + sep_u16 + block_u16 <= max_utf16 {
+                    if !current.is_empty() {
+                        current.push('\n');
+                        current_u16 += 1;
+                    }
+                    current.push_str(full);
+                    current_u16 += block_u16;
+                    continue;
+                }
+
+                if !current.is_empty() {
+                    chunks.push(std::mem::take(&mut current));
+                    current_u16 = 0;
+                }
+
+                if block_u16 <= max_utf16 {
+                    current.push_str(full);
+                    current_u16 = block_u16;
+                } else {
+                    for part in split_telegram_html(inner, max_utf16) {
+                        chunks.push(format!("{open_tag}{part}</blockquote>"));
+                    }
                 }
             }
         }

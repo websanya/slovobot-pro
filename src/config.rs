@@ -528,9 +528,28 @@ pub struct SummaryConfig {
 }
 
 /// Minimum transcript size (chars) required, with `busy_min_messages`, to use `busy_model`.
-pub const BUSY_MIN_TRANSCRIPT_CHARS: usize = 18_000;
+pub const BUSY_MIN_TRANSCRIPT_CHARS: usize = 60_000;
 
 impl SummaryConfig {
+    /// Resolves adaptive Stage 1 effort from message count and transcript size.
+    pub fn resolve_auto_effort(considered: usize, transcript_chars: usize) -> &'static str {
+        if transcript_chars == usize::MAX {
+            if considered <= 45 {
+                "low"
+            } else if considered <= 350 {
+                "medium"
+            } else {
+                "high"
+            }
+        } else if considered <= 45 && transcript_chars < 6_000 {
+            "low"
+        } else if considered <= 350 && transcript_chars <= 40_000 {
+            "medium"
+        } else {
+            "high"
+        }
+    }
+
     /// Message-count-only selection, kept for callers without a transcript.
     pub fn select_stage1_model_and_effort(&self, message_count: usize) -> (&str, &str) {
         self.select_stage1_model_and_effort_for_transcript(message_count, usize::MAX)
@@ -538,6 +557,7 @@ impl SummaryConfig {
 
     /// Picks the Stage 1 `(model, effort)` pair. The busy pair needs both enough messages
     /// and a large enough transcript. An unset `busy_effort` means `medium`.
+    /// When `effort` or `busy_effort` is `"auto"`, resolves tier via [`Self::resolve_auto_effort`].
     pub fn select_stage1_model_and_effort_for_transcript(
         &self,
         message_count: usize,
@@ -552,7 +572,19 @@ impl SummaryConfig {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("medium");
+            if effort.eq_ignore_ascii_case("auto") {
+                return (
+                    model,
+                    Self::resolve_auto_effort(message_count, transcript_chars),
+                );
+            }
             return (model, effort);
+        }
+        if self.effort.trim().eq_ignore_ascii_case("auto") {
+            return (
+                self.model.as_str(),
+                Self::resolve_auto_effort(message_count, transcript_chars),
+            );
         }
         (self.model.as_str(), self.effort.as_str())
     }
@@ -605,21 +637,64 @@ impl SummaryConfig {
             .map(|tokens| tokens.clamp(512, 65_536))
     }
 
+    /// True when the selected Stage 1 route is configured with `"auto"` effort.
+    pub fn is_selected_route_auto(&self, message_count: usize, transcript_chars: usize) -> bool {
+        if self.is_stage1_busy(message_count, transcript_chars)
+            && self.active_busy_model().is_some()
+        {
+            return self
+                .busy_effort
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| s.eq_ignore_ascii_case("auto"));
+        }
+        self.effort.trim().eq_ignore_ascii_case("auto")
+    }
+
     /// Picks the Stage 1 `max_output_tokens`: explicit config override when set,
-    /// else the historical effort-based defaults.
+    /// right-sized adaptive caps when the selected route uses `"auto"`, else historical defaults.
+    pub fn select_stage1_max_output_tokens_for_route(
+        &self,
+        message_count: usize,
+        effective_effort: &str,
+        route_is_auto: bool,
+    ) -> u32 {
+        self.explicit_stage1_max_output_tokens(message_count)
+            .unwrap_or_else(
+                || match effective_effort.trim().to_ascii_lowercase().as_str() {
+                    "high" | "xhigh" | "max" => {
+                        if route_is_auto {
+                            20_480
+                        } else {
+                            24_576
+                        }
+                    }
+                    "medium" => {
+                        if route_is_auto {
+                            12_288
+                        } else {
+                            16_384
+                        }
+                    }
+                    _ => {
+                        if route_is_auto {
+                            4_096
+                        } else {
+                            8_192
+                        }
+                    }
+                },
+            )
+    }
+
+    /// Picks the Stage 1 `max_output_tokens` using primary `self.effort` auto detection.
     pub fn select_stage1_max_output_tokens(
         &self,
         message_count: usize,
         effective_effort: &str,
     ) -> u32 {
-        self.explicit_stage1_max_output_tokens(message_count)
-            .unwrap_or_else(
-                || match effective_effort.trim().to_ascii_lowercase().as_str() {
-                    "high" | "xhigh" | "max" => 24_576,
-                    "medium" => 16_384,
-                    _ => 8_192,
-                },
-            )
+        let is_auto = self.effort.trim().eq_ignore_ascii_case("auto");
+        self.select_stage1_max_output_tokens_for_route(message_count, effective_effort, is_auto)
     }
 
     /// Picks the fallback (Stage 2) `max_output_tokens`, clamped to 512..=65_536.
@@ -650,7 +725,7 @@ const fn default_summary_min_messages() -> usize {
     15
 }
 const fn default_summary_busy_min_messages() -> usize {
-    200
+    500
 }
 const fn default_summary_timeout_secs() -> u64 {
     180
@@ -1470,6 +1545,13 @@ impl AppConfig {
             (1..=100_000).contains(&self.summary.busy_min_messages),
             "summary.busy_min_messages must be in 1..=100000"
         );
+        anyhow::ensure!(
+            matches!(
+                self.summary.effort.trim().to_ascii_lowercase().as_str(),
+                "auto" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
+            ),
+            "summary.effort must be one of: auto, none, minimal, low, medium, high, xhigh, max"
+        );
         if let Some(busy_effort) = self
             .summary
             .busy_effort
@@ -1480,9 +1562,9 @@ impl AppConfig {
             anyhow::ensure!(
                 matches!(
                     busy_effort.to_ascii_lowercase().as_str(),
-                    "none" | "minimal" | "low" | "medium" | "high" | "xhigh"
+                    "auto" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"
                 ),
-                "summary.busy_effort must be one of: none, minimal, low, medium, high, xhigh"
+                "summary.busy_effort must be one of: auto, none, minimal, low, medium, high, xhigh, max"
             );
         }
         if let Some(summary_url) = summary_base_url {
@@ -2174,18 +2256,85 @@ mod tests {
             model: "primary".to_owned(),
             effort: "high".to_owned(),
             busy_model: Some("gemini-4-neon".to_owned()),
-            busy_min_messages: 200,
+            busy_min_messages: 500,
             busy_effort: None,
             timeout_secs: 90,
             ..SummaryConfig::default()
         };
         let pick = |m, ch| c.select_stage1_model_and_effort_for_transcript(m, ch);
-        assert_eq!(pick(200, 18_000), ("gemini-4-neon", "medium"));
-        assert_eq!(pick(200, 17_999), ("primary", "high"));
-        assert_eq!(pick(199, 50_000), ("primary", "high"));
+        assert_eq!(pick(500, 60_000), ("gemini-4-neon", "medium"));
+        assert_eq!(pick(500, 59_999), ("primary", "high"));
+        assert_eq!(pick(499, 80_000), ("primary", "high"));
+        assert_eq!(
+            c.select_stage1_model_and_effort(500),
+            ("gemini-4-neon", "medium")
+        );
+    }
+
+    #[test]
+    fn auto_effort_tiers_by_messages_and_transcript_size() {
+        let c = SummaryConfig {
+            model: "gemini-4-helium".to_owned(),
+            effort: "auto".to_owned(),
+            ..SummaryConfig::default()
+        };
+        assert_eq!(
+            c.select_stage1_model_and_effort_for_transcript(30, 4_000),
+            ("gemini-4-helium", "low")
+        );
+        assert_eq!(
+            c.select_stage1_model_and_effort_for_transcript(30, 7_000),
+            ("gemini-4-helium", "medium")
+        );
+        assert_eq!(
+            c.select_stage1_model_and_effort_for_transcript(250, 35_000),
+            ("gemini-4-helium", "medium")
+        );
+        assert_eq!(
+            c.select_stage1_model_and_effort_for_transcript(250, 45_000),
+            ("gemini-4-helium", "high")
+        );
+        assert_eq!(
+            c.select_stage1_model_and_effort_for_transcript(380, 20_000),
+            ("gemini-4-helium", "high")
+        );
+        assert_eq!(
+            c.select_stage1_model_and_effort(45),
+            ("gemini-4-helium", "low")
+        );
         assert_eq!(
             c.select_stage1_model_and_effort(200),
-            ("gemini-4-neon", "medium")
+            ("gemini-4-helium", "medium")
+        );
+        assert_eq!(
+            c.select_stage1_model_and_effort(400),
+            ("gemini-4-helium", "high")
+        );
+        assert_eq!(c.select_stage1_max_output_tokens(0, "low"), 4_096);
+        assert_eq!(c.select_stage1_max_output_tokens(0, "medium"), 12_288);
+        assert_eq!(c.select_stage1_max_output_tokens(0, "high"), 20_480);
+
+        // Per-route auto flag: auto primary + explicit busy high gets historical 24_576.
+        let mut mixed = SummaryConfig {
+            model: "gemini-4-helium".to_owned(),
+            effort: "auto".to_owned(),
+            busy_model: Some("gemini-4-neon".to_owned()),
+            busy_min_messages: 500,
+            busy_effort: Some("high".to_owned()),
+            ..SummaryConfig::default()
+        };
+        assert!(!mixed.is_selected_route_auto(600, 70_000));
+        assert_eq!(
+            mixed.select_stage1_max_output_tokens_for_route(600, "high", false),
+            24_576
+        );
+        // Explicit primary + auto busy gets adaptive 20_480.
+        mixed.effort = "low".to_owned();
+        mixed.busy_effort = Some("auto".to_owned());
+        assert!(mixed.is_selected_route_auto(600, 70_000));
+        assert_eq!(
+            mixed.select_stage1_max_output_tokens_for_route(600, "high", true),
+            20_480
         );
     }
 

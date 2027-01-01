@@ -196,12 +196,76 @@ fn multi_chunk_collapsible_messages_keep_balanced_tags_within_utf16_limit() {
     assert!(chunks[0].starts_with("<b>Топ-20 слов чата</b>\n<blockquote expandable>"));
     for (idx, chunk) in chunks.iter().enumerate() {
         assert!(
-            chunk.encode_utf16().count() <= 500,
-            "chunk {idx} exceeded UTF-16 limit"
+            crate::features::ai_summary::estimate_telegram_utf16_len(chunk) <= 500,
+            "chunk {idx} exceeded visible UTF-16 limit"
         );
         assert_eq!(chunk.matches("<blockquote expandable>").count(), 1);
         assert_eq!(chunk.matches("</blockquote>").count(), 1);
         assert!(chunk.ends_with("</blockquote>"));
+    }
+}
+
+#[test]
+fn split_telegram_html_measures_visible_utf16_and_keeps_blockquotes_atomic() {
+    use crate::features::ai_summary::estimate_telegram_utf16_len;
+
+    // 1. Raw HTML exceeds 4096 because of long supergroup links, while visible UTF-16 stays under 4096.
+    let mut rich = String::from("<b>Итоги за 02.01.2027</b>\n\n");
+    for i in 1..=12 {
+        rich.push_str(&format!(
+            "<b><a href=\"https://t.me/c/1987654321/{}\">Тема номер {i} с длинным названием для проверки</a></b>\n{}\n\n",
+            48200 + i,
+            "Подробный спокойный пересказ обсуждения без лишних тегов. ".repeat(4)
+        ));
+    }
+    rich.push_str("📊 <b>240 сообщений за сутки</b>\n<blockquote expandable>🥇 Аня (82) · 🥈 Боб (54)\n🧼 Чистый день · ни одного мата в чате</blockquote>");
+    assert!(rich.encode_utf16().count() > MAX_TELEGRAM_HTML_UTF16);
+    assert!(estimate_telegram_utf16_len(&rich) <= MAX_TELEGRAM_HTML_UTF16);
+    let single = split_telegram_html(&rich, MAX_TELEGRAM_HTML_UTF16);
+    assert_eq!(single.len(), 1);
+    assert_eq!(single[0], rich);
+
+    // 2. When visible UTF-16 overflows at `<blockquote expandable>`, the entire block moves intact to chunk 2.
+    let lead = "а".repeat(80);
+    let bq = "<blockquote expandable>строка 1\nстрока 2\nстрока 3\nстрока 4</blockquote>";
+    let combined = format!("{lead}\n{bq}");
+    let chunks = split_telegram_html(&combined, 100);
+    assert_eq!(chunks.len(), 2);
+    assert_eq!(chunks[0], lead);
+    assert_eq!(chunks[1], bq);
+
+    // 3. Single oversized `<blockquote expandable>` closes and reopens on each chunk.
+    let inner = (1..=10)
+        .map(|i| format!("Строка статистики номер {i} с деталями"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let huge_bq = format!("<blockquote expandable>{inner}</blockquote>");
+    let bq_chunks = split_telegram_html(&huge_bq, 120);
+    assert!(bq_chunks.len() >= 3);
+    for (idx, chunk) in bq_chunks.iter().enumerate() {
+        assert!(estimate_telegram_utf16_len(chunk) <= 120, "chunk {idx}");
+        assert_eq!(chunk.matches("<blockquote expandable>").count(), 1);
+        assert_eq!(chunk.matches("</blockquote>").count(), 1);
+        assert!(chunk.starts_with("<blockquote expandable>"));
+        assert!(chunk.ends_with("</blockquote>"));
+    }
+
+    // 4. Oversized single-line nested `<a href="..."><b>...</b></a>` keeps balanced tags per chunk.
+    let single_line = format!(
+        "<a href=\"https://example.com/item\"><b>{}</b></a>",
+        "текст ".repeat(40)
+    );
+    let inline_chunks = split_telegram_html(&single_line, 80);
+    assert!(inline_chunks.len() >= 3);
+    for (idx, chunk) in inline_chunks.iter().enumerate() {
+        assert!(
+            estimate_telegram_utf16_len(chunk) <= 80,
+            "inline chunk {idx}"
+        );
+        assert_eq!(chunk.matches("<a href=").count(), 1, "chunk {idx}: {chunk}");
+        assert_eq!(chunk.matches("</a>").count(), 1, "chunk {idx}: {chunk}");
+        assert_eq!(chunk.matches("<b>").count(), 1, "chunk {idx}: {chunk}");
+        assert_eq!(chunk.matches("</b>").count(), 1, "chunk {idx}: {chunk}");
     }
 }
 

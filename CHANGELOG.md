@@ -2,6 +2,32 @@
 
 Изменения разложены по версиям. Формат опирается на [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), номера версий следуют [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [1.17.3] - 2027-01-02
+
+### Для пользователей
+
+- Вечерняя сводка теперь охватывает полные сутки с 21:55 прошлого дня до 21:55 текущего, поэтому поздние вечерние обсуждения больше не теряются.
+- Ремарки Словобота отделены от текста темы новой строкой с отметкой «👀 Словобот · », а цитата дня идет без рамки, как отдельная короткая тема со ссылкой на автора.
+- Статистика за сутки, топ авторов, репутация, игры дня, стикерпак и достижения свернуты в один раскрывающийся блок под сводкой.
+- Подбор цитат избегает повтора уже пересказанных тем, а из текста пропадают служебные номера сообщений и пустые рубрики вроде «Прочее».
+
+### For users
+
+- Evening summaries now cover a full 24-hour rolling window from 21:55 the previous day to 21:55 today, so late-night threads are no longer dropped.
+- Slovobot remarks sit on their own line prefixed with "👀 Словобот · ", and Quote of the Day renders without a blockquote box as a clean entry linked to the author.
+- Daily stats, top authors, reputation, daily games, sticker pack updates, and achievements are collapsed into a single expandable block below the summary.
+- Quote selection avoids duplicating text already covered in the topics, and internal transcript IDs and catch-all headings are filtered out.
+
+### Технические изменения
+
+- В [#92](https://github.com/websanya/slovobot-pro/pull/92) добавлена аддитивная expand-миграция `0041_summary_rolling_window.sql` (`SET LOCAL lock_timeout = '5s'`) с nullable-колонкой `public.chats.daily_summary_last_cutoff_at`. Откат бинарного образа к v1.17.2, v1.17.1 или v1.17.0 совместим (`ignore_missing = true`).
+- `run_daily_summary_tick_for_chat` и `prepare_daily_summary` используют скользящее окно `[prev_cutoff, cutoff_21_55)` с ограничением догонки 48 часами. При первом запуске окно равно 24 часам. Тихий пропуск оставляет курсор на `cutoff_21_55`, транзиентный сбой откатывает и дату, и курсор к прошлым значениям. Прогресс в `/summary` (`stats_app.rs`) использует тот же курсор.
+- `split_telegram_html` считает видимую длину UTF-16 через `estimate_telegram_utf16_len` вместо сырой длины HTML и держит блоки `<blockquote...>...</blockquote>` целыми. Если один блок больше лимита, он режется построчно с закрытием и повторным открытием того же тега.
+- В `config.rs` добавлен режим `SUMMARY_EFFORT=auto` (тиры `low` при `<= 45` и `< 6 000` символов, `medium` при `<= 350` и `<= 40 000`, иначе `high`; лимиты вывода `4 096 / 12 288 / 20 480`). Порог `BUSY_MIN_TRANSCRIPT_CHARS` поднят до `60_000`, дефолт `busy_min_messages` до `500`. Преждевременный выбор `busy_model` убран из `schedulers.rs`, маршрутизация и бюджет по моделям выполняются после сборки транскрипта.
+- В `src/features/ai_summary.rs` `daily_summary_instructions()` стал статичным префиксом (флаг ремарок уходит строкой `ПАРАМЕТРЫ ЗАПУСКА` после тега лога). В `prepare_transcript_v2_for_date` добавлены компактные ответы `>#id`, усечение неотвеченных пересылок до 180 символов, пропуск пустых реакционных медиа, разделители дней для окна через полночь и карта `[Заметные ветки]`.
+- JSON-схема ставит массив `quotes` перед `topics` (с обратной совместимостью с `quote`). Постобработка вырезает утекшие `#id` (не трогая литеральные `PR #91`), нормализует тире с сохранением дефисов в словах и диапазонах, отбрасывает мусорные заголовки, снимает эхо префикса в ремарках и отбирает первую цитату без перекрытия с текстом тем.
+- В `snapshot_origin_for` для `provider == "local"` теперь записывается `"template"` вместо `"llm"`.
+
 ## [1.17.2] - 2027-01-02
 
 ### Для пользователей

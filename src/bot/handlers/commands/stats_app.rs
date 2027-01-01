@@ -874,6 +874,7 @@ async fn load_summary_chat_context(
             SELECT
                 COALESCE(c.daily_summary_enabled, TRUE) AS enabled,
                 c.daily_summary_last_sent_date AS last_sent_date,
+                c.daily_summary_last_cutoff_at AS last_cutoff_at,
                 COALESCE(c.module_stats, TRUE) AS module_stats,
                 COALESCE(vt.name, 'Europe/Moscow') AS tz_name
             FROM (SELECT 1) AS _one
@@ -882,7 +883,11 @@ async fn load_summary_chat_context(
             LEFT JOIN valid_tz vt ON vt.name = dgs.timezone
         ),
         localized AS (
-            SELECT s.*, ($2::timestamptz AT TIME ZONE s.tz_name) AS local_ts
+            SELECT
+                s.*,
+                ($2::timestamptz AT TIME ZONE s.tz_name) AS local_ts,
+                ((($2::timestamptz AT TIME ZONE s.tz_name)::date::timestamp + INTERVAL '21 hours 55 minutes')
+                    AT TIME ZONE s.tz_name) AS today_cutoff_utc
             FROM settings s
         )
         SELECT
@@ -893,8 +898,14 @@ async fn load_summary_chat_context(
             local_ts::date AS local_date,
             EXTRACT(HOUR FROM local_ts)::int4 AS local_hour,
             EXTRACT(MINUTE FROM local_ts)::int4 AS local_minute,
-            (date_trunc('day', local_ts) AT TIME ZONE tz_name) AS day_start_utc,
-            ((date_trunc('day', local_ts) + INTERVAL '1 day') AT TIME ZONE tz_name) AS day_end_utc
+            CASE
+                WHEN last_cutoff_at IS NOT NULL
+                     AND last_cutoff_at < today_cutoff_utc
+                     AND (last_sent_date IS NULL OR last_sent_date <= (last_cutoff_at AT TIME ZONE tz_name)::date)
+                    THEN GREATEST(last_cutoff_at, today_cutoff_utc - INTERVAL '48 hours')
+                ELSE today_cutoff_utc - INTERVAL '24 hours'
+            END AS day_start_utc,
+            LEAST($2::timestamptz + INTERVAL '1 millisecond', today_cutoff_utc) AS day_end_utc
         FROM localized
         "#,
     )
@@ -968,7 +979,7 @@ fn summary_availability_line(ctx: &SummaryChatContext, daily_msgs: i64) -> Strin
         );
     }
     if ctx.last_sent_date == Some(ctx.local_date) && local_mins < SUMMARY_GENERATION_END_MINUTES {
-        "Сводка за сегодня уже собирается и появится через 1–2 минуты.".to_owned()
+        "Сводка за сегодня уже собирается и появится через 1-2 минуты.".to_owned()
     } else {
         format!(
             "Сводка за сегодня еще не вышла. Если генерация не завершится в ближайшие минуты, следующий выпуск будет завтра после <b>21:55</b> ({tz_label})."
