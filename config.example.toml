@@ -118,10 +118,11 @@ api_key = ""
 # openai_oauth_file = "/run/secrets-rw/openai/auth.json"
 # openai_proxy = "socks5h://127.0.0.1:1080"
 model = "gemini-4-helium"
+# "auto" selects low/medium/high by message count and transcript length
 effort = "low"
-# Optional stronger Stage 1 model for busy chats (daily messages >= busy_min_messages)
+# Optional stronger Stage 1 model for busy chats (daily messages >= busy_min_messages and transcript >= 60000 chars)
 # busy_model = "gemini-4-neon"
-busy_min_messages = 200
+busy_min_messages = 500
 # busy_effort = "high"
 # Stage 1 max output tokens override, clamped to 512..=65536 (env: SUMMARY_MAX_OUTPUT_TOKENS)
 # max_output_tokens = 24576

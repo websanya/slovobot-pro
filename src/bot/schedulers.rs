@@ -1073,8 +1073,7 @@ pub async fn run_weekly_mat_quiz_tick(
 struct DueDailySummaryCandidate {
     chat_id: i64,
     local_date: NaiveDate,
-    day_start_utc: DateTime<Utc>,
-    day_end_utc: DateTime<Utc>,
+    cutoff_utc: DateTime<Utc>,
     tz_offset_secs: i32,
 }
 
@@ -1130,11 +1129,77 @@ impl SummaryBatchBreaker {
     }
 }
 
-fn snapshot_origin_for(status: &str) -> &'static str {
+fn snapshot_origin_for(status: &str, provider: &str) -> &'static str {
+    if provider == "local" {
+        return "template";
+    }
     match status {
         "ok" => "llm",
         "fallback_zai" => "fallback",
         _ => "template",
+    }
+}
+
+#[cfg(feature = "stats")]
+fn format_daily_profanity_highlight(
+    hl: &crate::db::profanity::DailyProfanityHighlight,
+) -> Option<String> {
+    if let Some((top_name, swears, pct)) = &hl.top_swearer {
+        let pct_ru = format!("{pct:.1}").replace('.', ",");
+        let top_clean = top_name.replace('@', "＠");
+        let safe_top = escape_html(&top_clean);
+        let clean_part = hl
+            .cleanest
+            .as_ref()
+            .map(|(n, _)| {
+                let clean = n.replace('@', "＠");
+                format!(" · 😇 Святой дня · <b>{}</b>", escape_html(&clean))
+            })
+            .unwrap_or_default();
+        let mat_word = crate::db::profanity::plural_mat(*swears);
+        Some(format!(
+            "🤬 Сапожник дня · <b>{safe_top}</b> ({swears} {mat_word}, {pct_ru}%){clean_part}"
+        ))
+    } else if hl.total_swears == 0 {
+        Some("🧼 Чистый день · ни одного мата в чате".to_owned())
+    } else {
+        None
+    }
+}
+
+fn is_stage1_all_budget_blocked(
+    summary_cfg: &crate::config::SummaryConfig,
+    ai_cost: &crate::db::llm_cost::LlmCostTracker,
+    utc_today: NaiveDate,
+) -> bool {
+    let provider_for = |m: &str| {
+        summary_cfg
+            .base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .filter(|_| !summary_cfg.api_key.trim().is_empty())
+            .map(|u| crate::features::ai_summary::infer_summary_provider(u, m))
+            .unwrap_or("openai")
+    };
+    let primary_blocked = ai_cost.is_budget_exceeded_for(
+        utc_today,
+        provider_for(summary_cfg.model.as_str()),
+        summary_cfg.model.as_str(),
+    );
+    if !primary_blocked {
+        return false;
+    }
+    match summary_cfg
+        .busy_model
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(busy_model) => {
+            ai_cost.is_budget_exceeded_for(utc_today, provider_for(busy_model), busy_model)
+        }
+        None => true,
     }
 }
 
@@ -1186,6 +1251,8 @@ struct ClaimedDailySummaryChat {
     module_fun: bool,
     module_miniapp: bool,
     daily_summary_remarks_enabled: bool,
+    prev_sent_date: Option<NaiveDate>,
+    prev_cutoff_at: Option<DateTime<Utc>>,
 }
 
 async fn run_openai_oauth_health_tick(bot: &AppBot, state: &AppState, relogin_alerted: &mut bool) {
@@ -1233,37 +1300,40 @@ pub async fn run_daily_summary_tick_for_chat(
             SELECT
                 c.chat_id,
                 c.daily_summary_last_sent_date,
-                ($1::timestamptz AT TIME ZONE COALESCE(vt.name, 'Europe/Moscow')) AS local_ts,
-                ((($1::timestamptz AT TIME ZONE COALESCE(vt.name, 'Europe/Moscow'))::date)::timestamp
-                    AT TIME ZONE COALESCE(vt.name, 'Europe/Moscow')) AS day_start_utc,
-                ((((($1::timestamptz AT TIME ZONE COALESCE(vt.name, 'Europe/Moscow'))::date) + 1)::timestamp)
-                    AT TIME ZONE COALESCE(vt.name, 'Europe/Moscow')) AS day_end_utc
+                COALESCE(vt.name, 'Europe/Moscow') AS tz_name,
+                ($1::timestamptz AT TIME ZONE COALESCE(vt.name, 'Europe/Moscow')) AS local_ts
             FROM chats c
             LEFT JOIN daily_game_settings dgs ON dgs.chat_id = c.chat_id
             LEFT JOIN valid_tz vt ON vt.name = dgs.timezone
             WHERE c.chat_id < 0
               AND c.daily_summary_enabled = TRUE
               AND c.bot_status NOT IN ('left', 'kicked')
+        ),
+        cutoffs AS (
+            SELECT
+                l.*,
+                (((l.local_ts::date)::timestamp + INTERVAL '21 hours 55 minutes')
+                    AT TIME ZONE l.tz_name) AS cutoff_utc
+            FROM localized l
         )
         SELECT
-            l.chat_id,
-            l.local_ts::date AS local_date,
-            l.day_start_utc,
-            l.day_end_utc,
-            EXTRACT(EPOCH FROM (l.local_ts - ($1::timestamptz AT TIME ZONE 'UTC')))::INT AS tz_offset_secs
-        FROM localized l
+            c.chat_id,
+            c.local_ts::date AS local_date,
+            c.cutoff_utc,
+            EXTRACT(EPOCH FROM ((c.cutoff_utc AT TIME ZONE c.tz_name) - (c.cutoff_utc AT TIME ZONE 'UTC')))::INT AS tz_offset_secs
+        FROM cutoffs c
         WHERE (
-                EXTRACT(HOUR FROM l.local_ts)::INT > 21
+                EXTRACT(HOUR FROM c.local_ts)::INT > 21
                 OR (
-                    EXTRACT(HOUR FROM l.local_ts)::INT = 21
-                    AND EXTRACT(MINUTE FROM l.local_ts)::INT >= 55
+                    EXTRACT(HOUR FROM c.local_ts)::INT = 21
+                    AND EXTRACT(MINUTE FROM c.local_ts)::INT >= 55
                 )
               )
           AND (
-                l.daily_summary_last_sent_date IS NULL
-                OR l.daily_summary_last_sent_date < l.local_ts::date
+                c.daily_summary_last_sent_date IS NULL
+                OR c.daily_summary_last_sent_date < c.local_ts::date
               )
-        ORDER BY l.chat_id
+        ORDER BY c.chat_id
         LIMIT $2
         "#,
     )
@@ -1339,31 +1409,42 @@ async fn prepare_daily_summary(
     }
     let mut snapshot_origin: &'static str = "template";
     let mut llm_called = false;
-    // Атомарно бронируем дату саммари и читаем актуальные флаги модулей + home_thread_id + archive_texts.
+    // Атомарно бронируем дату и курсор окна 21:55 -> 21:55, сохраняя прошлые значения для отката.
     let claimed = match sqlx::query_as::<_, ClaimedDailySummaryChat>(
         r#"
-            UPDATE chats
-            SET daily_summary_last_sent_date = $2
-            WHERE chat_id = $1
-              AND daily_summary_enabled = TRUE
-              AND bot_status NOT IN ('left', 'kicked')
-              AND (daily_summary_last_sent_date IS NULL OR daily_summary_last_sent_date < $2)
+            WITH prev AS (
+                SELECT chat_id, daily_summary_last_sent_date, daily_summary_last_cutoff_at
+                FROM chats
+                WHERE chat_id = $1
+                  AND daily_summary_enabled = TRUE
+                  AND bot_status NOT IN ('left', 'kicked')
+                  AND (daily_summary_last_sent_date IS NULL OR daily_summary_last_sent_date < $2)
+                FOR UPDATE
+            )
+            UPDATE chats AS c
+            SET daily_summary_last_sent_date = $2,
+                daily_summary_last_cutoff_at = $3
+            FROM prev
+            WHERE c.chat_id = prev.chat_id
             RETURNING
-                COALESCE(NULLIF(title, ''), 'Этот чат') AS title,
-                home_thread_id,
-                archive_texts,
-                module_stats,
-                module_reputation,
-                module_quotes,
-                module_daily,
-                module_challenges,
-                module_fun,
-                module_miniapp,
-                daily_summary_remarks_enabled
+                COALESCE(NULLIF(c.title, ''), 'Этот чат') AS title,
+                c.home_thread_id,
+                c.archive_texts,
+                c.module_stats,
+                c.module_reputation,
+                c.module_quotes,
+                c.module_daily,
+                c.module_challenges,
+                c.module_fun,
+                c.module_miniapp,
+                c.daily_summary_remarks_enabled,
+                prev.daily_summary_last_sent_date AS prev_sent_date,
+                prev.daily_summary_last_cutoff_at AS prev_cutoff_at
             "#,
     )
     .bind(cand.chat_id)
     .bind(cand.local_date)
+    .bind(cand.cutoff_utc)
     .fetch_optional(state.db.pool())
     .await
     {
@@ -1375,11 +1456,30 @@ async fn prepare_daily_summary(
     };
     let chat = claimed?;
 
+    let window_end_utc = cand.cutoff_utc;
+    let floor_48h = window_end_utc - chrono::Duration::hours(48);
+    let default_24h = window_end_utc - chrono::Duration::hours(24);
+    let window_start_utc = match chat.prev_cutoff_at {
+        Some(prev) if prev < window_end_utc => {
+            let prev_cutoff_local_date =
+                (prev + chrono::Duration::seconds(i64::from(cand.tz_offset_secs))).date_naive();
+            if chat
+                .prev_sent_date
+                .is_some_and(|sent| sent > prev_cutoff_local_date)
+            {
+                default_24h
+            } else {
+                prev.max(floor_48h)
+            }
+        }
+        _ => default_24h,
+    };
+
     let daily_msgs = match count_report_messages(
         state.db.pool(),
         cand.chat_id,
-        cand.day_start_utc,
-        cand.day_end_utc,
+        window_start_utc,
+        window_end_utc,
         chat.module_stats,
     )
     .await
@@ -1387,7 +1487,14 @@ async fn prepare_daily_summary(
         Ok(n) => n,
         Err(err) => {
             warn!(chat_id = cand.chat_id, error = %err, "failed counting daily messages");
-            release_daily_summary_claim(state.db.pool(), cand.chat_id, cand.local_date).await;
+            release_daily_summary_claim(
+                state.db.pool(),
+                cand.chat_id,
+                cand.local_date,
+                chat.prev_sent_date,
+                chat.prev_cutoff_at,
+            )
+            .await;
             return None;
         }
     };
@@ -1422,26 +1529,7 @@ async fn prepare_daily_summary(
                 )
                 .await
             {
-                if let Some((top_name, swears, pct)) = hl.top_swearer {
-                    let clean_part = hl
-                        .cleanest
-                        .map(|(n, _)| {
-                            format!(
-                                " · Святой дня: <b>{}</b>",
-                                crate::features::text::escape_html(&n)
-                            )
-                        })
-                        .unwrap_or_default();
-                    let mat_word = crate::db::profanity::plural_mat(swears);
-                    Some(format!(
-                        "🤬 Сапожник дня: <b>{}</b> ({swears} {mat_word}, {pct:.1}%){clean_part}",
-                        crate::features::text::escape_html(&top_name)
-                    ))
-                } else if hl.total_swears == 0 {
-                    Some("🧼 Чистый день: ни одного мата в чате!".to_owned())
-                } else {
-                    None
-                }
+                format_daily_profanity_highlight(&hl)
             } else {
                 None
             }
@@ -1478,24 +1566,8 @@ async fn prepare_daily_summary(
 
     let ai_section = if state.cfg.summary.enabled && chat.archive_texts {
         let utc_today = now.date_naive();
-        let (stage1_model, stage1_effort) = state
-            .cfg
-            .summary
-            .select_stage1_model_and_effort(daily_msgs.max(0) as usize);
-        let stage1_provider = state
-            .cfg
-            .summary
-            .base_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .filter(|_| !state.cfg.summary.api_key.trim().is_empty())
-            .map(|u| crate::features::ai_summary::infer_summary_provider(u, stage1_model))
-            .unwrap_or("openai");
         let stage1_budget_blocked =
-            state
-                .ai_cost
-                .is_budget_exceeded_for(utc_today, stage1_provider, stage1_model);
+            is_stage1_all_budget_blocked(&state.cfg.summary, &state.ai_cost, utc_today);
         let fallback_allowed_and_unblocked = state.cfg.summary.allow_fallback_provider
             && !state.cfg.llm.api_key.trim().is_empty()
             && !state.ai_cost.is_budget_exceeded_for(
@@ -1528,18 +1600,8 @@ async fn prepare_daily_summary(
             let fallback_http = &state.llm_http;
             #[cfg(not(feature = "fun"))]
             let fallback_http = &reqwest::Client::new();
-            // Respect billing-aware budget gating independently for Stage 1 and Stage 2 fallback.
+            // Pass full summary config so Stage 1 routes once after building the transcript.
             let mut effective_summary_cfg = state.cfg.summary.clone();
-            effective_summary_cfg.model = stage1_model.to_owned();
-            effective_summary_cfg.effort = stage1_effort.to_owned();
-            // Сворачиваем явный override в max_output_tokens до очистки busy-полей,
-            // чтобы он не потерялся при генерации.
-            effective_summary_cfg.max_output_tokens = state
-                .cfg
-                .summary
-                .explicit_stage1_max_output_tokens(daily_msgs.max(0) as usize);
-            effective_summary_cfg.busy_max_output_tokens = None;
-            effective_summary_cfg.busy_model = None;
             effective_summary_cfg.allow_fallback_provider = fallback_allowed_and_unblocked;
             let oauth_opt = if stage1_budget_blocked {
                 effective_summary_cfg.base_url = None;
@@ -1556,8 +1618,8 @@ async fn prepare_daily_summary(
                 &chat.title,
                 modules,
                 daily_msgs,
-                cand.day_start_utc,
-                cand.day_end_utc,
+                window_start_utc,
+                window_end_utc,
                 cand.local_date,
                 None,
                 profanity_highlight.as_deref(),
@@ -1578,8 +1640,8 @@ async fn prepare_daily_summary(
                     &state.cfg.llm,
                     cand.chat_id,
                     cand.local_date,
-                    cand.day_start_utc,
-                    cand.day_end_utc,
+                    window_start_utc,
+                    window_end_utc,
                     cand.tz_offset_secs,
                     Some(&state.ai_cost),
                     chat.daily_summary_remarks_enabled,
@@ -1591,9 +1653,11 @@ async fn prepare_daily_summary(
                 )
                 .await;
                 llm_called = !ai_res.attempts.is_empty();
-                snapshot_origin = snapshot_origin_for(ai_res.status);
+                snapshot_origin = snapshot_origin_for(ai_res.status, ai_res.provider);
                 if !skip_primary
                     && !stage1_budget_blocked
+                    && ai_res.error_class.as_deref() != Some("budget")
+                    && ai_res.status != "quota_exceeded"
                     && ai_res.messages_considered >= state.cfg.summary.min_messages as i32
                 {
                     let primary_ok = ai_res.status == "ok";
@@ -1664,8 +1728,8 @@ async fn prepare_daily_summary(
         &chat.title,
         modules,
         daily_msgs,
-        cand.day_start_utc,
-        cand.day_end_utc,
+        window_start_utc,
+        window_end_utc,
         cand.local_date,
         ai_section.as_deref(),
         profanity_highlight.as_deref(),
@@ -1677,7 +1741,14 @@ async fn prepare_daily_summary(
         Ok(None) => return None,
         Err(err) => {
             warn!(chat_id = cand.chat_id, error = %err, "failed building daily summary HTML");
-            release_daily_summary_claim(state.db.pool(), cand.chat_id, cand.local_date).await;
+            release_daily_summary_claim(
+                state.db.pool(),
+                cand.chat_id,
+                cand.local_date,
+                chat.prev_sent_date,
+                chat.prev_cutoff_at,
+            )
+            .await;
             return None;
         }
     };
@@ -1803,25 +1874,48 @@ async fn deliver_daily_summary(
                 ))
             );
             if !is_permanent_api_error {
-                release_daily_summary_claim(state.db.pool(), effective_chat_id, cand.local_date)
-                    .await;
+                release_daily_summary_claim(
+                    state.db.pool(),
+                    effective_chat_id,
+                    cand.local_date,
+                    chat.prev_sent_date,
+                    chat.prev_cutoff_at,
+                )
+                .await;
                 if migration_failed && effective_chat_id != cand.chat_id {
-                    release_daily_summary_claim(state.db.pool(), cand.chat_id, cand.local_date)
-                        .await;
+                    release_daily_summary_claim(
+                        state.db.pool(),
+                        cand.chat_id,
+                        cand.local_date,
+                        chat.prev_sent_date,
+                        chat.prev_cutoff_at,
+                    )
+                    .await;
                 }
             }
         }
     }
 }
 
-async fn release_daily_summary_claim(pool: &sqlx::PgPool, chat_id: i64, local_date: NaiveDate) {
-    let _ = sqlx::query(
-        "UPDATE chats SET daily_summary_last_sent_date = NULL WHERE chat_id = $1 AND daily_summary_last_sent_date = $2",
+async fn release_daily_summary_claim(
+    pool: &sqlx::PgPool,
+    chat_id: i64,
+    local_date: NaiveDate,
+    prev_sent_date: Option<NaiveDate>,
+    prev_cutoff_at: Option<DateTime<Utc>>,
+) {
+    if let Err(err) = sqlx::query(
+        "UPDATE chats SET daily_summary_last_sent_date = $3, daily_summary_last_cutoff_at = $4 WHERE chat_id = $1 AND daily_summary_last_sent_date = $2",
     )
     .bind(chat_id)
     .bind(local_date)
+    .bind(prev_sent_date)
+    .bind(prev_cutoff_at)
     .execute(pool)
-    .await;
+    .await
+    {
+        warn!(chat_id, %local_date, error = %err, "failed releasing daily summary claim");
+    }
 }
 
 /// Structured per-chat outcome returned by [`regenerate_daily_summaries_silent`].
@@ -1904,7 +1998,9 @@ fn compute_ai_section_utf16_budget(
 
 /// Silently regenerates daily summaries for `target_date` and upserts them into
 /// `chat_daily_summaries` without sending any Telegram messages or altering
-/// `chats.daily_summary_last_sent_date`.
+/// `chats.daily_summary_last_sent_date`. Historical backfill intentionally uses
+/// calendar-day bounds `[00:00, 24:00)` in the chat timezone rather than the
+/// live rolling `21:55 -> 21:55` cursor.
 #[allow(clippy::too_many_arguments)]
 pub async fn regenerate_daily_summaries_silent(
     pool: &sqlx::PgPool,
@@ -2075,26 +2171,7 @@ async fn regenerate_one_summary(
                     )
                     .await
                 {
-                    if let Some((top_name, swears, pct)) = hl.top_swearer {
-                        let clean_part = hl
-                            .cleanest
-                            .map(|(n, _)| {
-                                format!(
-                                    " · Святой дня: <b>{}</b>",
-                                    crate::features::text::escape_html(&n)
-                                )
-                            })
-                            .unwrap_or_default();
-                        let mat_word = crate::db::profanity::plural_mat(swears);
-                        Some(format!(
-                            "🤬 Сапожник дня: <b>{}</b> ({swears} {mat_word}, {pct:.1}%){clean_part}",
-                            crate::features::text::escape_html(&top_name)
-                        ))
-                    } else if hl.total_swears == 0 {
-                        Some("🧼 Чистый день: ни одного мата в чате!".to_owned())
-                    } else {
-                        None
-                    }
+                    format_daily_profanity_highlight(&hl)
                 } else {
                     None
                 }
@@ -2122,20 +2199,8 @@ async fn regenerate_one_summary(
 
         let ai_section = if cfg.summary.enabled && row.archive_texts {
             let utc_today = Utc::now().date_naive();
-            let (stage1_model, stage1_effort) = cfg
-                .summary
-                .select_stage1_model_and_effort(daily_msgs.max(0) as usize);
-            let stage1_provider = cfg
-                .summary
-                .base_url
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .filter(|_| !cfg.summary.api_key.trim().is_empty())
-                .map(|u| crate::features::ai_summary::infer_summary_provider(u, stage1_model))
-                .unwrap_or("openai");
             let stage1_budget_blocked =
-                ai_cost.is_budget_exceeded_for(utc_today, stage1_provider, stage1_model);
+                is_stage1_all_budget_blocked(&cfg.summary, ai_cost, utc_today);
             let fallback_allowed_and_unblocked = cfg.summary.allow_fallback_provider
                 && !cfg.llm.api_key.trim().is_empty()
                 && !ai_cost.is_budget_exceeded_for(
@@ -2176,14 +2241,6 @@ async fn regenerate_one_summary(
                     }
                     Some(budget) => {
                         let mut effective_summary_cfg = cfg.summary.clone();
-                        effective_summary_cfg.model = stage1_model.to_owned();
-                        effective_summary_cfg.effort = stage1_effort.to_owned();
-                        // Сворачиваем явный override в max_output_tokens до очистки busy-полей.
-                        effective_summary_cfg.max_output_tokens = cfg
-                            .summary
-                            .explicit_stage1_max_output_tokens(daily_msgs.max(0) as usize);
-                        effective_summary_cfg.busy_max_output_tokens = None;
-                        effective_summary_cfg.busy_model = None;
                         effective_summary_cfg.allow_fallback_provider =
                             fallback_allowed_and_unblocked;
                         let oauth_opt = if stage1_budget_blocked {
@@ -2217,6 +2274,8 @@ async fn regenerate_one_summary(
                         llm_called = !ai_res.attempts.is_empty();
                         if !skip_primary
                             && !stage1_budget_blocked
+                            && ai_res.error_class.as_deref() != Some("budget")
+                            && ai_res.status != "quota_exceeded"
                             && ai_res.messages_considered >= cfg.summary.min_messages as i32
                         {
                             breaker.record_primary_outcome(
@@ -2324,9 +2383,12 @@ async fn build_daily_summary_html(
     achievements_section: Option<&str>,
 ) -> AppResult<Option<String>> {
     let mut sections: Vec<String> = Vec::new();
+    let has_ai_section = ai_section.map(str::trim).is_some_and(|s| !s.is_empty());
     if let Some(ai_text) = ai_section.map(str::trim).filter(|s| !s.is_empty()) {
         sections.push(ai_text.to_owned());
     }
+
+    let mut detail_lines: Vec<String> = Vec::new();
 
     if modules.stats && cfg!(feature = "stats") {
         let top_members = sqlx::query_as::<_, NamedCount>(
@@ -2356,24 +2418,25 @@ async fn build_daily_summary_html(
         .fetch_all(pool)
         .await?;
 
-        let mut block = format!(
-            "📊 <b>Активность за день:</b> {} {}\n",
-            format_number(daily_msgs),
-            plural_ru(daily_msgs, "сообщение", "сообщения", "сообщений"),
-        );
-        for (idx, m) in top_members.iter().enumerate() {
-            let medal = match idx {
-                0 => "🥇",
-                1 => "🥈",
-                _ => "🥉",
-            };
-            block.push_str(&format!(
-                "{medal} {} ({})\n",
-                escape_html(&m.display_name.replace('@', "＠")),
-                format_number(m.cnt),
-            ));
+        if !top_members.is_empty() {
+            let podium: Vec<String> = top_members
+                .iter()
+                .enumerate()
+                .map(|(idx, m)| {
+                    let medal = match idx {
+                        0 => "🥇",
+                        1 => "🥈",
+                        _ => "🥉",
+                    };
+                    format!(
+                        "{medal} {} ({})",
+                        escape_html(&m.display_name.replace('@', "＠")),
+                        format_number(m.cnt),
+                    )
+                })
+                .collect();
+            detail_lines.push(podium.join(" · "));
         }
-        sections.push(block.trim_end().to_owned());
     }
 
     if modules.reputation && cfg!(feature = "reputation") {
@@ -2404,16 +2467,17 @@ async fn build_daily_summary_html(
         .await?;
 
         if !top_rep.is_empty() {
-            let mut block = "⭐️ <b>Лидеры репутации за день:</b>\n".to_owned();
-            for (idx, r) in top_rep.iter().enumerate() {
-                block.push_str(&format!(
-                    "{}. {} (+{})\n",
-                    idx + 1,
-                    escape_html(&r.display_name.replace('@', "＠")),
-                    format_number(r.cnt),
-                ));
-            }
-            sections.push(block.trim_end().to_owned());
+            let rep_parts: Vec<String> = top_rep
+                .iter()
+                .map(|r| {
+                    format!(
+                        "{} (+{})",
+                        escape_html(&r.display_name.replace('@', "＠")),
+                        format_number(r.cnt),
+                    )
+                })
+                .collect();
+            detail_lines.push(format!("⭐️ Репутация · {}", rep_parts.join(" · ")));
         }
     }
 
@@ -2434,8 +2498,8 @@ async fn build_daily_summary_html(
         .fetch_one(pool)
         .await?;
         if saved_quotes > 0 {
-            sections.push(format!(
-                "💬 <b>Цитаты:</b> в стикерпак чата добавлено <b>{}</b> {}",
+            detail_lines.push(format!(
+                "💬 Стикерпак · +<b>{}</b> {}",
                 format_number(saved_quotes),
                 plural_ru(saved_quotes, "стикер", "стикера", "стикеров"),
             ));
@@ -2468,25 +2532,18 @@ async fn build_daily_summary_html(
         .fetch_all(pool)
         .await?;
 
-        let mut block = "🎲 <b>Итоги игр дня:</b>\n".to_owned();
-        let mut any = false;
+        let mut game_parts: Vec<String> = Vec::new();
         for r in &daily_rows {
             let safe_name = r.display_name.replace('@', "＠");
             let name = escape_html(&safe_name);
             match r.game_kind.as_str() {
-                "human" => {
-                    block.push_str(&format!("👑 Человек дня: {name}\n"));
-                    any = true;
-                }
-                "pidor" => {
-                    block.push_str(&format!("🌈 Пидор дня: {name}\n"));
-                    any = true;
-                }
+                "human" => game_parts.push(format!("👑 Человек дня {name}")),
+                "pidor" => game_parts.push(format!("🌈 Пидор дня {name}")),
                 _ => {}
             }
         }
-        if any {
-            sections.push(block.trim_end().to_owned());
+        if !game_parts.is_empty() {
+            detail_lines.push(format!("🎲 Итоги игр дня · {}", game_parts.join(" · ")));
         }
     }
 
@@ -2498,31 +2555,56 @@ async fn build_daily_summary_html(
         .fetch_one(pool)
         .await?;
         if active_nomat > 0 {
-            sections.push(format!(
-                "👮‍♂️ <b>Без мата:</b> сейчас держатся <b>{}</b> {}",
+            detail_lines.push(format!(
+                "👮‍♂️ Без мата · держатся <b>{}</b> {}",
                 active_nomat,
                 plural_ru(active_nomat, "участник", "участника", "участников"),
             ));
         }
     }
 
+    if let Some(hl) = profanity_highlight.map(str::trim).filter(|s| !s.is_empty()) {
+        detail_lines.push(hl.to_owned());
+    }
+
     if let Some(ach_text) = achievements_section
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        sections.push(ach_text.to_owned());
+        detail_lines.push(ach_text.to_owned());
+    }
+
+    if modules.stats && cfg!(feature = "stats") {
+        let head = format!(
+            "📊 <b>{} {} за сутки</b>",
+            format_number(daily_msgs),
+            plural_ru(daily_msgs, "сообщение", "сообщения", "сообщений"),
+        );
+        if detail_lines.is_empty() {
+            sections.push(head);
+        } else {
+            sections.push(format!(
+                "{head}\n<blockquote expandable>{}</blockquote>",
+                detail_lines.join("\n")
+            ));
+        }
+    } else if !detail_lines.is_empty() {
+        if has_ai_section || detail_lines.len() >= 3 {
+            sections.push(format!(
+                "<blockquote expandable>{}</blockquote>",
+                detail_lines.join("\n")
+            ));
+        } else {
+            sections.push(detail_lines.join("\n"));
+        }
     }
 
     if sections.is_empty() {
         return Ok(None);
     }
 
-    if let Some(hl) = profanity_highlight.map(str::trim).filter(|s| !s.is_empty()) {
-        sections.push(hl.to_owned());
-    }
-
     Ok(Some(format!(
-        "🌙 <b>Итоги за {} · {}</b>\n\n{}\n\n<i>Повторить сводку в любой момент: /summary · Настройки: /settings</i>",
+        "🌙 <b>Итоги за {} · {}</b>\n\n{}\n\n<i>/summary · /settings</i>",
         local_date.format("%d.%m.%Y"),
         escape_html(chat_title),
         sections.join("\n\n"),
