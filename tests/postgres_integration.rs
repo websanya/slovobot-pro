@@ -4431,7 +4431,7 @@ async fn summary_remarks_migration_0035_and_budget_telemetry_roundtrip() {
         .await
         .unwrap();
 
-    // 1. Дефолт флага daily_summary_remarks_enabled - FALSE.
+    // 1. После миграции 0042 дефолт флага daily_summary_remarks_enabled равен TRUE.
     sqlx::query("INSERT INTO chats (chat_id, chat_type, title) VALUES ($1, 'supergroup', $2)")
         .bind(chat_id)
         .bind("Тест 0035: чат с remark-флагом")
@@ -4445,12 +4445,12 @@ async fn summary_remarks_migration_0035_and_budget_telemetry_roundtrip() {
             .await
             .unwrap();
     assert!(
-        !default_flag,
-        "дефолт daily_summary_remarks_enabled должен быть FALSE"
+        default_flag,
+        "после миграции 0042 дефолт daily_summary_remarks_enabled должен быть TRUE"
     );
 
-    // 2. Обновление флага.
-    sqlx::query("UPDATE chats SET daily_summary_remarks_enabled = TRUE WHERE chat_id = $1")
+    // 2. Обновление флага (колонка сохранена для отката на старые образы).
+    sqlx::query("UPDATE chats SET daily_summary_remarks_enabled = FALSE WHERE chat_id = $1")
         .bind(chat_id)
         .execute(pool)
         .await
@@ -4461,7 +4461,7 @@ async fn summary_remarks_migration_0035_and_budget_telemetry_roundtrip() {
             .fetch_one(pool)
             .await
             .unwrap();
-    assert!(updated_flag);
+    assert!(!updated_flag);
 
     // 3. Перенос флага через migrate_chat_id.
     sqlx::query("INSERT INTO chats (chat_id, chat_type, title) VALUES ($1, 'group', $2)")
@@ -4470,7 +4470,7 @@ async fn summary_remarks_migration_0035_and_budget_telemetry_roundtrip() {
         .execute(pool)
         .await
         .unwrap();
-    sqlx::query("UPDATE chats SET daily_summary_remarks_enabled = TRUE WHERE chat_id = $1")
+    sqlx::query("UPDATE chats SET daily_summary_remarks_enabled = FALSE WHERE chat_id = $1")
         .bind(old_chat_id)
         .execute(pool)
         .await
@@ -4485,7 +4485,7 @@ async fn summary_remarks_migration_0035_and_budget_telemetry_roundtrip() {
             .await
             .unwrap();
     assert!(
-        migrated_flag,
+        !migrated_flag,
         "migrate_chat_id должен переносить daily_summary_remarks_enabled"
     );
 
