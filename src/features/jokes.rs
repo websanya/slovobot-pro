@@ -385,9 +385,14 @@ pub async fn warm_fresh_anek_cache_if_stale(
     }
     let _guard = PrefetchResetGuard(AnekCategory::Fresh);
 
-    let stats =
-        match anek::count_category_buffer(pool, AnekCategory::Fresh.as_str(), anek::FRESH_HOURS)
-            .await
+    // The timeout covers the DB query too, so a stall cannot keep the in-flight flag set.
+    let result = tokio::time::timeout(FRESH_WARMUP_TIMEOUT, async {
+        let stats = match anek::count_category_buffer(
+            pool,
+            AnekCategory::Fresh.as_str(),
+            anek::FRESH_HOURS,
+        )
+        .await
         {
             Ok(stats) => stats,
             Err(err) => {
@@ -398,22 +403,27 @@ pub async fn warm_fresh_anek_cache_if_stale(
                 return;
             }
         };
-    if stats.fresh_unserved != 0 {
-        return;
-    }
+        if stats.fresh_unserved != 0 {
+            return;
+        }
 
-    let path = AnekCategory::Fresh.path();
-    let fetch = fetch_and_cache_anekdots(pool, http, metrics, base_url, AnekCategory::Fresh, &path);
-    match tokio::time::timeout(FRESH_WARMUP_TIMEOUT, fetch).await {
-        Ok(Ok(_)) => {}
-        Ok(Err(err)) => warn!(
-            error_kind = err.kind_str(),
-            "fresh anek warm-up fetch failed"
-        ),
-        Err(_elapsed) => warn!(
+        let path = AnekCategory::Fresh.path();
+        if let Err(err) =
+            fetch_and_cache_anekdots(pool, http, metrics, base_url, AnekCategory::Fresh, &path)
+                .await
+        {
+            warn!(
+                error_kind = err.kind_str(),
+                "fresh anek warm-up fetch failed"
+            );
+        }
+    })
+    .await;
+    if result.is_err() {
+        warn!(
             timeout_secs = FRESH_WARMUP_TIMEOUT.as_secs(),
-            "fresh anek warm-up fetch timed out"
-        ),
+            "fresh anek warm-up timed out"
+        );
     }
 }
 

@@ -2,6 +2,36 @@
 
 Изменения разложены по версиям. Формат опирается на [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), номера версий следуют [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [1.17.1] - 2027-01-01
+
+### Для пользователей
+
+- Пустой вызов @slovobot_pro_bot и запрос anek без темы теперь каждый раз начинают со случайного анекдота и листают весь запас без повторов.
+- Свежие анекдоты теперь подгружаются в фоне, поэтому подборка обновляется и без команды /anek fresh.
+- Подсказки для gif и sticker теперь различают пустой каталог и поиск, по которому ничего не нашлось.
+- Владелец бота может добавить гифку или стикер в общий каталог прямо из лички, ответив на файл командой /gif pub или /sticker pub.
+- Чтобы убрать файл из общего каталога, владелец отвечает на него командой /gif unpub или /sticker unpub.
+
+### For users
+
+- An empty @slovobot_pro_bot query and plain anek now start from a random joke each time and page through the whole stock without repeats.
+- Fresh jokes now load in the background, so the selection updates even if nobody runs /anek fresh.
+- Hints for gif and sticker now tell an empty catalog apart from a search with no matches.
+- The bot owner can add a GIF or sticker to the shared catalog from a private chat by replying to it with /gif pub or /sticker pub.
+- To remove a file from the shared catalog, the owner replies to it with /gif unpub or /sticker unpub.
+
+### Технические изменения
+
+- Исправлена inline-выдача анекдотов и добавлена публикация медиа владельцем из лички ([#90](https://github.com/websanya/slovobot-pro/pull/90), closes [#61](https://github.com/websanya/slovobot-pro/issues/61)).
+- Причина повторов была в `search_inline_aneks`. При пустом публичном каталоге пустой запрос получал последние строки `anek_cache` без `next_offset`, а запас `fresh` пополнялся только через `/anek fresh`.
+- `read_inline_aneks_seeded` убирает дубли по `content_hash`, сортирует анекдоты по хешу с seed и читает страницы по курсору `(sort_hash, id)`. Тексты загружаются только для выбранной страницы. Таймаут запроса в PostgreSQL равен 1500 мс, в Tokio 1600 мс.
+- Курсор `(sort_hash, seed, last_id)` упакован в два существующих поля `encode_inline_offset` и помещается в 64 байта. Новые записи в `anek_cache` не вызывают повторов при листании.
+- Пустой запрос и `anek` без темы получают случайный ненулевой seed и отвечают с `cache_time: 0` и `is_personal: true`. Для поиска по словам `ANEK_CACHE_TIME` снижен с 15 до 5 секунд. В гостевом режиме `anek` без темы тоже меняет анекдоты.
+- `warm_fresh_anek_cache_if_stale` проверяет запас `fresh` при запуске и далее раз в 30 минут, обращаясь к источнику, если не осталось невыданных записей моложе 6 часов. Весь прогрев ограничен 30 секундами, параллельный запуск закрыт общим флагом `ANEK_PREFETCH_IN_FLIGHT`. Обработчик inline-запросов внешних HTTP-запросов не делает.
+- Владелец из `BOT_OWNER_USER_ID` может отвечать в личке командами `/gif pub`, `/gif unpub`, `/sticker pub` и `/sticker unpub`. Новые записи получают `source_chat_id = 0`, существующие сохраняют исходный чат и не дублируются. ID владельца хранится в `inline_approved_by`.
+- При публикации проверка авторства бота учитывает `from`, `via_bot` и пересылки с `MessageOrigin::User`, поэтому рендеры `/q` с указанным автором ботом без записи об отправке не публикуются. Для отзыва `/gif unpub` и `/sticker unpub` ответом на `via_bot` и пересылки используется `file_unique_id`.
+- Новых миграций нет, набор `0001..0040` не изменился. Откат бинарного образа к v1.17.0 не требует ручных правок.
+
 ## [1.17.0] - 2026-12-31
 
 ### Для пользователей

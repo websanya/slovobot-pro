@@ -344,6 +344,7 @@ fn build_inline_publish_target(
     reply: &teloxide::types::Message,
     expected_kind: &str,
     direct_chat_id: i64,
+    publishing: bool,
 ) -> media_pool::InlinePublishTarget {
     let is_this_bot =
         |u: &teloxide::types::User| i64::try_from(u.id.0).ok() == Some(state.bot_user_id);
@@ -351,10 +352,10 @@ fn build_inline_publish_target(
         reply.forward_origin(),
         Some(teloxide::types::MessageOrigin::User { sender_user, .. }) if is_this_bot(sender_user)
     );
-    // Forwards and inline results carry the bot's media under a human sender.
+    // Forwards and inline results carry the bot's media under a human sender. Publishing
+    // them stays fail-closed; revoking resolves directly by file_unique_id.
     let replied_is_bot = reply.from.as_ref().is_some_and(is_this_bot)
-        || reply.via_bot.as_ref().is_some_and(is_this_bot)
-        || forwarded_from_bot;
+        || (publishing && (reply.via_bot.as_ref().is_some_and(is_this_bot) || forwarded_from_bot));
 
     if replied_is_bot {
         // Never allow Direct publishing of bot-authored stickers (e.g. /q renders that may
@@ -427,11 +428,12 @@ async fn apply_inline_publish(
     direct_chat_id: i64,
 ) -> AppResult<()> {
     let user_id = msg.from.as_ref().map(|u| u.id.0 as i64);
-    let target = build_inline_publish_target(state, reply, expected_kind, direct_chat_id);
     let (inline_public, tags) = match subcmd {
         InlineMediaSubcmd::Publish { tags } => (true, tags.as_deref()),
         InlineMediaSubcmd::Unpublish { .. } => (false, None),
     };
+    let target =
+        build_inline_publish_target(state, reply, expected_kind, direct_chat_id, inline_public);
 
     let outcome = media_pool::set_media_inline_public(
         state.db.pool(),

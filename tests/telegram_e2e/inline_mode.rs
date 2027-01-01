@@ -2000,5 +2000,47 @@ async fn inline_owner_dm_reply_pub_unpub_and_guards() {
     assert_eq!(public_rows(&ctx, "inl_e2e_dm_foreign_stk").await, 0);
     assert_eq!(public_rows(&ctx, "inl_e2e_dm_stk").await, 0);
 
+    // Inline and forwarded copies of bot media can be revoked without a bot_sent_media row.
+    for (msg_id, fuid, field, value) in [
+        (84, "inl_e2e_dm_unpub_via", "via_bot", user(BOT_ID)),
+        (
+            85,
+            "inl_e2e_dm_unpub_fwd",
+            "forward_origin",
+            json!({
+                "type": "user",
+                "date": 1_767_225_600,
+                "sender_user": user(BOT_ID),
+            }),
+        ),
+    ] {
+        seed_media(
+            &ctx,
+            "gif",
+            fuid,
+            &format!("fid_{fuid}"),
+            group,
+            owner,
+            "approved",
+            true,
+            Some("mpeg4_gif"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(public_rows(&ctx, fuid).await, 1, "{field}: precondition");
+        let mut copy = gif(owner, fuid);
+        copy[field] = value;
+        ctx.mock.take_requests();
+        ctx.send(reply(message(owner, msg_id, owner, "/gif unpub"), copy))
+            .await;
+        ctx.drain().await;
+        assert_eq!(public_rows(&ctx, fuid).await, 0, "{field}: must be revoked");
+        assert!(sent_text_contains(
+            &ctx,
+            "Разрешение на внешнюю inline-выдачу отозвано."
+        ));
+    }
+
     clear_dm_fixtures(&ctx).await;
 }
