@@ -308,7 +308,19 @@ pub async fn set_media_inline_public(
             return Ok(InlinePublishOutcome::BlockedBanned);
         }
 
-        if let Some((chat_id, file_id)) = direct_insert {
+        // source_chat_id = 0 is the owner DM sentinel. Known media keeps its original
+        // provenance, so no extra sentinel row is added for it.
+        let already_pooled = matches!(direct_insert, Some((0, _)))
+            && sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS (SELECT 1 FROM media_pool WHERE file_unique_id = $1)",
+            )
+            .bind(&file_unique_id)
+            .fetch_one(&mut *tx)
+            .await?;
+
+        if let Some((chat_id, file_id)) = direct_insert
+            && !already_pooled
+        {
             sqlx::query(
                 r#"
                 INSERT INTO media_pool (pool_kind, file_unique_id, file_id, source_chat_id, added_by_user_id, media_format, emoji)

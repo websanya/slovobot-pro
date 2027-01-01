@@ -3,7 +3,7 @@
 //! `inline_message_id` callbacks, `chosen_inline_result`, and error resilience.
 
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -12,9 +12,12 @@ use teloxide::types::{CallbackQuery, ChosenInlineResult, InlineQuery, Update};
 
 use crate::{BOT_ID, TestContext, handle_callback_query, member, message, reply, user};
 use slovobot_pro::bot::inline::{
-    handle_chosen_inline_result, handle_guest_or_unknown_update, handle_inline_query,
-    parse_inline_mode,
+    InlineRuntimeState, handle_chosen_inline_result, handle_guest_or_unknown_update,
+    handle_inline_query, parse_inline_mode,
 };
+
+/// Serializes the tests that seed and walk `anek_cache`.
+static ANEK_E2E_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn embedded(v: &Value) -> Value {
     if v.is_array() || v.is_object() {
@@ -562,17 +565,16 @@ async fn inline_pagination_offsets_empty_state_and_anek_no_http() {
     let chat_id = -1009910004_i64;
     let uid = 991020_i64;
     let other = 991021_i64;
-    let Some(ctx) = TestContext::new(&[chat_id], &[uid, other]).await else {
+    let Some(mut ctx) = TestContext::new(&[chat_id], &[uid, other]).await else {
         return;
     };
+    let _serial = ANEK_E2E_LOCK.lock().await;
     mock_defaults(&ctx);
+    let hits = count_anekdot_http(&mut ctx).await;
     seed_user(&ctx, uid).await;
     seed_user(&ctx, other).await;
     seed_chat(&ctx, chat_id, "supergroup", true, false).await;
-    sqlx::query("DELETE FROM anek_cache WHERE content_hash LIKE 'inl_e2e_p3_%'")
-        .execute(ctx.pool())
-        .await
-        .unwrap();
+    clear_jokes(&ctx, "inl_e2e_p3_").await;
 
     // Empty query even with empty pools returns inline_help button + article.
     ctx.mock.take_requests();
@@ -650,15 +652,7 @@ async fn inline_pagination_offsets_empty_state_and_anek_no_http() {
             .is_empty()
     );
 
-    let secret = {
-        let mut h = <sha2::Sha256 as sha2::Digest>::new();
-        sha2::Digest::update(&mut h, b"slovobot-inline-offset-v1:");
-        sha2::Digest::update(&mut h, b"test-token");
-        let digest = sha2::Digest::finalize(h);
-        let mut arr = [0_u8; 32];
-        arr.copy_from_slice(&digest);
-        arr
-    };
+    let secret = inline_offset_secret();
     let expired = slovobot_pro::bot::inline::encode_inline_offset(
         &secret,
         uid as u64,
@@ -711,11 +705,9 @@ async fn inline_pagination_offsets_empty_state_and_anek_no_http() {
     for id in &a_ids_2 {
         assert!(!a_ids_1.contains(id));
     }
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
 
-    sqlx::query("DELETE FROM anek_cache WHERE content_hash LIKE 'inl_e2e_p3_%'")
-        .execute(ctx.pool())
-        .await
-        .unwrap();
+    clear_jokes(&ctx, "inl_e2e_p3_").await;
 }
 
 #[tokio::test]
@@ -1234,4 +1226,821 @@ async fn inline_publish_trust_gate_allowlist_owner_and_migration() {
     ctx.send(cmd).await;
     ctx.drain().await;
     assert_eq!(public_rows(&ctx, "inl_tg_m1").await, 1);
+}
+
+fn inline_offset_secret() -> [u8; 32] {
+    let mut h = <sha2::Sha256 as sha2::Digest>::new();
+    sha2::Digest::update(&mut h, b"slovobot-inline-offset-v1:");
+    sha2::Digest::update(&mut h, b"test-token");
+    let digest = sha2::Digest::finalize(h);
+    let mut arr = [0_u8; 32];
+    arr.copy_from_slice(&digest);
+    arr
+}
+
+async fn clear_jokes(ctx: &TestContext, prefix: &str) {
+    sqlx::query("DELETE FROM anek_cache WHERE starts_with(content_hash, $1)")
+        .bind(prefix)
+        .execute(ctx.pool())
+        .await
+        .unwrap();
+}
+
+async fn insert_joke(ctx: &TestContext, category: &str, hash: &str, body: &str) {
+    sqlx::query("INSERT INTO anek_cache (category, content_hash, body) VALUES ($1, $2, $3)")
+        .bind(category)
+        .bind(hash)
+        .bind(body)
+        .execute(ctx.pool())
+        .await
+        .unwrap();
+}
+
+async fn seed_jokes(ctx: &TestContext, prefix: &str, marker: &str, count: usize) {
+    clear_jokes(ctx, prefix).await;
+    for i in 0..count {
+        insert_joke(
+            ctx,
+            "random",
+            &format!("{prefix}{i}"),
+            &format!("Тестовый анекдот {marker}_{i:02} для инлайна"),
+        )
+        .await;
+    }
+}
+
+/// Points the anekdot source at a local server that counts connections and answers
+/// HTTP 500. Inline mode must never reach it.
+async fn count_anekdot_http(ctx: &mut TestContext) -> Arc<AtomicUsize> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let counter_url = format!("http://{}", listener.local_addr().unwrap());
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&hits);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0_u8; 4096];
+            let _ = socket.read(&mut buf).await;
+            let _ = socket
+                .write_all(
+                    b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                )
+                .await;
+            let _ = socket.shutdown().await;
+        }
+    });
+    ctx.state.anekdot_base_url = counter_url.into();
+    hits
+}
+
+/// Opens a fresh rate-limit window. The token matches `inline_offset_secret`, so
+/// offsets signed before a reset stay valid after it.
+fn reset_inline_state(ctx: &mut TestContext) {
+    ctx.state.inline_state = Arc::new(InlineRuntimeState::new("test-token"));
+}
+
+/// Follows `next_offset` from `start_offset` to the end and returns the fields of
+/// every answer. Fails if the bot makes any request other than `answerInlineQuery`.
+async fn walk_inline_pages(
+    ctx: &mut TestContext,
+    id_prefix: &str,
+    from: i64,
+    query: &str,
+    start_offset: &str,
+) -> Vec<Value> {
+    let total: i64 = sqlx::query_scalar("SELECT count(*) FROM anek_cache")
+        .fetch_one(ctx.pool())
+        .await
+        .unwrap();
+    let max_pages = ((total / 15) + 16).max(64) as usize;
+    let mut pages = Vec::new();
+    let mut offset = start_offset.to_owned();
+    for page in 0..max_pages {
+        // The limiter allows 25 requests per window.
+        if page.is_multiple_of(20) {
+            reset_inline_state(ctx);
+        }
+        ctx.mock.take_requests();
+        ask_inline(
+            ctx,
+            &format!("{id_prefix}_{page}"),
+            from,
+            query,
+            &offset,
+            None,
+        )
+        .await;
+        let reqs = ctx.mock.take_requests();
+        assert!(
+            reqs.iter()
+                .all(|r| r.method.eq_ignore_ascii_case("answerInlineQuery")),
+            "inline jokes must not trigger external HTTP calls: {:?}",
+            reqs.iter().map(|r| &r.method).collect::<Vec<_>>()
+        );
+        let fields = reqs
+            .into_iter()
+            .next_back()
+            .expect("expected answerInlineQuery")
+            .fields;
+        assert_zero_cache_time(&fields);
+        assert!(as_bool_loose(&fields["is_personal"]));
+        offset = fields["next_offset"].as_str().unwrap_or("").to_owned();
+        assert!(offset.len() <= 64, "offset too long: {offset}");
+        pages.push(fields);
+        if offset.is_empty() {
+            return pages;
+        }
+    }
+    panic!("inline pagination did not finish within {max_pages} pages");
+}
+
+/// Every joke page except the last one is full, whatever other rows the table holds.
+fn assert_joke_page_sizes(pages: &[Value]) {
+    let (last, full) = pages.split_last().expect("expected at least one page");
+    for page in full {
+        assert_eq!(result_ids(&embedded(&page["results"])).len(), 15);
+    }
+    assert!(result_ids(&embedded(&last["results"])).len() <= 15);
+}
+
+fn assert_zero_cache_time(fields: &Value) {
+    assert!(!fields["cache_time"].is_null(), "cache_time must be set");
+    assert_eq!(as_num(&fields["cache_time"]), 0);
+}
+
+/// Result ids never repeat, and each seeded joke is served exactly once.
+fn assert_jokes_served_once(pages: &[Value], marker: &str, count: usize) {
+    let mut seen = std::collections::HashSet::new();
+    let mut results = Vec::new();
+    for page in pages {
+        let res = embedded(&page["results"]);
+        for id in result_ids(&res) {
+            assert!(seen.insert(id.clone()), "duplicate id across pages: {id}");
+        }
+        results.extend(res.as_array().cloned().unwrap_or_default());
+    }
+    for i in 0..count {
+        let needle = format!("{marker}_{i:02}");
+        let hits = results
+            .iter()
+            .filter(|r| r.to_string().contains(&needle))
+            .count();
+        assert_eq!(hits, 1, "joke {needle} must be served exactly once");
+    }
+}
+
+fn message_texts(fields: &Value) -> Vec<String> {
+    embedded(&fields["results"])
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .iter()
+        .map(|r| r["input_message_content"]["message_text"].to_string())
+        .collect()
+}
+
+/// Turns a media message fixture into a private chat message.
+fn in_dm(mut msg: Value, user_id: i64) -> Value {
+    msg["chat"] = json!({"id": user_id, "type": "private", "first_name": "Tester"});
+    msg
+}
+
+fn sent_text_contains(ctx: &TestContext, needle: &str) -> bool {
+    take_fields(ctx, "sendMessage")
+        .iter()
+        .any(|f| f["text"].as_str().is_some_and(|t| t.contains(needle)))
+}
+
+async fn public_row_meta(ctx: &TestContext, fuid: &str) -> (i64, Option<i64>, Option<String>) {
+    let row = sqlx::query(
+        "SELECT source_chat_id, inline_approved_by, inline_tags FROM media_pool \
+         WHERE file_unique_id = $1 AND inline_public = TRUE",
+    )
+    .bind(fuid)
+    .fetch_one(ctx.pool())
+    .await
+    .unwrap();
+    (
+        row.get("source_chat_id"),
+        row.get("inline_approved_by"),
+        row.get("inline_tags"),
+    )
+}
+
+#[tokio::test]
+async fn inline_empty_query_jokes_paginate_without_duplicates() {
+    let uid = 991_060_i64;
+    let prefix = "inl_e2e_p7_";
+    let marker = "пустой_e2e_t7";
+    let Some(mut ctx) = TestContext::new(&[uid], &[uid]).await else {
+        return;
+    };
+    let _serial = ANEK_E2E_LOCK.lock().await;
+    mock_defaults(&ctx);
+    let hits = count_anekdot_http(&mut ctx).await;
+    seed_user(&ctx, uid).await;
+    seed_jokes(&ctx, prefix, marker, 10).await;
+
+    let pages = walk_inline_pages(&mut ctx, "p7_empty", uid, "", "").await;
+    clear_jokes(&ctx, prefix).await;
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // Page 1 is the help article plus 4 jokes. Parallel tests may add public media,
+    // so only articles are counted.
+    let first = &pages[0];
+    assert_zero_cache_time(first);
+    assert_eq!(
+        embedded(&first["button"])["start_parameter"].as_str(),
+        Some("inline_help")
+    );
+    let articles = result_types(&embedded(&first["results"]))
+        .iter()
+        .filter(|t| t.as_str() == "article")
+        .count();
+    assert_eq!(articles, 5, "expected inline_help and 4 jokes");
+    let next = first["next_offset"].as_str().unwrap_or("");
+    assert!(!next.is_empty());
+    assert!(next.len() <= 64);
+
+    // Later pages hold only jokes. Unique ids also prove that help is not repeated.
+    assert!(pages.len() >= 2);
+    for page in &pages[1..] {
+        let res = embedded(&page["results"]);
+        assert!(result_types(&res).iter().all(|t| t == "article"));
+        assert!(result_ids(&res).iter().all(|id| !id.contains("help")));
+    }
+    assert_joke_page_sizes(&pages[1..]);
+    assert_jokes_served_once(&pages, marker, 10);
+}
+
+#[tokio::test]
+async fn inline_bare_anek_paginates_and_shuffles_between_queries() {
+    let uid = 991_061_i64;
+    let prefix = "inl_e2e_p8_";
+    let marker = "голый_e2e_t8";
+    let Some(mut ctx) = TestContext::new(&[uid], &[uid]).await else {
+        return;
+    };
+    let _serial = ANEK_E2E_LOCK.lock().await;
+    mock_defaults(&ctx);
+    let hits = count_anekdot_http(&mut ctx).await;
+    seed_user(&ctx, uid).await;
+    seed_jokes(&ctx, prefix, marker, 20).await;
+
+    let pages = walk_inline_pages(&mut ctx, "p8_bare", uid, "anek", "").await;
+
+    reset_inline_state(&mut ctx);
+
+    let mut orders = std::collections::HashSet::from([message_texts(&pages[0])]);
+    for attempt in 0..4 {
+        ctx.mock.take_requests();
+        ask_inline(&ctx, &format!("p8_ord_{attempt}"), uid, "anek", "", None).await;
+        orders.insert(message_texts(&last_inline_fields(&ctx)));
+        if orders.len() > 1 {
+            break;
+        }
+    }
+
+    // Zero seed, zero id, tampered and garbage offsets must all return [].
+    let next = pages[0]["next_offset"].as_str().unwrap_or("").to_owned();
+    assert!(!next.is_empty());
+    let signed = |c2: i64| {
+        slovobot_pro::bot::inline::encode_inline_offset(
+            &inline_offset_secret(),
+            uid as u64,
+            &parse_inline_mode("anek"),
+            i64::MIN,
+            c2,
+            now_unix(),
+        )
+    };
+    let zero_seed = signed(1);
+    let zero_id = signed(1_i64 << 32);
+    let mut tampered = next.clone();
+    tampered.replace_range(0..1, if next.starts_with('A') { "B" } else { "A" });
+    let mut rejected = Vec::new();
+    for (name, offset) in [
+        ("zero_seed", zero_seed.as_str()),
+        ("zero_id", zero_id.as_str()),
+        ("tampered", tampered.as_str()),
+        ("garbage", "not-an-offset"),
+    ] {
+        ctx.mock.take_requests();
+        ask_inline(&ctx, &format!("p8_{name}"), uid, "anek", offset, None).await;
+        rejected.push((name, last_inline_fields(&ctx)));
+    }
+    // Control: the same signature with a valid seed and id is accepted.
+    let valid = signed((1_i64 << 32) | 1);
+    ctx.mock.take_requests();
+    ask_inline(&ctx, "p8_valid", uid, "anek", &valid, None).await;
+    let accepted = last_inline_fields(&ctx);
+    clear_jokes(&ctx, prefix).await;
+
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert!(pages.len() >= 2);
+    assert_joke_page_sizes(&pages);
+    assert_jokes_served_once(&pages, marker, 20);
+    assert!(orders.len() > 1, "bare anek must reshuffle between queries");
+    assert_eq!(result_ids(&embedded(&accepted["results"])).len(), 15);
+    for (name, fields) in &rejected {
+        let res = embedded(&fields["results"]);
+        assert!(
+            res.as_array().is_some_and(|a| a.is_empty()),
+            "{name} offset must return []: {res:?}"
+        );
+        assert_zero_cache_time(fields);
+        assert!(as_bool_loose(&fields["is_personal"]));
+    }
+}
+
+#[tokio::test]
+async fn inline_bare_anek_has_no_duplicates_after_inserts_between_pages() {
+    let uid = 991_063_i64;
+    let prefix = "inl_e2e_p10_";
+    let marker = "вставка_e2e_t10";
+    let Some(mut ctx) = TestContext::new(&[uid], &[uid]).await else {
+        return;
+    };
+    let _serial = ANEK_E2E_LOCK.lock().await;
+    mock_defaults(&ctx);
+    let hits = count_anekdot_http(&mut ctx).await;
+    seed_user(&ctx, uid).await;
+    seed_jokes(&ctx, prefix, marker, 20).await;
+
+    reset_inline_state(&mut ctx);
+    ctx.mock.take_requests();
+    ask_inline(&ctx, "p10_first", uid, "anek", "", None).await;
+    let first = last_inline_fields(&ctx);
+    let next = first["next_offset"].as_str().unwrap_or("").to_owned();
+    assert!(!next.is_empty());
+
+    // Ten rows, so some of them land before the cursor and would shift an OFFSET.
+    for i in 0..10 {
+        insert_joke(
+            &ctx,
+            "random",
+            &format!("{prefix}new_{i}"),
+            &format!("Новый анекдот {i} появился между страницами"),
+        )
+        .await;
+    }
+    let mut pages = vec![first];
+    pages.extend(walk_inline_pages(&mut ctx, "p10_rest", uid, "anek", &next).await);
+    clear_jokes(&ctx, prefix).await;
+
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert_joke_page_sizes(&pages);
+    assert_jokes_served_once(&pages, marker, 20);
+}
+
+#[tokio::test]
+async fn inline_bare_anek_serves_only_the_newest_duplicate() {
+    let uid = 991_064_i64;
+    let prefix = "inl_e2e_p11_";
+    let marker = "дубль_e2e_t11";
+    let Some(mut ctx) = TestContext::new(&[uid], &[uid]).await else {
+        return;
+    };
+    let _serial = ANEK_E2E_LOCK.lock().await;
+    mock_defaults(&ctx);
+    let hits = count_anekdot_http(&mut ctx).await;
+    seed_user(&ctx, uid).await;
+    clear_jokes(&ctx, prefix).await;
+    for (category, version) in [("old", "старая"), ("random", "новая")] {
+        for i in 0..20 {
+            insert_joke(
+                &ctx,
+                category,
+                &format!("{prefix}{i}"),
+                &format!("Анекдот {marker}_{version}_{i:02} для инлайна"),
+            )
+            .await;
+        }
+    }
+
+    let pages = walk_inline_pages(&mut ctx, "p11_dup", uid, "anek", "").await;
+    clear_jokes(&ctx, prefix).await;
+
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert_joke_page_sizes(&pages);
+    assert_jokes_served_once(&pages, &format!("{marker}_новая"), 20);
+    let stale = format!("{marker}_старая");
+    for page in &pages {
+        assert!(!embedded(&page["results"]).to_string().contains(&stale));
+    }
+}
+
+/// Order of the marked jokes for a seed. Rows of parallel tests are filtered out.
+async fn seeded_order(ctx: &TestContext, seed: i64, marker: &str) -> Vec<String> {
+    let mut after = None;
+    let mut bodies = Vec::new();
+    loop {
+        let rows = slovobot_pro::db::anek::read_inline_aneks_seeded(ctx.pool(), seed, after, 20)
+            .await
+            .unwrap();
+        let Some(last) = rows.last() else {
+            return bodies;
+        };
+        after = Some((last.sort_hash, last.id));
+        bodies.extend(
+            rows.into_iter()
+                .map(|row| row.body)
+                .filter(|body| body.contains(marker)),
+        );
+    }
+}
+
+#[tokio::test]
+async fn inline_seeded_aneks_order_depends_on_seed() {
+    let uid = 991_062_i64;
+    let prefix = "inl_e2e_p9_";
+    let marker = "сид_e2e_t9";
+    let Some(ctx) = TestContext::new(&[uid], &[uid]).await else {
+        return;
+    };
+    let _serial = ANEK_E2E_LOCK.lock().await;
+    seed_jokes(&ctx, prefix, marker, 20).await;
+    let first = seeded_order(&ctx, 1, marker).await;
+    let first_again = seeded_order(&ctx, 1, marker).await;
+    let second = seeded_order(&ctx, 2, marker).await;
+
+    // Out-of-range arguments return an empty page even though rows exist.
+    let mut out_of_range = Vec::new();
+    for (seed, after, limit) in [
+        (0, None, 20),
+        (slovobot_pro::db::anek::MAX_ANEK_SEED + 1, None, 20),
+        (1, None, 0),
+        (1, None, slovobot_pro::db::anek::MAX_INLINE_ANEK_LIMIT + 1),
+        (1, Some((i64::MIN, 0)), 20),
+    ] {
+        out_of_range.extend(
+            slovobot_pro::db::anek::read_inline_aneks_seeded(ctx.pool(), seed, after, limit)
+                .await
+                .unwrap(),
+        );
+    }
+    clear_jokes(&ctx, prefix).await;
+
+    assert_eq!(first.len(), 20);
+    assert_eq!(second.len(), 20);
+    assert_eq!(first, first_again, "same seed must keep the order");
+    // The hashes and seeds are fixed, so this comparison is deterministic.
+    assert_ne!(first, second, "seeds must change the order");
+    assert!(out_of_range.is_empty());
+}
+
+/// Removes everything the owner DM test creates, including rows with
+/// source_chat_id = 0 that are not tied to a test chat.
+async fn clear_dm_fixtures(ctx: &TestContext) {
+    for sql in [
+        "DELETE FROM sticker_pack_items WHERE starts_with(sticker_file_unique_id, $1) \
+         OR pack_id IN (SELECT id FROM sticker_packs WHERE starts_with(pack_name, $1))",
+        "DELETE FROM sticker_packs WHERE starts_with(pack_name, $1)",
+        "DELETE FROM bot_sent_media WHERE media_id IN \
+         (SELECT id FROM media_pool WHERE starts_with(file_unique_id, $1))",
+        "DELETE FROM media_pool WHERE starts_with(file_unique_id, $1)",
+    ] {
+        sqlx::query(sql)
+            .bind("inl_e2e_dm_")
+            .execute(ctx.pool())
+            .await
+            .unwrap();
+    }
+}
+
+/// `source_chat_id` of every pool row with this file, public or not.
+async fn pool_sources(ctx: &TestContext, fuid: &str) -> Vec<i64> {
+    sqlx::query_scalar(
+        "SELECT source_chat_id FROM media_pool WHERE file_unique_id = $1 ORDER BY id",
+    )
+    .bind(fuid)
+    .fetch_all(ctx.pool())
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn inline_owner_dm_reply_pub_unpub_and_guards() {
+    let group = -1009910020_i64;
+    let owner = 991_070_i64;
+    let stranger = 991_071_i64;
+    let Some(mut ctx) = TestContext::new(&[group, owner, stranger], &[owner, stranger]).await
+    else {
+        return;
+    };
+    mock_defaults(&ctx);
+    let mut cfg = (*ctx.state.cfg).clone();
+    cfg.cooldowns.user_secs = 0;
+    cfg.cooldowns.global_secs = 0;
+    cfg.telegram.owner_user_id = Some(owner);
+    cfg.telegram.inline_publish_chat_ids = Vec::new();
+    ctx.state.cfg = Arc::new(cfg);
+    seed_user(&ctx, owner).await;
+    seed_user(&ctx, stranger).await;
+    seed_chat(&ctx, group, "supergroup", true, true).await;
+    clear_dm_fixtures(&ctx).await;
+
+    let gif = |from: i64, fuid: &str| {
+        in_dm(
+            animation_msg(from, 50, from, fuid, "fid_dm_gif", "video/mp4"),
+            from,
+        )
+    };
+    let sticker = |from: i64, fuid: &str| {
+        in_dm(
+            sticker_msg(owner, 51, from, fuid, "fid_dm_stk", "🦊", None),
+            owner,
+        )
+    };
+
+    // A non-owner cannot publish from DM.
+    ctx.send(reply(
+        message(stranger, 60, stranger, "/gif pub чужой_dm_t9"),
+        gif(stranger, "inl_e2e_dm_foreign"),
+    ))
+    .await;
+    ctx.drain().await;
+    assert_eq!(public_rows(&ctx, "inl_e2e_dm_foreign").await, 0);
+
+    // Without a reply or an id the owner gets a hint.
+    ctx.mock.take_requests();
+    ctx.send(message(owner, 61, owner, "/gif pub")).await;
+    ctx.drain().await;
+    assert!(sent_text_contains(
+        &ctx,
+        "/gif unpub &lt;file_unique_id&gt;"
+    ));
+
+    // The owner publishes a GIF and a sticker without exposing the DM chat id.
+    ctx.send(reply(
+        message(owner, 62, owner, "/gif pub кот_dm_t9"),
+        gif(owner, "inl_e2e_dm_gif"),
+    ))
+    .await;
+    ctx.send(reply(
+        message(owner, 63, owner, "/sticker pub лиса_dm_t9"),
+        sticker(owner, "inl_e2e_dm_stk"),
+    ))
+    .await;
+    ctx.drain().await;
+    for (fuid, tag) in [
+        ("inl_e2e_dm_gif", "кот_dm_t9"),
+        ("inl_e2e_dm_stk", "лиса_dm_t9"),
+    ] {
+        assert_eq!(public_rows(&ctx, fuid).await, 1);
+        let (source_chat_id, approved_by, tags) = public_row_meta(&ctx, fuid).await;
+        assert_eq!(source_chat_id, 0);
+        assert_eq!(approved_by, Some(owner));
+        assert!(tags.is_some_and(|t| t.contains(tag)));
+    }
+    ctx.mock.take_requests();
+    ask_inline(&ctx, "dm_gif_on", stranger, "gif кот_dm_t9", "", None).await;
+    assert_eq!(
+        result_types(&embedded(&last_inline_fields(&ctx)["results"])),
+        vec!["mpeg4_gif"]
+    );
+
+    // A Gold Pool sticker stays blocked even for the owner.
+    let pack_id: i64 = sqlx::query_scalar(
+        "INSERT INTO sticker_packs (chat_id, owner_user_id, pack_name, pack_title, pack_index) \
+         VALUES ($1, $2, 'inl_e2e_dm_gold_pack', 'Gold Pack DM E2E', 1) RETURNING id",
+    )
+    .bind(group)
+    .bind(owner)
+    .fetch_one(ctx.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO sticker_pack_items (pack_id, sticker_file_id, sticker_file_unique_id) \
+         VALUES ($1, 'fid_dm_gold', 'inl_e2e_dm_gold')",
+    )
+    .bind(pack_id)
+    .execute(ctx.pool())
+    .await
+    .unwrap();
+    ctx.mock.take_requests();
+    ctx.send(reply(
+        message(owner, 64, owner, "/sticker pub золото_dm_t9"),
+        sticker(owner, "inl_e2e_dm_gold"),
+    ))
+    .await;
+    ctx.drain().await;
+    assert_eq!(public_rows(&ctx, "inl_e2e_dm_gold").await, 0);
+    assert!(sent_text_contains(&ctx, "Стикер из стикерпака чата"));
+
+    // A raw bot /q render without a bot_sent_media row is rejected.
+    ctx.send(reply(
+        message(owner, 65, owner, "/sticker pub цитата_dm_t9"),
+        sticker(BOT_ID, "inl_e2e_dm_bot_q"),
+    ))
+    .await;
+    ctx.drain().await;
+    assert_eq!(public_rows(&ctx, "inl_e2e_dm_bot_q").await, 0);
+
+    // A reply with /gif unpub revokes only that GIF and flushes the cache.
+    ctx.send(reply(
+        message(owner, 66, owner, "/gif unpub"),
+        gif(owner, "inl_e2e_dm_gif"),
+    ))
+    .await;
+    ctx.drain().await;
+    assert_eq!(public_rows(&ctx, "inl_e2e_dm_gif").await, 0);
+    assert_eq!(public_rows(&ctx, "inl_e2e_dm_stk").await, 1);
+    ctx.mock.take_requests();
+    ask_inline(&ctx, "dm_gif_off", stranger, "gif кот_dm_t9", "", None).await;
+    assert_eq!(
+        result_types(&embedded(&last_inline_fields(&ctx)["results"])),
+        vec!["article"]
+    );
+
+    for (fuid, status) in [
+        ("inl_e2e_dm_sent", "approved"),
+        ("inl_e2e_dm_known", "approved"),
+        ("inl_e2e_dm_banned", "banned"),
+    ] {
+        seed_media(
+            &ctx,
+            "gif",
+            fuid,
+            &format!("fid_{fuid}"),
+            group,
+            owner,
+            status,
+            false,
+            Some("mpeg4_gif"),
+            None,
+            None,
+        )
+        .await;
+    }
+
+    // Bot renders hidden behind a forward or via_bot, pack stickers known only by
+    // set name, and banned media are all rejected with the matching reason.
+    let mut forwarded = sticker(owner, "inl_e2e_dm_fwd");
+    forwarded["forward_origin"] = json!({
+        "type": "user",
+        "date": 1_767_225_600,
+        "sender_user": user(BOT_ID)
+    });
+    let mut via_bot = sticker(owner, "inl_e2e_dm_via");
+    via_bot["via_bot"] = user(BOT_ID);
+    let named = in_dm(
+        sticker_msg(
+            owner,
+            51,
+            owner,
+            "inl_e2e_dm_named",
+            "fid_dm_named",
+            "🏆",
+            Some("INL_E2E_DM_GOLD_PACK"),
+        ),
+        owner,
+    );
+    let not_found = "Не удалось найти медиа в пуле";
+    let rejected = [
+        (
+            "/sticker pub форвард_dm_t9",
+            forwarded,
+            "inl_e2e_dm_fwd",
+            not_found,
+        ),
+        (
+            "/sticker pub инлайн_dm_t9",
+            via_bot,
+            "inl_e2e_dm_via",
+            not_found,
+        ),
+        (
+            "/sticker pub набор_dm_t9",
+            named,
+            "inl_e2e_dm_named",
+            "Стикер из стикерпака чата",
+        ),
+        (
+            "/gif pub бан_dm_t9",
+            gif(owner, "inl_e2e_dm_banned"),
+            "inl_e2e_dm_banned",
+            "скрыто модерацией",
+        ),
+    ];
+    for (id, (command, replied, fuid, reason)) in (70..).zip(rejected) {
+        ctx.mock.take_requests();
+        ctx.send(reply(message(owner, id, owner, command), replied))
+            .await;
+        ctx.drain().await;
+        assert_eq!(public_rows(&ctx, fuid).await, 0, "{fuid}");
+        assert!(sent_text_contains(&ctx, reason), "{fuid}");
+    }
+    assert_eq!(pool_sources(&ctx, "inl_e2e_dm_banned").await, vec![group]);
+
+    // A bot-sent GIF resolves through bot_sent_media and keeps its group provenance.
+    let sent_id: i64 =
+        sqlx::query_scalar("SELECT id FROM media_pool WHERE file_unique_id = 'inl_e2e_dm_sent'")
+            .fetch_one(ctx.pool())
+            .await
+            .unwrap();
+    slovobot_pro::db::media_pool::record_bot_sent_media(ctx.pool(), owner, 52, sent_id)
+        .await
+        .unwrap();
+    let bot_gif = in_dm(
+        animation_msg(
+            owner,
+            52,
+            BOT_ID,
+            "inl_e2e_dm_sent",
+            "fid_inl_e2e_dm_sent",
+            "video/mp4",
+        ),
+        owner,
+    );
+    ctx.send(reply(
+        message(owner, 80, owner, "/gif pub бот_dm_t9"),
+        bot_gif,
+    ))
+    .await;
+    // A GIF already known from the group is published without a sentinel duplicate.
+    ctx.send(reply(
+        message(owner, 81, owner, "/gif pub знакомый_dm_t9"),
+        gif(owner, "inl_e2e_dm_known"),
+    ))
+    .await;
+    ctx.drain().await;
+    for fuid in ["inl_e2e_dm_sent", "inl_e2e_dm_known"] {
+        assert_eq!(public_rows(&ctx, fuid).await, 1, "{fuid}");
+        assert_eq!(pool_sources(&ctx, fuid).await, vec![group], "{fuid}");
+    }
+
+    // A non-owner cannot publish stickers from DM either.
+    let foreign_sticker = in_dm(
+        sticker_msg(
+            stranger,
+            53,
+            stranger,
+            "inl_e2e_dm_foreign_stk",
+            "fid_dm_foreign_stk",
+            "🦝",
+            None,
+        ),
+        stranger,
+    );
+    ctx.send(reply(
+        message(stranger, 82, stranger, "/sticker pub чужой_dm_t9"),
+        foreign_sticker,
+    ))
+    .await;
+    // The owner revokes the sticker by reply.
+    ctx.send(reply(
+        message(owner, 83, owner, "/sticker unpub"),
+        sticker(owner, "inl_e2e_dm_stk"),
+    ))
+    .await;
+    ctx.drain().await;
+    assert_eq!(public_rows(&ctx, "inl_e2e_dm_foreign_stk").await, 0);
+    assert_eq!(public_rows(&ctx, "inl_e2e_dm_stk").await, 0);
+
+    // Inline and forwarded copies of bot media can be revoked without a bot_sent_media row.
+    for (msg_id, fuid, field, value) in [
+        (84, "inl_e2e_dm_unpub_via", "via_bot", user(BOT_ID)),
+        (
+            85,
+            "inl_e2e_dm_unpub_fwd",
+            "forward_origin",
+            json!({
+                "type": "user",
+                "date": 1_767_225_600,
+                "sender_user": user(BOT_ID),
+            }),
+        ),
+    ] {
+        seed_media(
+            &ctx,
+            "gif",
+            fuid,
+            &format!("fid_{fuid}"),
+            group,
+            owner,
+            "approved",
+            true,
+            Some("mpeg4_gif"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(public_rows(&ctx, fuid).await, 1, "{field}: precondition");
+        let mut copy = gif(owner, fuid);
+        copy[field] = value;
+        ctx.mock.take_requests();
+        ctx.send(reply(message(owner, msg_id, owner, "/gif unpub"), copy))
+            .await;
+        ctx.drain().await;
+        assert_eq!(public_rows(&ctx, fuid).await, 0, "{field}: must be revoked");
+        assert!(sent_text_contains(
+            &ctx,
+            "Разрешение на внешнюю inline-выдачу отозвано."
+        ));
+    }
+
+    clear_dm_fixtures(&ctx).await;
 }

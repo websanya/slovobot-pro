@@ -15,6 +15,19 @@ pub struct CachedJoke {
 pub const FRESH_HOURS: i32 = 6;
 const BEST_RETENTION_HOURS: i32 = 48;
 
+/// Shuffle seeds are non-zero u32 values.
+pub const MAX_ANEK_SEED: i64 = u32::MAX as i64;
+/// Telegram accepts at most 50 inline results, plus one row to detect the next page.
+pub const MAX_INLINE_ANEK_LIMIT: i64 = 51;
+
+/// One row of a seeded shuffle. `(sort_hash, id)` is the keyset cursor.
+#[derive(Debug, Clone, FromRow)]
+pub struct SeededAnekRow {
+    pub id: i64,
+    pub body: String,
+    pub sort_hash: i64,
+}
+
 #[derive(Debug, FromRow)]
 pub struct AnekBufferStats {
     pub unserved: i64,
@@ -177,6 +190,74 @@ pub async fn count_category_buffer(
     .fetch_one(pool)
     .await?;
     Ok(stats)
+}
+
+/// One page of cached anekdots in a shuffled order that stays stable for a given
+/// seed. Bodies are deduplicated by content_hash (newest row wins). `after` is the
+/// `(sort_hash, id)` key of the last served row. Out-of-range arguments return an
+/// empty page without touching the database.
+pub async fn read_inline_aneks_seeded(
+    pool: &PgPool,
+    seed: i64,
+    after: Option<(i64, i64)>,
+    limit: i64,
+) -> AppResult<Vec<SeededAnekRow>> {
+    if !(1..=MAX_ANEK_SEED).contains(&seed)
+        || !(1..=MAX_INLINE_ANEK_LIMIT).contains(&limit)
+        || after.is_some_and(|(_, last_id)| last_id <= 0)
+    {
+        return Ok(Vec::new());
+    }
+    let (after_hash, after_id) = after.unzip();
+
+    let fut = async {
+        let mut tx = pool.begin().await?;
+        sqlx::query("SET TRANSACTION READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("SET LOCAL statement_timeout = '1500ms'")
+            .execute(&mut *tx)
+            .await?;
+
+        let rows = sqlx::query_as::<_, SeededAnekRow>(
+            r#"
+            WITH dedup AS (
+                SELECT hashtextextended(content_hash, $1) AS sort_hash,
+                       MAX(id) AS id
+                FROM anek_cache
+                GROUP BY content_hash
+            ),
+            page AS (
+                SELECT sort_hash, id
+                FROM dedup
+                WHERE $2::bigint IS NULL
+                   OR sort_hash > $2
+                   OR (sort_hash = $2 AND id < $3)
+                ORDER BY sort_hash ASC, id DESC
+                LIMIT $4
+            )
+            SELECT page.id, a.body, page.sort_hash
+            FROM page
+            JOIN anek_cache a ON a.id = page.id
+            ORDER BY page.sort_hash ASC, page.id DESC
+            "#,
+        )
+        .bind(seed)
+        .bind(after_hash)
+        .bind(after_id)
+        .bind(limit)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok::<Vec<SeededAnekRow>, sqlx::Error>(rows)
+    };
+
+    match timeout(Duration::from_millis(1600), fut).await {
+        Ok(res) => res.map_err(Into::into),
+        Err(_elapsed) => Err(crate::error::AppError::Other(anyhow::anyhow!(
+            "inline seeded anek read timed out"
+        ))),
+    }
 }
 
 /// Search cached anekdots by body text. Read-only transaction with a 1500 ms
