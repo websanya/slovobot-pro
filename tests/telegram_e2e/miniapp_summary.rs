@@ -946,32 +946,78 @@ async fn summary_ephemeral_fallback_and_silent_regeneration_e2e() {
     .await
     .unwrap();
 
-    // 1. `/summary` when Telegram returns `BOT_NOT_ADMIN` on ephemeral send -> must fall back to public sendMessage (no share button).
+    // 1. `/summary` on a past date when Telegram returns `BOT_NOT_ADMIN`:
+    //    first shows the 2-button gate publicly, then clicking `sum:show` delivers the summary publicly (no share button).
+    let show_old = format!("sum:show:{USER}:20261219");
+    let hide_old = format!("sum:hide:{USER}");
     ctx.mock.take_requests();
     ctx.mock
         .enqueue_error("sendMessage", 400, "Bad Request: BOT_NOT_ADMIN");
     ctx.send(message(GROUP, 10, USER, "/summary")).await;
+    ctx.drain_commands().await;
+    ctx.state.outbound.drain().await;
     let msgs = ctx.mock.requests("sendMessage");
     assert_eq!(
         msgs.len(),
         2,
-        "BOT_NOT_ADMIN on ephemeral must trigger public fallback"
+        "BOT_NOT_ADMIN on ephemeral gate must trigger public fallback"
     );
     assert!(
         msgs[0].fields.get("ephemeral_message_parameters").is_some(),
-        "first attempt must be ephemeral"
+        "first gate attempt must be ephemeral"
     );
     assert!(
         msgs[1].fields.get("ephemeral_message_parameters").is_none(),
-        "fallback must be public sendMessage"
+        "gate fallback must be public sendMessage"
+    );
+    let gate_text = msgs[1].fields["text"].as_str().unwrap_or("");
+    assert!(!gate_text.contains("Старый снимок"), "{gate_text}");
+    let gate_markup = msgs[1]
+        .fields
+        .get("reply_markup")
+        .map(Value::to_string)
+        .unwrap_or_default();
+    assert!(gate_markup.contains(&show_old), "{gate_markup}");
+    assert!(gate_markup.contains(&hide_old), "{gate_markup}");
+    assert!(!gate_markup.contains("sh:"), "{gate_markup}");
+
+    let gate_panel = json!({
+        "message_id": 9001,
+        "date": 1_798_750_000,
+        "chat": {"id": GROUP, "type": "supergroup", "title": "Summary E2E"},
+        "from": user(BOT_ID),
+        "text": gate_text
+    });
+    ctx.mock.take_requests();
+    ctx.mock
+        .enqueue_error("sendMessage", 400, "Bad Request: BOT_NOT_ADMIN");
+    ctx.callback("sum_old_show", USER, &show_old, gate_panel)
+        .await;
+    let show_msgs = ctx.mock.requests("sendMessage");
+    assert_eq!(
+        show_msgs.len(),
+        2,
+        "BOT_NOT_ADMIN on summary reveal must fall back publicly"
     );
     assert!(
-        msgs[1].fields["text"]
+        show_msgs[0]
+            .fields
+            .get("ephemeral_message_parameters")
+            .is_some()
+    );
+    assert!(
+        show_msgs[1]
+            .fields
+            .get("ephemeral_message_parameters")
+            .is_none()
+    );
+    assert!(
+        show_msgs[1].fields["text"]
             .as_str()
             .unwrap_or("")
             .contains("Старый снимок")
     );
-    let fallback_markup = msgs[1]
+    let fallback_markup = show_msgs[1]
         .fields
         .get("reply_markup")
         .map(Value::to_string)
@@ -986,6 +1032,8 @@ async fn summary_ephemeral_fallback_and_silent_regeneration_e2e() {
     ctx.mock
         .enqueue_error("sendMessage", 500, "Internal Server Error");
     ctx.send(message(GROUP, 11, USER, "/summary")).await;
+    ctx.drain_commands().await;
+    ctx.state.outbound.drain().await;
     let err_msgs = ctx.mock.requests("sendMessage");
     assert_eq!(
         err_msgs.len(),
@@ -2417,4 +2465,232 @@ async fn v1_14_1_tag_and_untag_work_on_non_forum_root_replies_and_retry_thread_n
     );
     assert_eq!(thread_msgs[1].fields["text"], json!("подсказка"));
     ctx.mock.take_requests();
+}
+
+#[tokio::test]
+async fn summary_yesterday_gate_callbacks_and_today_direct_delivery_e2e() {
+    use slovobot_pro::features::ai_summary::save_daily_summary;
+
+    const GATE_CHAT: i64 = -1_009_932_099;
+    const OWNER: i64 = 993_2091;
+    const STRANGER: i64 = 993_2092;
+
+    let Some(ctx) = TestContext::new(&[GATE_CHAT], &[OWNER, STRANGER]).await else {
+        return;
+    };
+    ctx.enable_all_modules(&[GATE_CHAT]).await;
+    let pool = ctx.state.db.pool();
+    sqlx::query(
+        "UPDATE chats SET daily_summary_enabled = TRUE, archive_texts = TRUE WHERE chat_id = $1",
+    )
+    .bind(GATE_CHAT)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO daily_game_settings (chat_id, timezone) VALUES ($1, 'Asia/Yekaterinburg') \
+         ON CONFLICT (chat_id) DO UPDATE SET timezone = EXCLUDED.timezone",
+    )
+    .bind(GATE_CHAT)
+    .execute(pool)
+    .await
+    .unwrap();
+    for (uid, name) in [(OWNER, "Аня"), (STRANGER, "Боб")] {
+        slovobot_pro::db::archive::upsert_user(pool, uid, None, name, None, false)
+            .await
+            .unwrap();
+    }
+
+    let local_date: chrono::NaiveDate =
+        sqlx::query_scalar("SELECT (now() AT TIME ZONE 'Asia/Yekaterinburg')::date")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let panel = json!({
+        "message_id": 9001,
+        "date": 1_798_750_000,
+        "chat": {"id": GATE_CHAT, "type": "supergroup", "title": "Summary gate"},
+        "from": user(BOT_ID),
+        "text": "gate"
+    });
+    let save_only = |date: chrono::NaiveDate, html: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query("DELETE FROM public.chat_daily_summaries WHERE chat_id = $1")
+                .bind(GATE_CHAT)
+                .execute(&pool)
+                .await
+                .unwrap();
+            save_daily_summary(&pool, GATE_CHAT, date, html)
+                .await
+                .unwrap();
+        }
+    };
+    let deleted_any = || {
+        ctx.mock
+            .requests("deleteEphemeralMessage")
+            .into_iter()
+            .chain(ctx.mock.requests("deleteMessage"))
+            .next()
+            .is_some()
+    };
+    let share_callback_data = |markup: &Value| -> String {
+        let raw = markup.to_string();
+        let start = raw.find("\"sh:").expect("share button") + 1;
+        raw[start..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == ':')
+            .collect()
+    };
+
+    // 1. Yesterday's summary requires confirmation with timezone and 21:55 notice.
+    let yesterday = local_date - chrono::Days::new(1);
+    let show = format!("sum:show:{OWNER}:{}", yesterday.format("%Y%m%d"));
+    let hide = format!("sum:hide:{OWNER}");
+    save_only(yesterday, "Вчерашний снимок").await;
+    ctx.mock.take_requests();
+    ctx.send(message(GATE_CHAT, 1, OWNER, "/summary")).await;
+    ctx.drain_commands().await;
+    let prompt_msgs = ctx.mock.requests("sendMessage");
+    assert_eq!(prompt_msgs.len(), 1);
+    let prompt_text = prompt_msgs[0].fields["text"].as_str().unwrap_or("");
+    let prompt_markup = prompt_msgs[0]
+        .fields
+        .get("reply_markup")
+        .map(Value::to_string)
+        .unwrap_or_default();
+    for needle in ["21:55", "Asia/Yekaterinburg"] {
+        assert!(prompt_text.contains(needle), "{needle}: {prompt_text}");
+    }
+    assert!(!prompt_text.contains("Вчерашний снимок"));
+    for needle in ["📖 Показать за вчера", show.as_str(), hide.as_str()] {
+        assert!(prompt_markup.contains(needle), "{needle}: {prompt_markup}");
+    }
+
+    // Anonymous admin has no personal identity, so the saved summary goes straight to the chat.
+    let mut anon_cmd = message(GATE_CHAT, 4, 1_087_968_824, "/summary");
+    anon_cmd["sender_chat"] =
+        json!({"id": GATE_CHAT, "type": "supergroup", "title": "Summary gate"});
+    ctx.mock.take_requests();
+    ctx.send(anon_cmd).await;
+    ctx.drain_commands().await;
+    ctx.state.outbound.drain().await;
+    let anon_msgs = ctx.mock.requests("sendMessage");
+    assert_eq!(anon_msgs.len(), 1);
+    assert!(
+        anon_msgs[0]
+            .fields
+            .get("ephemeral_message_parameters")
+            .is_none()
+    );
+    let anon_text = anon_msgs[0].fields["text"].as_str().unwrap_or("");
+    assert!(anon_text.contains("Сводка за вчера"), "{anon_text}");
+    assert!(anon_text.contains("Вчерашний снимок"), "{anon_text}");
+    let anon_markup = anon_msgs[0]
+        .fields
+        .get("reply_markup")
+        .map(Value::to_string)
+        .unwrap_or_default();
+    assert!(!anon_markup.contains("sum:"), "{anon_markup}");
+
+    // 2. Foreign click gets an alert without deleting or revealing the summary.
+    ctx.mock.take_requests();
+    ctx.callback("sum_stranger", STRANGER, &show, panel.clone())
+        .await;
+    let ack = only_request(&ctx.mock, "answerCallbackQuery");
+    assert_eq!(ack.fields["show_alert"], json!(true));
+    assert!(!deleted_any());
+    assert!(ctx.mock.requests("sendMessage").is_empty());
+
+    // Callback data missing from the panel keyboard is ignored even for the owner.
+    let other_date = yesterday - chrono::Days::new(1);
+    let other_show = format!("sum:show:{OWNER}:{}", other_date.format("%Y%m%d"));
+    let mut stale_panel = panel.clone();
+    stale_panel["reply_markup"] = json!({
+        "inline_keyboard": [[{"text": "📖 Показать", "callback_data": other_show}]]
+    });
+    for (id, data) in [("sum_stale_show", &show), ("sum_stale_hide", &hide)] {
+        ctx.mock.take_requests();
+        ctx.callback(id, OWNER, data, stale_panel.clone()).await;
+        let _ = only_request(&ctx.mock, "answerCallbackQuery");
+        assert!(!deleted_any());
+        assert!(ctx.mock.requests("sendMessage").is_empty());
+    }
+
+    // 3. Owner reveals yesterday's summary and shares it with a static header (no countdown).
+    ctx.mock.take_requests();
+    ctx.callback("sum_owner_show", OWNER, &show, panel.clone())
+        .await;
+    assert!(deleted_any());
+    let summary_msgs = ctx.mock.requests("sendMessage");
+    assert_eq!(summary_msgs.len(), 1);
+    let summary_text = summary_msgs[0].fields["text"].as_str().unwrap_or("");
+    assert!(summary_text.contains("Сводка за вчера"), "{summary_text}");
+    assert!(summary_text.contains("Вчерашний снимок"), "{summary_text}");
+    let summary_markup = summary_msgs[0]
+        .fields
+        .get("reply_markup")
+        .expect("share markup");
+    assert!(summary_markup.to_string().contains("📢 Показать в чат"));
+    let share_data = share_callback_data(summary_markup);
+
+    ctx.mock.take_requests();
+    ctx.callback("sum_share", OWNER, &share_data, panel.clone())
+        .await;
+    let public_msgs = ctx.mock.requests("sendMessage");
+    assert_eq!(public_msgs.len(), 1);
+    let public_text = public_msgs[0].fields["text"].as_str().unwrap_or("");
+    assert!(public_text.contains("Сводка за вчера"), "{public_text}");
+    assert!(!public_text.contains("через "), "{public_text}");
+
+    // 4. Hiding deletes the gate prompt without sending a summary.
+    ctx.mock.take_requests();
+    ctx.callback("sum_owner_hide", OWNER, &hide, panel.clone())
+        .await;
+    assert!(deleted_any());
+    assert!(ctx.mock.requests("sendMessage").is_empty());
+
+    // 5. Older summary (3 days ago) shows explicit date instead of "за вчера".
+    let older = local_date - chrono::Days::new(3);
+    let show_older = format!("sum:show:{OWNER}:{}", older.format("%Y%m%d"));
+    save_only(older, "Давний снимок").await;
+    ctx.mock.take_requests();
+    ctx.send(message(GATE_CHAT, 2, OWNER, "/summary")).await;
+    ctx.drain_commands().await;
+    let older_msgs = ctx.mock.requests("sendMessage");
+    assert_eq!(older_msgs.len(), 1);
+    let older_text = older_msgs[0].fields["text"].as_str().unwrap_or("");
+    let older_markup = older_msgs[0]
+        .fields
+        .get("reply_markup")
+        .map(Value::to_string)
+        .unwrap_or_default();
+    assert!(
+        older_text.contains("За вчера сохраненной сводки нет"),
+        "{older_text}"
+    );
+    assert!(older_markup.contains(&show_older), "{older_markup}");
+    assert!(
+        older_markup.contains(&format!("📖 Показать за {}", older.format("%d.%m"))),
+        "{older_markup}"
+    );
+
+    // 6. Today's summary skips the confirmation gate completely.
+    save_only(local_date, "Сегодняшний снимок").await;
+    ctx.mock.take_requests();
+    ctx.send(message(GATE_CHAT, 3, OWNER, "/summary")).await;
+    ctx.drain_commands().await;
+    let today_msgs = ctx.mock.requests("sendMessage");
+    assert_eq!(today_msgs.len(), 1);
+    let today_text = today_msgs[0].fields["text"].as_str().unwrap_or("");
+    assert!(today_text.contains("Сводка за сегодня ("), "{today_text}");
+    assert!(today_text.contains("Сегодняшний снимок"), "{today_text}");
+    assert!(
+        today_msgs[0]
+            .fields
+            .get("reply_markup")
+            .map(Value::to_string)
+            .unwrap_or_default()
+            .contains("sh:")
+    );
 }

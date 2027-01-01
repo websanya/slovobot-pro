@@ -123,6 +123,7 @@ pub(in crate::bot::handlers) use stats_app::{
 };
 
 pub(in crate::bot::handlers) use privacy::handle_group_forget_me_callback;
+pub(in crate::bot::handlers) use stats_app::handle_summary_callback;
 
 #[cfg(feature = "reputation")]
 const RATING_COMMANDS_EXAMPLE_ARGS: &str = "+ add спс";

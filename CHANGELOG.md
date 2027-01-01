@@ -2,6 +2,32 @@
 
 Изменения разложены по версиям. Формат опирается на [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), номера версий следуют [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [1.17.2] - 2027-01-02
+
+### Для пользователей
+
+- Если сводки за сегодня еще нет, /summary больше не присылает старый текст сразу, а предлагает показать прошлый выпуск или скрыть вопрос.
+- Бот подсказывает, когда ждать сегодняшнюю сводку. Если сообщений за день меньше пяти, он показывает, сколько уже набралось.
+- Кнопки под вопросом работают только у того, кто вызвал /summary.
+- В заголовке сводки теперь стоит дата, поэтому вчерашний выпуск не спутать с сегодняшним.
+
+### For users
+
+- If today's summary is not ready, /summary no longer posts the old text right away. It offers to show the previous one or hide the prompt.
+- The bot tells you when to expect today's summary. If the chat has fewer than five messages today, it shows the current count.
+- Only the person who sent /summary can use the buttons under the prompt.
+- The summary title now includes its date, so yesterday's summary is easy to tell from today's.
+
+### Технические изменения
+
+- В [#91](https://github.com/websanya/slovobot-pro/pull/91) команда `/summary` сразу отдает сохраненную сводку, только если `summary_date` совпадает с локальной датой чата или запрос пришел без личного пользователя (например, от анонимного администратора через `sender_chat`). Часовой пояс берется из `daily_game_settings.timezone`, резервное значение `Europe/Moscow`.
+- Если в `public.chat_daily_summaries` есть только прошлый выпуск и команду вызвал обычный пользователь, бот отправляет вопрос с кнопками `sum:show:{uid}:{YYYYMMDD}` и `sum:hide:{uid}`. Нажатие с чужим или нулевым `uid`, а также данные, которых нет в `reply_markup` сообщения, отклоняются.
+- `sum:show` отправляет сводку со статичным заголовком без обратного отсчета и удаляет вопрос, поэтому снимки `sh:` для кнопки «Показать в чат» не устаревают.
+- Заголовок в `build_daily_summary_html` содержит дату выпуска в формате `DD.MM.YYYY` и название чата.
+- В `src/features/ai_summary.rs` добавлена функция `load_daily_summary_for_date`. `MIN_DAILY_SUMMARY_MESSAGES` и `count_report_messages` доступны внутри крейта как `pub(crate)`.
+- Префикс `sum` зарегистрирован в `handlers/mod.rs` с собственной очисткой и `cb_feature = summary`. В `button_policy.rs` для `sum:show` задан стиль `Primary`, для `sum:hide` стиль `Neutral`.
+- Новых миграций нет, набор `0001..0040` не изменился. Откат бинарного образа к v1.17.1 или v1.17.0 работает без ручных правок.
+
 ## [1.17.1] - 2027-01-01
 
 ### Для пользователей
