@@ -1250,7 +1250,6 @@ struct ClaimedDailySummaryChat {
     module_challenges: bool,
     module_fun: bool,
     module_miniapp: bool,
-    daily_summary_remarks_enabled: bool,
     prev_sent_date: Option<NaiveDate>,
     prev_cutoff_at: Option<DateTime<Utc>>,
 }
@@ -1437,7 +1436,6 @@ async fn prepare_daily_summary(
                 c.module_challenges,
                 c.module_fun,
                 c.module_miniapp,
-                c.daily_summary_remarks_enabled,
                 prev.daily_summary_last_sent_date AS prev_sent_date,
                 prev.daily_summary_last_cutoff_at AS prev_cutoff_at
             "#,
@@ -1626,11 +1624,9 @@ async fn prepare_daily_summary(
                 achievements_section.as_deref(),
             )
             .await;
-            if let Some(max_ai_utf16) = compute_ai_section_utf16_budget(
-                &non_ai_res,
-                chat.daily_summary_remarks_enabled,
-                cand.chat_id,
-            ) {
+            if let Some(max_ai_utf16) =
+                compute_ai_section_utf16_budget(&non_ai_res, true, cand.chat_id)
+            {
                 let skip_primary = breaker.is_open() && fallback_allowed_and_unblocked;
                 let ai_res = crate::features::ai_summary::generate_daily_ai_summary(
                     state.db.pool(),
@@ -1644,7 +1640,7 @@ async fn prepare_daily_summary(
                     window_end_utc,
                     cand.tz_offset_secs,
                     Some(&state.ai_cost),
-                    chat.daily_summary_remarks_enabled,
+                    true,
                     max_ai_utf16,
                     SummaryRunOptions {
                         origin: "scheduler",
@@ -1947,7 +1943,6 @@ struct SilentRegenChatRow {
     module_challenges: bool,
     module_fun: bool,
     module_miniapp: bool,
-    daily_summary_remarks_enabled: bool,
     day_start_utc: DateTime<Utc>,
     day_end_utc: DateTime<Utc>,
     tz_offset_secs: i32,
@@ -2028,7 +2023,6 @@ pub async fn regenerate_daily_summaries_silent(
                 c.module_challenges,
                 c.module_fun,
                 c.module_miniapp,
-                c.daily_summary_remarks_enabled,
                 COALESCE(vt.name, 'Europe/Moscow') AS tz_name
             FROM chats c
             LEFT JOIN daily_game_settings dgs ON dgs.chat_id = c.chat_id
@@ -2053,7 +2047,6 @@ pub async fn regenerate_daily_summaries_silent(
             w.module_stats,
             w.module_reputation,
             w.module_quotes,
-            w.daily_summary_remarks_enabled,
             w.module_daily,
             w.module_challenges,
             w.module_fun,
@@ -2226,11 +2219,7 @@ async fn regenerate_one_summary(
                 error_class = Some("budget".to_owned());
                 None
             } else {
-                let max_ai_utf16 = compute_ai_section_utf16_budget(
-                    &non_ai_res,
-                    row.daily_summary_remarks_enabled,
-                    row.chat_id,
-                );
+                let max_ai_utf16 = compute_ai_section_utf16_budget(&non_ai_res, true, row.chat_id);
                 match max_ai_utf16 {
                     None => {
                         // Не-AI секции занимают слишком много UTF-16 единиц:
@@ -2263,7 +2252,7 @@ async fn regenerate_one_summary(
                             row.day_end_utc,
                             row.tz_offset_secs,
                             Some(ai_cost),
-                            row.daily_summary_remarks_enabled,
+                            true,
                             budget,
                             SummaryRunOptions {
                                 origin: "regen",

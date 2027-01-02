@@ -2,6 +2,22 @@
 
 Изменения разложены по версиям. Формат опирается на [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), номера версий следуют [SemVer](https://semver.org/spec/v2.0.0.html).
 
+## [1.17.4] - 2027-01-02
+
+### Для пользователей
+
+- Ремарки Словобота теперь включены во всех ИИ-сводках по умолчанию, отдельный переключатель убран из /settings и Mini App.
+
+### For users
+
+- Slovobot remarks are now always enabled in AI summaries, and the separate toggle has been removed from /settings and the Mini App.
+
+### Технические изменения
+
+- В [#93](https://github.com/websanya/slovobot-pro/pull/93) добавлена аддитивная миграция `0042_remarks_always_enabled.sql` (`SET LOCAL lock_timeout = '5s'`), которая переводит дефолт `public.chats.daily_summary_remarks_enabled` в `TRUE` и выставляет `TRUE` всем существующим чатам. Колонка сохранена для безопасного отката на v1.17.0..v1.17.3 (`ignore_missing = true`).
+- Планировщик (`src/bot/schedulers.rs`) и тихая регенерация всегда передают `remarks_enabled = true`.
+- Переключатель ремарок убран из `src/bot/dm_settings.rs`, `webapp/app.js` и `PATCH`-эндпоинта `src/webapp/hub.rs`. Старый callback `daily_summary_remarks` безопасно обновляет панель без записи в БД, а GET-снапшот Mini App отдает `daily_summary_remarks_enabled: true` для совместимости с закешированными вкладками.
+
 ## [1.17.3] - 2027-01-02
 
 ### Для пользователей
